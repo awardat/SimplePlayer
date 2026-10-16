@@ -1,0 +1,16 @@
+HRPlayer local ASIO interface headers
+=====================================
+
+The files in this directory are Steinberg ASIO SDK interface headers, obtained
+from the JUCE source mirror at:
+
+https://raw.githubusercontent.com/juce-framework/JUCE/501c07674e1ad693085a7e7c398f205c2677f5da/modules/juce_audio_devices/native/asio/asiosys.h
+https://raw.githubusercontent.com/juce-framework/JUCE/501c07674e1ad693085a7e7c398f205c2677f5da/modules/juce_audio_devices/native/asio/asio.h
+https://raw.githubusercontent.com/juce-framework/JUCE/501c07674e1ad693085a7e7c398f205c2677f5da/modules/juce_audio_devices/native/asio/iasiodrv.h
+
+The headers retain the upstream Steinberg copyright/license notice. Their use
+and redistribution are subject to the Steinberg ASIO SDK license terms at
+https://www.steinberg.net/sdklicenses.
+
+The files are isolated to the ASIO integration translation unit and are not
+used by the normal WASAPI/PCM/DSD paths.

@@ -1,0 +1,48 @@
+# =====================================================================
+# SimplePlayer —— 换行符与文本属性约定
+# 目的：消除因工具/平台差异产生的"伪改动"（CRLF ↔ LF 抖动）。
+# =====================================================================
+
+# 默认：按内容自动判定文本，交给 Git 归一化
+* text=auto
+
+# 无扩展名的根文件显式指定，避免 core.autocrlf 造成的检出抖动
+/.gitattributes  text eol=lf
+/.gitignore      text eol=lf
+
+# 文档与数据：统一 LF
+*.md    text eol=lf
+*.txt   text eol=lf
+*.csv   text eol=lf
+*.json  text eol=lf
+*.toml  text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+
+# 构建脚本：统一 LF
+*.cmake text eol=lf
+CMakeLists.txt text eol=lf
+
+# 源码：统一 LF
+*.c     text eol=lf
+*.cc    text eol=lf
+*.cpp   text eol=lf
+*.h     text eol=lf
+*.hpp   text eol=lf
+
+# Windows 脚本：保持 CRLF（PowerShell 5.1 的解析与 BOM 都对换行敏感）
+*.ps1   text eol=crlf
+*.psm1  text eol=crlf
+*.cmd   text eol=crlf
+*.bat   text eol=crlf
+
+# 二进制：不做任何转换
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.ico   binary
+*.pdf   binary
+*.wav   binary
+*.flac  binary
+*.zip   binary

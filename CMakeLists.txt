@@ -1,0 +1,131 @@
+# =============================================================================
+# SimplePlayer —— 最小构建
+# =============================================================================
+# 定位：把文件里的样值逐位送进设备；重写 HQPlayer 的滤波器算法。
+# 这一份 CMakeLists 只做三件事：一个核心静态库、两个工具、一套判据。
+#
+# 与旧仓库（HRPlayer）的关系：文件是从旧仓库**裁剪搬运**来的（见 交接文档.md），
+# 命名空间仍沿用 `hrp::dsp` / `hrp::io` / `hrp::core`，方便两边对照。
+#
+# 刻意不做的事：不引入 Google Highway（旧仓库证明可以关掉；见 SP_USE_HIGHWAY 注释）、
+# 不引入 DSD/DoP/SDM/EQ/电平表（那些都不在这条线的范围里）。
+
+cmake_minimum_required(VERSION 3.20)
+project(SimplePlayer LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "" FORCE)
+endif()
+if(NOT CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+endif()
+
+# -----------------------------------------------------------------------------
+# 零警告标准（照搬旧仓库：本项目不容忍自己代码的警告）
+# -----------------------------------------------------------------------------
+add_library(sp_warnings INTERFACE)
+if(MSVC)
+    target_compile_options(sp_warnings INTERFACE /W4 /permissive- /utf-8)
+    target_compile_definitions(sp_warnings INTERFACE _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
+else()
+    target_compile_options(sp_warnings INTERFACE -Wall -Wextra -Wpedantic -Wshadow -Wconversion
+                                                -Wsign-conversion)
+endif()
+
+# -----------------------------------------------------------------------------
+# 核心库：DSP（滤波器/重采样/FFT）+ 少量 core + 读取器
+# -----------------------------------------------------------------------------
+add_library(sp_core STATIC
+    # core：线程池（并行 FIR）与 CPU 能力探测
+    src/core/thread_pool.cpp
+    src/core/cpu_capabilities.cpp
+    # dsp：链路骨架
+    src/dsp/channel_buffer.cc
+    src/dsp/dsp_state.cc
+    src/dsp/dsp_graph.cc
+    # dsp：滤波器与重采样（这条线的主体）
+    src/dsp/filter_policy.cc
+    src/dsp/filter_design.cc
+    src/dsp/fir_stage.cc
+    src/dsp/fir_kernel_fallback.cc   # 标量内核；启用 Highway 时改编译 fir_kernel.cc
+    src/dsp/resampler.cc
+    src/dsp/resampler_stage.cc
+    src/dsp/fft.cc
+    # io：读取器（WAV 自建、FLAC 走 dr_flac）
+    src/io/wav_reader.cc
+    third_party/dr_flac_impl.cc
+)
+target_include_directories(sp_core PUBLIC
+    src/core/include
+    src/dsp/include
+    src/io/include
+)
+# third_party 以 SYSTEM 包含：头文件自身的警告被抑制
+target_include_directories(sp_core SYSTEM PUBLIC third_party)
+target_link_libraries(sp_core PUBLIC sp_warnings)
+
+if(WIN32)
+    # asio_sdk 只有头文件；ASIO 输出（M2）会用到
+    target_include_directories(sp_core SYSTEM PRIVATE third_party/asio_sdk)
+    target_link_libraries(sp_core PRIVATE ole32 uuid)
+endif()
+
+# dr_flac 的实现单元单独抑制警告：只有这一个 TU 放宽，自己的代码维持零警告
+set_source_files_properties(third_party/dr_flac_impl.cc PROPERTIES COMPILE_OPTIONS "-w")
+
+# -----------------------------------------------------------------------------
+# SP_USE_HIGHWAY（默认 OFF，建议先不做）
+#   旧仓库的实测结论：关掉 Highway 是**纯构建选项**（调用方无需条件编译，
+#   因为 fir_kernel_fallback.cc 提供完整 API）。开启前先量一遍 DSP 余量。
+#   启用方式：把上面的 fir_kernel_fallback.cc 换成 fir_kernel.cc，并加：
+#     include(FetchContent)
+#     FetchContent_Declare(highway GIT_REPOSITORY https://github.com/google/highway.git
+#                          GIT_TAG 1.3.0 GIT_SHALLOW TRUE)
+#     FetchContent_MakeAvailable(highway)
+#     target_sources(sp_core PRIVATE src/dsp/fir_kernel.cc)
+#     target_include_directories(sp_core PRIVATE src/dsp)
+#     target_link_libraries(sp_core PRIVATE hwy)
+#     target_compile_definitions(sp_core PRIVATE
+#         HRP_HAVE_HIGHWAY=1 HWY_TARGET_INCLUDE="fir_kernel.cc")
+#   注意 fir_kernel.cc **不能有 include guard**（foreach_target 会重复包含它）。
+# -----------------------------------------------------------------------------
+option(SP_USE_HIGHWAY "启用 Highway SIMD 后端（默认关闭）" OFF)
+if(SP_USE_HIGHWAY)
+    message(FATAL_ERROR "SP_USE_HIGHWAY 默认关闭：启用前请按上面的注释改源文件清单并量余量")
+endif()
+
+# -----------------------------------------------------------------------------
+# 工具
+# -----------------------------------------------------------------------------
+# 校验器：位精确/失真判据（旧仓库的 hrp-null 原样搬来）
+add_executable(sp-null tools/null/main.cpp)
+target_link_libraries(sp-null PRIVATE sp_core)
+
+# 滤波器设计/测量（旧仓库的 hrp-design 原样搬来）：设计好的滤波器要有实测指标
+add_executable(sp-design tools/design/main.cpp)
+target_link_libraries(sp-design PRIVATE sp_core)
+
+# -----------------------------------------------------------------------------
+# 判据
+# -----------------------------------------------------------------------------
+enable_testing()
+add_executable(sp-tests
+    tests/test_main.cpp
+    tests/test_fir_design_arbitrary.cpp
+    tests/test_filter_design.cpp
+    tests/test_filter_policy.cpp
+    tests/test_fir_kernel.cpp
+    tests/test_resampler.cpp
+    tests/test_wav_reader.cpp
+    tests/test_pcm_format.cpp
+    tests/test_true_peak.cpp
+    tests/test_analysis.cpp
+    tests/test_fft.cpp
+    tests/test_console.cpp
+)
+target_link_libraries(sp-tests PRIVATE sp_core)
+add_test(NAME sp-tests COMMAND sp-tests)
