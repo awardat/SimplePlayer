@@ -1,7 +1,7 @@
 # 设计记录：SRC 在 libsamplerate 基础上改进
 
 > **方向**（2026-10-16）：**SRC 以 libsamplerate 为基础改进**，不另起一套。
-> 依据：[`res/libsamplerate-数学与参数分析.md`](res/libsamplerate-数学与参数分析.md)（算法与参数）、[`依赖与实现来源.md`](依赖与实现来源.md)（它是**源码、2-clause BSD、可审计** ⇒ 符合"经验证可用则复用"）。
+> 依据：[`libsamplerate-数学与参数分析.md`](libsamplerate-数学与参数分析.md)（算法与参数）、[`依赖与实现来源.md`](依赖与实现来源.md)（它是**源码、2-clause BSD、可审计** ⇒ 符合"经验证可用则复用"）。
 > 本文档给出：**量化差距（实测）→ 改进清单 → 采纳方式（待你定） → 验收判据**。
 
 ---
