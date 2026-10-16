@@ -119,7 +119,8 @@ FLAC（`dr_flac`）+ ASIO（**只做 PCM**）。判据同 M1，两条路径各�
 |---|---|
 | 构建 | MinGW g++ **16.2.0** + CMake 4.4.4 + Ninja 1.13.2，`RelWithDebInfo` |
 | 警告 | **零警告**（`-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion` 全开） |
-| 判据 | `sp-tests`：**用例 87 个，失败 0 个，断言失败 0 处**；`ctest` 1/1 通过（0.52 s） |
+| 判据 | `sp-tests`：**用例 87 个，失败 0 个，断言失败 0 处**；`ctest` 1/1 通过 |
+| 可重现性 | 从**已提交的干净克隆**重新配置 / 编译 / 跑判据：**零警告、87/87**（证明提交的树是自足的，没有漏文件） |
 | 规模 | `src/` 36 个文件 ≈ 0.2 MB；`tests/` 13 个；`tools/` 2 个；`third_party/` 0.6 MB |
 | 未做 | M1（WASAPI 独占路径）、播放器可执行文件本身 —— 目前只有库 + 两个工具 + 判据 |
 
