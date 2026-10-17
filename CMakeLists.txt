@@ -55,8 +55,9 @@ add_library(sp_core STATIC
     src/dsp/resampler.cc
     src/dsp/resampler_stage.cc
     src/dsp/fft.cc
-    # io：读取器（WAV 自建、FLAC 走 dr_flac）
+    # io：读取器（WAV 自建、FLAC 走 dr_flac）+ 输出（WASAPI 独占）
     src/io/wav_reader.cc
+    src/io/wasapi_pcm.cc
     third_party/dr_flac_impl.cc
 )
 target_include_directories(sp_core PUBLIC
@@ -108,6 +109,10 @@ target_link_libraries(sp-null PRIVATE sp_core)
 # 滤波器设计/测量（旧仓库的 hrp-design 原样搬来）：设计好的滤波器要有实测指标
 add_executable(sp-design tools/design/main.cpp)
 target_link_libraries(sp-design PRIVATE sp_core)
+
+# 播放器（M1）：WAV 读取 → WASAPI 独占协商 → 直推（不做升频）
+add_executable(simpleplayer tools/player/main.cpp)
+target_link_libraries(simpleplayer PRIVATE sp_core)
 
 # -----------------------------------------------------------------------------
 # 判据

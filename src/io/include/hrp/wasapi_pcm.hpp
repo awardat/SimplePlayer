@@ -1,0 +1,184 @@
+#pragma once
+
+// ============================================================================
+// WASAPI 独占输出（M1）
+// ============================================================================
+// 分两层（渲染循环 CLI 与以后的 GUI 都要用）：
+//   · `WasapiOutput` —— 设备抽象：打开 / 协商格式 / 等空间 / 提交，只做"把帧送到设备"；
+//   · `AudioRenderer` —— 事件驱动循环：等设备要数据 → 调回调取帧 → 提交。
+//
+// ## 只做独占（与旧仓库的**有意差异**）
+// 本播放器的不变量 2 是"要么等于源格式，要么明确失败"。共享模式下格式由**系统混音器**决定，
+// 而且 WASAPI 在共享模式下**不做采样率转换**（必须由我们重采样到混音率）—— 那等于替用户改了信号。
+// 所以这里不提供共享模式：独占失败就**明确失败并说清原因**（旧仓库是退回共享）。
+//
+// ## 为什么事件驱动
+// 轮询要么睡过头（欠载）要么空转烧 CPU。AUDCLNT_STREAMFLAGS_EVENTCALLBACK +
+// WaitForSingleObject 让设备在需要数据时唤醒我们。
+//
+// ## 位深转换在 write_interleaved 里完成
+// 设备缓冲是交错整数，内部是**平面 double**。缩放沿用可逆约定（round(x·2^(n-1)) + 钳位），
+// 并遵守"**有效位左对齐、低 8 位为 0**"（24 位有效装在 32 位容器里时）。
+//
+// ## 内容转储 `SP_DUMP_PCM`（排障设施，M1-h）
+// 设了它就把**真正送给设备的字节**写下来（配合 `sp-null` 可逐字节对照）。
+// ★ 与旧仓库的两处不同 ★：① 名字是 `SP_DUMP_PCM`（旧的是 HRP_ 前缀）；
+// ② 路径走**宽字符**（旧代码用 `GetEnvironmentVariableA` / `CreateFileA`，非 ASCII 路径会失败）。
+// 而且它**必须自报**（写在哪、多少字节、失败原因）—— 静默的转储等于没有转储。
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include <hrp/channel_buffer.hpp>
+
+namespace hrp::io {
+
+struct AudioEndpointInfo {
+    std::string id;
+    std::string friendly_name;
+    unsigned mix_channels = 0;
+    unsigned mix_rate = 0;
+    unsigned mix_bits = 0;
+    bool mix_is_float = false;
+    bool is_default = false;
+};
+
+struct ExclusiveFormat {
+    unsigned rate = 0;
+    unsigned channels = 2;
+    // **容器**位宽（决定每样本几个字节、字节怎么排）
+    unsigned bits = 24;
+    bool is_float = false;
+    // **有效位宽**（0 = 与容器位宽相同）。独立属性，不要与容器位宽混为一谈：
+    // "32 位容器 + 24 位有效"仍要按 4 字节/样本写，只是低 8 位必须为 0。
+    unsigned valid_bits = 0;
+};
+
+// 枚举渲染端点（活动）。**没有端点时返回空表而不是报错**（开发机/虚拟机就是这种情况）。
+[[nodiscard]] std::vector<AudioEndpointInfo> enumerate_endpoints(std::string* error = nullptr);
+
+// 查询某端点在独占模式下是否接受该格式（valid_bits = 0 表示与容器位宽相同）。
+[[nodiscard]] bool exclusive_format_supported(const std::string& device_id, unsigned rate,
+                                              unsigned channels, unsigned bits, bool is_float,
+                                              unsigned valid_bits = 0);
+
+// 候选 PCM 格式清单（唯一一份，供 --list 与协商共用）
+[[nodiscard]] std::vector<ExclusiveFormat> candidate_pcm_formats();
+// 文本化（唯一一份 ⇒ 同一端点两次调用输出逐字节相同）
+[[nodiscard]] std::string format_exclusive_caps(const std::vector<ExclusiveFormat>& v);
+
+struct OutputConfig {
+    std::string device_id;  // 空 = 默认渲染端点
+    unsigned sample_rate = 48000;
+    unsigned channels = 2;
+    unsigned bits = 24;
+    unsigned valid_bits = 0;  // 0 = 与 bits 相同
+    bool is_float = false;
+    // 独占缓冲时长（ms）。0 = 用默认（40 ms）。
+    // 为什么可调：M1-b 要**实测**缓冲时长与欠载的关系，取稳定点。
+    unsigned buffer_ms = 0;
+};
+
+// 协商结果：设备**真正接受**的格式，以及为什么改了
+struct ChosenOutput {
+    bool ok = true;      // false = 该端点在独占模式下不接受任何候选格式
+    OutputConfig config; // ok=false 时无意义
+    std::string note;    // 空 = 与请求一致；否则说明退让了什么
+    std::string error;   // ok=false 时说明原因（含枚举失败的原因）
+};
+
+// 在**独占**候选阶梯里挑一个设备真正接受的：请求 → 32/24有效 → 24 → 16 → 32 → 常见率。
+// 全都不行 ⇒ ok=false（**不退回共享模式**：那会让系统混音器改我们的信号）。
+[[nodiscard]] ChosenOutput choose_output_format(const OutputConfig& preferred);
+
+class WasapiOutput {
+public:
+    WasapiOutput();
+    ~WasapiOutput();
+    WasapiOutput(const WasapiOutput&) = delete;
+    WasapiOutput& operator=(const WasapiOutput&) = delete;
+
+    [[nodiscard]] bool open(const OutputConfig& config, std::string* error = nullptr);
+    void close();
+    [[nodiscard]] bool is_open() const noexcept;
+
+    // open() 之后：**实际**协商到的格式
+    [[nodiscard]] const OutputConfig& negotiated() const noexcept { return negotiated_; }
+    [[nodiscard]] std::size_t buffer_frames() const noexcept { return buffer_frames_; }
+    [[nodiscard]] double buffer_ms() const noexcept;
+    [[nodiscard]] double device_period_ms() const noexcept { return device_period_ms_; }
+
+    // 启动前先填一段静音，避免首帧事件迟到导致起播欠载
+    [[nodiscard]] bool prefill(std::string* error = nullptr);
+    // 返回 false 表示 Start 失败（此时设备永远不会消费缓冲，必须报出来）
+    [[nodiscard]] bool start();
+    void stop();
+
+    // 等待设备腾出空间；返回可写帧数（0 = 超时或失败）
+    std::size_t wait_for_space(unsigned timeout_ms);
+    // 当前真正可写的帧数（不阻塞）
+    [[nodiscard]] std::size_t writable_frames();
+
+    // 提交 frames 帧（平面 double [-1,1]）。会按协商到的位深/有效位打包。
+    // 返回 false = `GetBuffer` 失败：数据**没有**送出去，调用方**不能**把它算作已提交。
+    [[nodiscard]] bool submit(const hrp::dsp::ChannelBuffer& buf, std::size_t frames);
+    // 提交 frames 帧静音（收尾排空用；PCM 的空闲就是裸 0）
+    [[nodiscard]] bool submit_silence(std::size_t frames);
+
+    struct Stats {
+        std::uint64_t buffers = 0;         // 提交次数（音频 + 静音排空）
+        std::uint64_t frames = 0;          // 提交帧数（音频 + 静音排空）
+        // 分开计数：判据要能区分"音频真的送完了"与"被静音排空占了位置"
+        std::uint64_t audio_submits = 0;
+        std::uint64_t silence_submits = 0;
+        std::uint64_t timeouts = 0;        // 等待超时次数（欠载的直接证据）
+        std::uint64_t wakes = 0;           // 被设备唤醒次数
+        std::uint64_t no_space = 0;        // 唤醒后仍无空间（设备不消费的典型征兆）
+        std::uint64_t discontinuities = 0; // 共享模式的欠载计数（本仓库只做独占，保留字段供将来）
+        // ★ 提交失败必须被看见 ★：`GetBuffer` 失败时数据**没有**送出去。
+        // 以前它是静默 `return`（不记任何东西），于是"送到设备的字节"会悄悄少一截 ——
+        // 实测症状：转储比源少 3528 帧、且在块边界处内容错位（一次 508 帧的部分提交整块丢失）。
+        std::uint64_t submit_failures = 0;
+        unsigned long last_submit_hr = 0;  // 最近一次失败的错误码（HRESULT）
+        double render_seconds = 0.0;       // 渲染循环的墙钟耗时（不含收尾排空与 Stop）
+        // ★ 内容转储的自报 ★（SP_DUMP_PCM）
+        std::string dump_path;             // 空 = 没要求转储
+        std::uint64_t dump_bytes = 0;      // 实际写入字节数
+        std::string dump_error;            // 非空 = 要求了但没写成（写清原因）
+    };
+    [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
+    void set_render_seconds(double s) noexcept { stats_.render_seconds = s; }
+    [[nodiscard]] const std::string& diagnostics() const noexcept { return diagnostics_; }
+    // 最近一次 WaitForSingleObject 的返回码（WAIT_TIMEOUT = 0x102）
+    [[nodiscard]] unsigned last_wait_result() const noexcept { return last_wait_result_; }
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+    OutputConfig negotiated_{};
+    std::size_t buffer_frames_ = 0;
+    double device_period_ms_ = 0.0;
+    Stats stats_{};
+    unsigned last_wait_result_ = 0;
+    std::string diagnostics_;
+};
+
+// 事件驱动渲染循环。回调返回实际填充的帧数：> 0 继续；0 表示源结束（正常收尾）。
+class AudioRenderer {
+public:
+    using FillFn = std::function<std::size_t(hrp::dsp::ChannelBuffer& out, std::size_t frames)>;
+    // 每次**成功提交之后**调用（此时数据已交给设备）。
+    // 为什么不让调用方在 FillFn 里打印：那会在数据还压在自己手里时做 I/O，
+    // 而设备正在消耗缓冲 —— 足以造成欠载。
+    using TickFn = std::function<void()>;
+
+    // 阻塞渲染直到回调返回 0、连续失败次数过多或出错。
+    // max_frames > 0 时提交到该帧数即停（便于自动化测试）。
+    [[nodiscard]] bool run(WasapiOutput& out, const FillFn& fill, std::size_t max_frames,
+                           unsigned timeout_ms, std::string* error, const TickFn& tick = {});
+};
+
+}  // namespace hrp::io
