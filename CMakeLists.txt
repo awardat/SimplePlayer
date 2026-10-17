@@ -124,6 +124,7 @@ add_executable(sp-tests
     tests/test_analysis.cpp
     tests/test_fft.cpp
     tests/test_console.cpp
+    tests/test_file_offset.cpp
 )
 target_link_libraries(sp-tests PRIVATE sp_core)
 add_test(NAME sp-tests COMMAND sp-tests)

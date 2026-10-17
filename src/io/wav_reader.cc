@@ -1,3 +1,4 @@
+#include <hrp/file_offset.hpp>
 #include <hrp/utf8_path.hpp>
 #include <hrp/wav_reader.hpp>
 
@@ -94,7 +95,8 @@ bool WavReader::parse_header(std::string* error) {
             break;  // 到文件尾
         }
         const std::uint32_t size = rd_u32(ch + 4);
-        const long payload = std::ftell(file_);
+        // 64 位定位（B3）：Windows 上 long 是 32 位，块位置一旦超过 2 GB 就会回绕
+        const std::int64_t payload = hrp::core::tell_file(file_);
         if (payload < 0) {
             return fail("文件定位失败");
         }
@@ -132,8 +134,9 @@ bool WavReader::parse_header(std::string* error) {
             format_.is_unsigned = (!format_.is_float && format_.bits_per_sample == 8);
             have_fmt = true;
             // 跳到块尾（含补齐字节）
-            if (std::fseek(file_, payload + static_cast<long>(size) + static_cast<long>(size & 1u),
-                           SEEK_SET) != 0) {
+            const std::int64_t next = payload + static_cast<std::int64_t>(size) +
+                                      static_cast<std::int64_t>(size & 1u);
+            if (!hrp::core::seek_file(file_, next, hrp::core::SeekOrigin::begin)) {
                 return fail("文件定位失败（跳过 fmt 块）");
             }
         } else if (fourcc_is(ch, "data")) {
@@ -143,8 +146,9 @@ bool WavReader::parse_header(std::string* error) {
             // 不跳过：data 之后的块（少见）暂不关心，位置留在 data 起点
             break;
         } else {
-            if (std::fseek(file_, payload + static_cast<long>(size) + static_cast<long>(size & 1u),
-                           SEEK_SET) != 0) {
+            const std::int64_t next = payload + static_cast<std::int64_t>(size) +
+                                      static_cast<std::int64_t>(size & 1u);
+            if (!hrp::core::seek_file(file_, next, hrp::core::SeekOrigin::begin)) {
                 break;  // 跳过失败：按到尾部处理
             }
         }
@@ -192,7 +196,9 @@ bool WavReader::parse_header(std::string* error) {
         format_.frame_count_known = false;
     }
 
-    if (std::fseek(file_, static_cast<long>(data_offset_), SEEK_SET) != 0) {
+    // 64 位定位（B3）：data 块起点可以出现在 2 GB 之后
+    if (!hrp::core::seek_file(file_, static_cast<std::int64_t>(data_offset_),
+                              hrp::core::SeekOrigin::begin)) {
         return fail("定位到 data 块失败");
     }
     raw_.resize(static_cast<std::size_t>(block_align) * 4096u);
@@ -301,8 +307,11 @@ bool WavReader::seek_frame(std::size_t frame) {
     if (format_.frame_count_known && byte_off > data_bytes_) {
         return false;
     }
-    const long target = static_cast<long>(data_offset_ + byte_off);
-    if (std::fseek(file_, target, SEEK_SET) != 0) {
+    // 64 位定位（B3）：data_offset_ + byte_off 会超过 2 GB，而 `static_cast<long>` 在 Windows 上
+    // 是 32 位 —— 实测过 2.5 GB 的 WAV 在这里溢出成负数、fseek 失败（open() 与帧数却都正常，
+    // 所以这个缺陷只在"往深处跳"时才暴露）。
+    const std::int64_t target = static_cast<std::int64_t>(data_offset_ + byte_off);
+    if (!hrp::core::seek_file(file_, target, hrp::core::SeekOrigin::begin)) {
         return false;
     }
     data_consumed_ = byte_off;

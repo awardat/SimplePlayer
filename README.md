@@ -44,7 +44,7 @@
 | 类别 | 具体 |
 |---|---|
 | **滤波器这条线的主体** | `filter_design`、`filter_policy`、`fir_stage`、`resampler`、`resampler_stage`、标量内核 `fir_kernel_fallback`、`fft`、`channel_buffer`、链路骨架（`dsp_graph`/`dsp_state`） |
-| **判据与工具** | `sp-null`（位精确/失真对照）、`sp-design`（滤波器设计与测量）、**70 个自包含用例**、`test_framework.hpp` |
+| **判据与工具** | `sp-null`（位精确/失真对照）、`sp-design`（滤波器设计与测量）、**71 个自包含用例**、`test_framework.hpp` |
 | **读取与量化规则** | `wav_reader`、`flac_reader`（dr_flac）、`pcm_format`（"32 位容器 + 24 位有效必须左对齐"那条判据的实现） |
 | **工具头** | `utf8_path`（非 ASCII 路径）、`console`（UTF-8 控制台） |
 | **方法（比代码更重要）** | 位精确是可判据的 / 必须自报 / 判据要有牙 / 注释里不许有猜的数 / 一次一件 / 零警告 + 全绿 |
@@ -161,8 +161,8 @@ FLAC（`dr_flac`）+ ASIO（**只做 PCM**）。判据同 M1，两条路径各�
 |---|---|
 | 构建 | MinGW g++ **16.2.0** + CMake 4.4.4 + Ninja 1.13.2，`RelWithDebInfo` |
 | 警告 | **零警告**（`-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion` 全开） |
-| 判据 | `sp-tests`：**用例 70 个，失败 0 个，断言失败 0 处**；`ctest` 1/1 通过 |
-| 可重现性 | 从**已提交的干净克隆**重新配置 / 编译 / 跑判据：**零警告、70/70**（证明提交的树是自足的，没有漏文件） |
+| 判据 | `sp-tests`：**用例 71 个，失败 0 个，断言失败 0 处**；`ctest` 1/1 通过 |
+| 可重现性 | 从**已提交的干净克隆**重新配置 / 编译 / 跑判据：**零警告、71/71**（证明提交的树是自足的，没有漏文件） |
 | 规模 | `src/` 36 个文件 ≈ 0.2 MB；`tests/` 13 个；`tools/` 2 个；`third_party/` 0.6 MB |
 | 未做 | M1（WASAPI 独占路径）、播放器可执行文件本身 —— 目前只有库 + 两个工具 + 判据 |
 
@@ -172,7 +172,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build
 ctest --test-dir build --output-on-failure
 
-.\build\bin\sp-tests.exe                                   # 直接跑判据（70 个）
+.\build\bin\sp-tests.exe                                   # 直接跑判据（71 个）
 .\build\bin\sp-design.exe --taps 8192 --cutoff 0.05 --atten 120 --sweep   # 滤波器设计与测量
 ```
 
@@ -188,7 +188,7 @@ docs/          ★ 所有文档：计划.md（执行入口）、审核、依据�
 src/core/      线程池、CPU 能力探测、UTF-8 路径与控制台
 src/dsp/       滤波器设计/策略、FIR 内核与阶段、多相重采样、FFT、链路骨架、幅频曲线
 src/io/        WAV 读取、FLAC（dr_flac）、PCM 量化/左对齐规则、ASIO 枚举
-tests/         70 个自包含用例（不依赖任何外部素材）+ 判据框架
+tests/         71 个自包含用例（不依赖任何外部素材）+ 判据框架
 tests/fixtures/ 入库的小夹具（FLAC，各约 8 KB；生成链与编码器身份见该目录 README）
 tools/         sp-null（位精确对照）、sp-design（滤波器设计与测量）、check-doc-links.ps1（文档链接判据）
 third_party/   dr_flac.h（单头 FLAC 解码：复用 + 三条判据）、asio_sdk（ASIO 头 + NOTICE）
@@ -212,7 +212,7 @@ build/         构建树（不入库）；sp_test_fixtures/ 是判据运行时�
 | **32 位容器 + 24 位有效** | "24 位有效 / 32 位容器必须**左对齐**，低 8 位恒为 0"。写满会让驱动把低 8 位当噪声（听感像失真）而所有流层指标正常。判据在 `tests/test_pcm_format.cpp` |
 | **非 ASCII 路径** | Windows 上 `main(argc, argv)` 的窄 argv 按 **ANSI** 代码页转换；`std::ifstream`/`fopen` 也按 ANSI 解释路径。必须：参数走 `GetCommandLineW` + `CommandLineToUtf8`，打开文件走 `_wfopen`（`src/core/include/hrp/utf8_path.hpp` 里有现成的 `open_utf8_read` / `path_from_utf8` / `path_to_utf8`） |
 | **独占模式的格式协商** | 请求被拒时要**逐级退让并自报**（旧仓库实测：请求 5644800 Hz 被拒 → 自动改用 96000 Hz，必须说明） |
-| **`fseek` 的 32 位溢出** | `std::fseek(..., static_cast<long>(off))` 在 Windows 上 `long` 是 32 位，>2 GB 会**回绕且不报错**。大文件读取用 `_fseeki64` |
+| **`fseek` 的 32 位溢出** | `std::fseek(..., static_cast<long>(off))` 在 Windows 上 `long` 是 32 位，>2 GB 会**回绕且不报错**。**本仓库已统一走 `src/core/include/hrp/file_offset.hpp`**（`seek_file` / `tell_file` / `file_size`；Windows 用 `_fseeki64`/`_ftelli64`）—— 不要再直接调 `std::fseek`。实测形状（B3）：2.5 GB 的 WAV `open()` 与帧数都正常，**只有 `seek_frame` 往深处跳时失败**（`static_cast<long>(2_299_999_960)` 溢出）。判据 `tests/test_file_offset.cpp`；>2 GB 路径用 `tools/dev/` 的探针手工验证 |
 | **null 门槛要按位深折算** | "100 dB"不是普适门槛。以 −9.1 dBFS 参考（RMS 0.35）为例，**1 LSB** 残余对应：16 位 ≈ **81.2 dB**、24 位 ≈ **129.4 dB**、32 位 ≈ **177.5 dB**。⇒ 100 dB 在 16 位下**严于** 1 LSB，在 24 位下却**允许约 29 LSB** 残余。判据要么按位深给门槛（16 位 ≥100 / 24 位 ≥130 / 32 位 ≥178），要么直接要求**残余恒 0**。`sp-null --threshold` 可调（2026-10-16 实测：1 LSB 差异在 1000 帧里给出 **111.28 dB** 深度） |
 | **控制台 UTF-8** | 中文输出乱码：`ConsoleUtf8`（`src/core/include/hrp/console.hpp`）临时把代码页设为 65001 |
 | **判据写夹具的位置** | **写到构建树内（当前工作目录），不要写 `%TEMP%`**。实测：受限环境里子进程写 `%TEMP%` 会被拒（`std::ofstream` 直接失败，`errno=13`），判据于是报"无法打开文件"，**看起来像解码器坏了**。本仓库已按此实现（`test_wav_reader.cpp` 写 `./sp_test_fixtures/`） |
