@@ -508,11 +508,17 @@ int main(int argc, char** argv) {
         std::printf("判定      : FAIL（%s）\n", err.c_str());
         return 1;
     }
-    // 判定：没有超时、没有提交失败、源被完整送出
-    const bool source_complete = (source_limit == 0) || (src.produced() >= source_limit);
-    std::printf("判定      : %s\n",
-                (st.timeouts == 0 && st.submit_failures == 0 && source_complete)
-                    ? "PASS（无等待超时、无提交失败、源已完整送出）"
-                    : "FAIL（见上面的计数）");
-    return (st.timeouts == 0 && st.submit_failures == 0 && source_complete) ? 0 : 1;
+    // 判定：没有超时、没有提交失败、且"该送出的都送出了"。
+    // ★ 源比 --seconds 短时，源播完就是正常结束 ★ —— 不能拿"没到限制"当失败
+    // （实测踩过：2 秒素材 + --seconds 10 被判 FAIL，而播放本身完全正常、零欠载）。
+    const bool reached_limit = (source_limit != 0) && (src.produced() >= source_limit);
+    const bool source_done = src.at_end() && (src.produced() > 0);
+    const bool complete = (source_limit == 0) ? source_done : (reached_limit || source_done);
+    const bool pass = (st.timeouts == 0) && (st.submit_failures == 0) && complete;
+    std::printf("结束方式  : %s\n",
+                reached_limit ? "达到 --seconds 限制"
+                              : (source_done ? "源已播完（比限制短）" : "提前结束（异常）"));
+    std::printf("判定      : %s\n", pass ? "PASS（无等待超时、无提交失败、数据已完整送出）"
+                                       : "FAIL（见上面的计数）");
+    return pass ? 0 : 1;
 }
