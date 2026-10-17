@@ -298,7 +298,16 @@ HRP_TEST(resampler_thread_count_independent) {
 }
 
 HRP_TEST(resampler_capacity_contract_is_signalled) {
-    // 容量不足必须被明确置位，而不是静默丢数据
+    // 容量不足必须被**明确拒绝**：不产出、明确置位，而且**不改变任何状态**。
+    //
+    // 契约（D2 修定，2026-10-16）：`out_capacity` 必须 >= 本块应产出数；不足时
+    //   · 返回 0（不产出）
+    //   · `last_call_capacity_limited()` 置位
+    //   · 不推进 out_index_/in_total_，也不提交历史
+    // 以前的行为是"产出到容量为止 + 丢弃剩余输入 + 推进状态"，那会让
+    // `pos_ = half_ + out_index_·r − in_total_` 逐步后退，最终读到窗口之前（越界读），
+    // 而且结果随调用次数/块长漂移。旧注释把它记成"刻意行为"——那正是 D2。
+    // 逐位级别的验证见 tests/test_resampler_contract.cpp。
     hrp::dsp::Resampler rs(make_config(44100.0, 705600.0, 64, 8));
     HRP_CHECK_EQ(rs.prepare(1, 512), true);
     hrp::dsp::ChannelBuffer in_buf(1, 512);
@@ -307,13 +316,11 @@ HRP_TEST(resampler_capacity_contract_is_signalled) {
         in_buf.channel(0)[i] = 0.1;
     }
     const std::size_t got = rs.process(in_buf, 512, small, small.capacity());
-    HRP_CHECK_EQ(got == 4, true);
-    HRP_CHECK_EQ(rs.last_call_capacity_limited(), true);
+    HRP_CHECK_EQ(got, static_cast<std::size_t>(0));       // 不产出
+    HRP_CHECK_EQ(rs.last_call_capacity_limited(), true);  // 明确置位
 
-    // 容量足够时不应置位。
-    // 注意先 reset：上一次容量受限时输入被丢弃、位置大幅后退，
-    // 那是**刻意**的行为（并已置位告知），不能拿它当第二次的初态。
-    rs.reset();
+    // 容量足够时正常产出、且不置位。
+    // ★ 这里**故意不 reset**：失败的那次没有改变任何状态 —— 这正是新契约的意义。
     hrp::dsp::ChannelBuffer big(1, rs.required_out_capacity(512));
     const std::size_t got2 = rs.process(in_buf, 512, big, big.capacity());
     HRP_CHECK_EQ(got2 > 0, true);

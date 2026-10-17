@@ -93,7 +93,10 @@ class Resampler {
 
     // 滤波器群延迟（输入样本）。输出已做读前瞻补偿，故对上层报告 0 延迟。
     [[nodiscard]] std::size_t filter_group_delay() const noexcept { return half_; }
-    [[nodiscard]] std::size_t lookahead_frames() const noexcept { return half_; }
+    // 启动时需要先攒够的输入帧数。**首个输出**要求 `pos_(= half_) + half_ ≤ in_frames`，
+    // 即 `2·half_ = taps_` 帧。曾经返回 `half_` ⇒ 少报一半，调用方按自报值喂输入
+    // 会一个输出都拿不到（D4；判据见 tests/test_resampler_contract.cpp）。
+    [[nodiscard]] std::size_t lookahead_frames() const noexcept { return taps_; }
     [[nodiscard]] std::size_t latency_frames() const noexcept { return 0; }
 
     // 上一次 process 是否因为 out_capacity 不足而丢弃了输入

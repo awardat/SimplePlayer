@@ -44,7 +44,7 @@
 | 类别 | 具体 |
 |---|---|
 | **滤波器这条线的主体** | `filter_design`、`filter_policy`、`fir_stage`、`resampler`、`resampler_stage`、标量内核 `fir_kernel_fallback`、`fft`、`channel_buffer`、链路骨架（`dsp_graph`/`dsp_state`） |
-| **判据与工具** | `sp-null`（位精确/失真对照）、`sp-design`（滤波器设计与测量）、**71 个自包含用例**、`test_framework.hpp` |
+| **判据与工具** | `sp-null`（位精确/失真对照）、`sp-design`（滤波器设计与测量）、**76 个自包含用例**、`test_framework.hpp` |
 | **读取与量化规则** | `wav_reader`、`flac_reader`（dr_flac）、`pcm_format`（"32 位容器 + 24 位有效必须左对齐"那条判据的实现） |
 | **工具头** | `utf8_path`（非 ASCII 路径）、`console`（UTF-8 控制台） |
 | **方法（比代码更重要）** | 位精确是可判据的 / 必须自报 / 判据要有牙 / 注释里不许有猜的数 / 一次一件 / 零警告 + 全绿 |
@@ -161,8 +161,8 @@ FLAC（`dr_flac`）+ ASIO（**只做 PCM**）。判据同 M1，两条路径各�
 |---|---|
 | 构建 | MinGW g++ **16.2.0** + CMake 4.4.4 + Ninja 1.13.2，`RelWithDebInfo` |
 | 警告 | **零警告**（`-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion` 全开） |
-| 判据 | `sp-tests`：**用例 71 个，失败 0 个，断言失败 0 处**；`ctest` 1/1 通过 |
-| 可重现性 | 从**已提交的干净克隆**重新配置 / 编译 / 跑判据：**零警告、71/71**（证明提交的树是自足的，没有漏文件） |
+| 判据 | `sp-tests`：**用例 76 个，失败 0 个，断言失败 0 处**；`ctest` 1/1 通过 |
+| 可重现性 | 从**已提交的干净克隆**重新配置 / 编译 / 跑判据：**零警告、76/76**（证明提交的树是自足的，没有漏文件） |
 | 规模 | `src/` 36 个文件 ≈ 0.2 MB；`tests/` 13 个；`tools/` 2 个；`third_party/` 0.6 MB |
 | 未做 | M1（WASAPI 独占路径）、播放器可执行文件本身 —— 目前只有库 + 两个工具 + 判据 |
 
@@ -172,7 +172,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build
 ctest --test-dir build --output-on-failure
 
-.\build\bin\sp-tests.exe                                   # 直接跑判据（71 个）
+.\build\bin\sp-tests.exe                                   # 直接跑判据（76 个）
 .\build\bin\sp-design.exe --taps 8192 --cutoff 0.05 --atten 120 --sweep   # 滤波器设计与测量
 ```
 
@@ -188,7 +188,7 @@ docs/          ★ 所有文档：计划.md（执行入口）、审核、依据�
 src/core/      线程池、CPU 能力探测、UTF-8 路径与控制台
 src/dsp/       滤波器设计/策略、FIR 内核与阶段、多相重采样、FFT、链路骨架、幅频曲线
 src/io/        WAV 读取、FLAC（dr_flac）、PCM 量化/左对齐规则、ASIO 枚举
-tests/         71 个自包含用例（不依赖任何外部素材）+ 判据框架
+tests/         76 个自包含用例（不依赖任何外部素材）+ 判据框架
 tests/fixtures/ 入库的小夹具（FLAC，各约 8 KB；生成链与编码器身份见该目录 README）
 tools/         sp-null（位精确对照）、sp-design（滤波器设计与测量）、check-doc-links.ps1（文档链接判据）
 third_party/   dr_flac.h（单头 FLAC 解码：复用 + 三条判据）、asio_sdk（ASIO 头 + NOTICE）

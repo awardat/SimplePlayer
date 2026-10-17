@@ -50,6 +50,24 @@ double DspChain::rate_at_position(std::size_t position) const noexcept {
     return sample_rate_ * total_ratio_;
 }
 
+// 位置 p 处"一级实际可能收到的最大帧数"。
+//
+// ★ D1 ★：变率阶段**之后**的阶段收到的是被放大的帧数（max_frames × 累计比率）。
+// 以前每一级都拿链输入的块长 ⇒ FIR 按小窗口分配历史 ⇒ 越界写（实测发布构建堆破坏）。
+std::size_t DspChain::max_frames_at_position(std::size_t position) const noexcept {
+    if (position == kTapBeforeAnyStage) {
+        // 链输入侧：调用方保证不超过 max_frames_，不需要留量
+        return max_frames_;
+    }
+    double ratio = total_ratio_;
+    if (position != kTapFinalOutput) {
+        const std::size_t idx = position - 1;
+        ratio = (idx < cum_ratio_.size()) ? cum_ratio_[idx] : total_ratio_;
+    }
+    return static_cast<std::size_t>(static_cast<double>(max_frames_) * ratio) +
+           kChainSlackFrames + 1;
+}
+
 bool DspChain::prepare(double sample_rate, unsigned input_channels, std::size_t max_frames,
                        std::string& error) {
     error.clear();
@@ -61,6 +79,7 @@ bool DspChain::prepare(double sample_rate, unsigned input_channels, std::size_t 
     capacity_limited_ = false;
     cum_ratio_.clear();
     cum_ratio_.reserve(stages_.size());
+    stage_max_frames_.assign(stages_.size(), 0);
 
     // 逐级校验：第 0 级的输入必须等于链输入，之后逐级衔接
     unsigned expected_in = input_channels;
@@ -101,19 +120,23 @@ bool DspChain::prepare(double sample_rate, unsigned input_channels, std::size_t 
         scratch_.emplace_back(info.output_channels, cap);
     }
 
-    // 逐级 prepare：**采样率按位置传播**。这一条必须做对 ——
-    // 重采样器之后的 FIR 若以为自己还在原采样率，滤波器设计与延迟换算都会错。
+    // 逐级 prepare：**采样率与 max_frames 都按位置传播**。
+    //   · 采样率：重采样器之后的 FIR 若以为自己还在原采样率，滤波器设计与延迟换算都会错；
+    //   · max_frames：变率阶段之后的阶段会收到被放大的帧数（D1）。
     double rate = sample_rate;
     for (std::size_t i = 0; i < stages_.size(); ++i) {
-        stages_[i]->prepare(rate, max_channels, max_frames_);
+        const std::size_t stage_frames = max_frames_at_position(i);
+        stage_max_frames_[i] = stage_frames;
+        stages_[i]->prepare(rate, max_channels, stage_frames);
         if (!stages_[i]->validate(error)) {
             return false;
         }
         rate *= stages_[i]->info().rate_ratio;
     }
-    // 抽头的采样率同样按位置决定
+    // 抽头的采样率与帧数同样按位置决定（位置 0 = 链输入）
     for (const TapSlot& slot : taps_) {
-        slot.tap->prepare(rate_at_position(slot.position), max_channels, max_frames_);
+        slot.tap->prepare(rate_at_position(slot.position), max_channels,
+                          max_frames_at_position(slot.position));
     }
     return true;
 }
@@ -160,6 +183,15 @@ std::size_t DspChain::process_io(const ChannelBuffer& in, std::size_t in_frames,
             ChannelBuffer& dst = (i == last) ? out : scratch_[i];
             const std::size_t cap =
                 (i == last) ? std::min(out_capacity, dst.capacity()) : dst.capacity();
+
+            // 运行期防线（D1）：本级实际收到的帧数不得超过它在 prepare 时**声明**的容量。
+            // prepare 已按位置算过，正常不会触发；一旦触发说明容量推断与实际不符 ——
+            // 此时**明确失败**，绝不让阶段按旧容量去写（那曾导致发布构建堆破坏）。
+            if (i < stage_max_frames_.size() && frames > stage_max_frames_[i]) {
+                capacity_limited_ = true;
+                out.set_frames(0);
+                return 0;
+            }
 
             std::size_t got = 0;
             if (stages_[i]->info().rate_changing()) {

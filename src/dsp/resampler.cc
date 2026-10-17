@@ -147,14 +147,33 @@ std::size_t Resampler::process(const ChannelBuffer& in, std::size_t in_frames, C
     const double r = ratio();
     const double half = static_cast<double>(half_);
     const double in_f = static_cast<double>(in_frames);
+
+    // 运行期防线：窗口坐标下界。base = w + half_ + floor(p) + 1，最小读索引 = half_ + floor(pos_) + 1。
+    // 若 pos_ 已经退到窗口之前（上游长期违反容量契约的历史后果），宁可明确失败也不越界读。
+    if (pos_ < -half - 1.0) {
+        out.set_frames(0);
+        capacity_limited_ = true;
+        return 0;
+    }
+
+    // 先按"容量无限"算本块**应该**产出多少。上界取 out_capacity + 1 就够判定"是否超容量"，
+    // 同时避免 ratio 极小时的超长循环或整数溢出。
     std::size_t produced = 0;
-    while (produced < out_capacity &&
-           (pos_ + static_cast<double>(produced) * r + half) <= in_f) {
+    const std::size_t upper = out_capacity + 1;
+    while (produced < upper && (pos_ + static_cast<double>(produced) * r + half) <= in_f) {
         ++produced;
     }
-    // 容量不足会丢弃尚未消费的输入 —— 不静默，置位让上层能发现
-    capacity_limited_ =
-        (produced == out_capacity) && ((pos_ + static_cast<double>(produced) * r + half) <= in_f);
+
+    // ★ 容量契约（D2）★
+    // 以前：产出到容量为止 + 丢弃剩余输入 + 推进状态 ⇒ `pos_ = half_ + out_index_·r − in_total_`
+    // 越来越负 ⇒ 读到窗口之前（越界读），而且结果随调用次数/块长漂移。
+    // 现在：**明确失败且不改变任何状态**；调用方下次给足容量，结果与"一次给足"逐位相同。
+    if (produced > out_capacity) {
+        out.set_frames(0);
+        capacity_limited_ = true;
+        return 0;
+    }
+    capacity_limited_ = false;
 
     // 3) 逐通道产出。各通道状态完全独立 → 与线程数无关（测试覆盖）
     auto body = [&](std::size_t begin, std::size_t end) {

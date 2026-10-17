@@ -1,36 +1,38 @@
-// HRPlayer —— DSP 阶段链与只读抽头
+// SimplePlayer —— DSP 阶段链与只读抽头
 //
-// §13 决定 5：**阶段链带声明的输入/输出通道数**。
-//   矩阵会改变通道数（5.1 → 2.0 下混），所以"端到端通道数恒定"的假设一定会破。
+// 阶段链带**声明的输入/输出通道数**：矩阵会改变通道数（5.1 → 2.0 下混），
+// 所以"端到端通道数恒定"的假设一定会破。
 //
-// §13.5：链的入口是**"处理这一刻时间块的所有通道"**，而不是"单通道单块"。
-//   实测 FIR 是加载带宽受限（§11.8），因此默认并行方式是"同一时间块内所有通道
-//   在同一线程顺序处理"（系数跨通道复用），把并行度留给时间块——而不是每通道一线程。
+// 链的入口是**"处理这一刻时间块的所有通道"**，而不是"单通道单块"。
+// 实测 FIR 是加载带宽受限，因此默认并行方式是"同一时间块内所有通道在同一线程顺序处理"
+// （系数跨通道复用），把并行度留给时间块 —— 而不是每通道一线程。
 //
-// §14.4：**只读抽头（AudioTap）在接口上就没有输出缓冲**，因此结构上不可能改变音频，
-//   这正是"电平表不破坏 bit-perfect"的保证方式。
+// **只读抽头（AudioTap）在接口上就没有输出缓冲**，因此结构上不可能改变音频，
+// 这正是"电平表不破坏 bit-perfect"的保证方式。
 //
-// 延迟记账：StageInfo::latency_frames 是"并行分支相加时需要对齐补偿的延迟"。
-//   这是插件宿主讨论（记录文档《HRPlayer-插件宿主-讨论记录.md》）指出的最易忽视项，
-//   因此在骨架阶段就把钩子留好。
+// 延迟记账：StageInfo::latency_frames 是"并行分支相加时需要对齐补偿的延迟"，
+// 在骨架阶段就把钩子留好。
 //
 // ---------------------------------------------------------------------------
-// 变率阶段（本次新增）
+// 变率阶段 与 max_frames 的按位置传播（D1）
 // ---------------------------------------------------------------------------
-// 重采样器会改变帧数：`process(in, out, frames)` 那种"输入输出同帧数"的契约对
-// 它不成立，将来的 DSD 调制器（PCM 帧 → DSD 位）也一样。因此：
-//   · StageInfo 增加 `rate_ratio`（输出帧数/输入帧数），默认 1.0；
-//   · DspStage 增加 `process_varying()`，**只有变率阶段需要实现它**；
-//   · DspChain 增加 `process_io()`：消费 N 帧、产出至多 M 帧、返回实际帧数。
-//     无变率阶段时它与原来的 `process()` 完全等价（有测试守着）。
+// 重采样器会改变帧数：`process(in, out, frames)` 那种"输入输出同帧数"的契约对它不成立。因此：
+//   · StageInfo 有 `rate_ratio`（输出帧数/输入帧数），默认 1.0；
+//   · DspStage 有 `process_varying()`，**只有变率阶段需要实现它**；
+//   · DspChain 有 `process_io()`：消费 N 帧、产出至多 M 帧、返回实际帧数。
 //
-// **采样率按位置传播**：第 i 级拿到的采样率是"链输入率 × 前 i 级的 ratio 之积"，
-// 抽头同理（位置 p 观察第 p-1 级的输出）。这一条必须做对——否则重采样器之后的
+// ★ 关键（曾经做错、后果是堆破坏）：**每一级的 `max_frames` 必须按它所在的位置算**，
+//   即"链输入帧数 × 该级输入侧的累计比率"。变率阶段之后的 FIR 实际会收到被放大的帧数，
+//   若仍按链输入的块长分配窗口，就会**越界写**。
+//
+// **采样率同样按位置传播**：第 i 级拿到的采样率是"链输入率 × 前 i 级的 ratio 之积"，
+// 抽头同理（位置 p 观察第 p-1 级的输出）。这一条必须做对 —— 否则重采样器之后的
 // FIR 会以为自己还在 44.1 kHz，滤波器设计、RMS 窗口、延迟换算全都会错。
 #pragma once
 
 #include "hrp/channel_buffer.hpp"
 
+#include <cmath>
 #include <cstddef>
 #include <limits>
 #include <memory>
@@ -52,7 +54,11 @@ struct StageInfo {
     double rate_ratio = 1.0;
     const char* name = "stage";
 
-    [[nodiscard]] bool rate_changing() const noexcept { return rate_ratio != 1.0; }
+    // 注意：**不能**写 `rate_ratio != 1.0` —— 浮点噪声会把 1.0 判成"变率"，
+    // 于是链改走 process_varying、帧数不再守恒（D3 的根因之一）。
+    [[nodiscard]] bool rate_changing() const noexcept {
+        return std::abs(rate_ratio - 1.0) > 1e-12;
+    }
 };
 
 // 会改变音频的阶段
@@ -61,7 +67,8 @@ public:
     virtual ~DspStage() = default;
 
     [[nodiscard]] virtual StageInfo info() const = 0;
-    // max_frames：链将使用的最大块大小（需要缓冲历史/延迟线的阶段必须按它分配）
+    // max_frames：**本阶段实际可能收到的最大帧数**（不是链输入的块长！见文件头 D1 说明）。
+    // 需要缓冲历史/延迟线的阶段必须按它分配。
     virtual void prepare(double sample_rate, unsigned max_channels,
                          std::size_t max_frames) = 0;
     virtual void process(const ChannelBuffer& in, ChannelBuffer& out, std::size_t frames) = 0;
@@ -113,7 +120,9 @@ public:
     [[nodiscard]] double rate_ratio() const noexcept { return total_ratio_; }
     [[nodiscard]] double input_sample_rate() const noexcept { return sample_rate_; }
     [[nodiscard]] double output_sample_rate() const noexcept { return sample_rate_ * total_ratio_; }
-    [[nodiscard]] bool rate_changing() const noexcept { return total_ratio_ != 1.0; }
+    [[nodiscard]] bool rate_changing() const noexcept {
+        return std::abs(total_ratio_ - 1.0) > 1e-12;
+    }
     // 给定输入帧数，输出缓冲至少要多大（含变率进位留量）
     [[nodiscard]] std::size_t required_out_capacity(std::size_t in_frames) const noexcept;
     // 上一次 process_io 是否因容量不足被链自己截断（变率阶段内部的截断由该阶段自行报告）
@@ -129,11 +138,16 @@ private:
 
     // 位置 p 处的采样率（0 = 链输入，kTapFinalOutput = 链输出，其余为第 p 级输出）
     [[nodiscard]] double rate_at_position(std::size_t position) const noexcept;
+    // 位置 p 处的"最大帧数"（0 = 链输入，kTapFinalOutput = 链输出，其余为第 p 级输出）
+    [[nodiscard]] std::size_t max_frames_at_position(std::size_t position) const noexcept;
 
     std::vector<std::shared_ptr<DspStage>> stages_;
     std::vector<TapSlot> taps_;
     std::vector<ChannelBuffer> scratch_;  // 每级 stage 一个中间缓冲（按累计比率扩容）
     std::vector<double> cum_ratio_;       // 第 i 级之后的累计比率
+    // 每级 prepare 时**声明**的 max_frames（运行期防线用：实际传入超过它就必须明确失败，
+    // 而不是越界写 —— D1 的后果曾是发布构建堆破坏）
+    std::vector<std::size_t> stage_max_frames_;
 
     double sample_rate_ = 48000.0;
     double total_ratio_ = 1.0;

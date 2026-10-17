@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace hrp::dsp {
 
@@ -21,6 +22,7 @@ StageInfo ResamplerStage::info() const {
 
 void ResamplerStage::prepare(double sample_rate, unsigned max_channels, std::size_t max_frames) {
     prepared_ = false;
+    bypass_ = false;
     prepared_input_rate_ = sample_rate;
     if (channels_ == 0 || max_channels < channels_ || max_frames == 0) {
         return;
@@ -29,6 +31,15 @@ void ResamplerStage::prepare(double sample_rate, unsigned max_channels, std::siz
     // 这里不做"自动改正"：静默用错比值比直接失败危险得多。
     const double tol = 1e-9 * std::max(1.0, std::abs(sample_rate));
     if (!(std::abs(sample_rate - config_.in_rate) <= tol)) {
+        return;
+    }
+    // ★ D3：输入率 == 输出率 ⇒ **位精确旁通** ★
+    // 仍然建 Resampler 跑多相插值的话：① passband_scale=0.98 的低通会改变样值；
+    // ② 读前瞻会让首批少产出、帧数不再守恒。两者都是"默默处理了"，违反不变量 1。
+    const double rate_tol = 1e-12 * std::max(1.0, std::abs(config_.in_rate));
+    if (std::abs(config_.out_rate - config_.in_rate) <= rate_tol) {
+        bypass_ = true;
+        prepared_ = true;
         return;
     }
     rs_ = Resampler(config_);
@@ -67,6 +78,20 @@ std::size_t ResamplerStage::process_varying(const ChannelBuffer& in, std::size_t
     if (!prepared_) {
         out.set_frames(0);
         return 0;
+    }
+    if (bypass_) {
+        // 位精确旁通：直接拷贝，帧数与内容都不变。
+        // 容量不足时**明确失败**（不产出、不截断）—— 与 Resampler 的契约一致。
+        if (in_frames > out_capacity) {
+            out.set_frames(0);
+            return 0;
+        }
+        const unsigned n_ch = std::min(channels_, std::min(in.channels(), out.channels()));
+        for (unsigned c = 0; c < n_ch; ++c) {
+            std::memcpy(out.channel(c), in.channel(c), in_frames * sizeof(double));
+        }
+        out.set_frames(in_frames);
+        return in_frames;
     }
     return rs_.process(in, in_frames, out, out_capacity);
 }
