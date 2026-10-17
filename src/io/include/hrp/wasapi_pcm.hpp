@@ -65,6 +65,25 @@ struct ExclusiveFormat {
                                               unsigned channels, unsigned bits, bool is_float,
                                               unsigned valid_bits = 0);
 
+// ---- 端点能力探测（**唯一一份**：--list 与将来的 GUI 都从这里取）----
+
+struct EndpointCapabilities {
+    std::string device_id;
+    bool probed = false;  // false = 探测失败，原因在 error
+    std::string error;
+    std::vector<ExclusiveFormat> exclusive_supported;  // 设备在独占模式下接受的候选格式
+};
+
+// 探测一个端点在**独占**模式下接受哪些候选格式。
+//
+// 实现要点（实测 + 旧仓库教训）：
+//   · **一次 COM 会话 + 一个 IAudioClient** 把所有候选问一遍 —— 每个格式各自
+//     `CoCreateInstance` + `Activate` 会慢一个数量级；
+//   · 清单（`candidate_pcm_formats`）、探测（本函数）、文本化（`format_exclusive_caps`）
+//     **只有这一份实现**：旧仓库曾让两个工具各自维护一张表，结果同一端点一个报 4 项、
+//     另一个报 16 项，用户看到的就是"两个程序说法不同"。
+[[nodiscard]] EndpointCapabilities probe_endpoint_capabilities(const std::string& device_id);
+
 // 候选 PCM 格式清单（唯一一份，供 --list 与协商共用）
 [[nodiscard]] std::vector<ExclusiveFormat> candidate_pcm_formats();
 // 文本化（唯一一份 ⇒ 同一端点两次调用输出逐字节相同）

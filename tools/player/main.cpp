@@ -43,7 +43,8 @@ struct Options {
     std::string path;
     std::string device_id;
     bool list = false;
-    bool probe = false;
+    bool json = false;   // --list 的机器可读输出（给 GUI 用）
+    bool probe = false;  // 兼容旧命令行；能力探测现在默认就做
     bool dry_run = false;
     bool yes = false;
     bool strict_format = false;
@@ -64,8 +65,8 @@ void usage() {
     std::printf(
         "用法：\n"
         "  simpleplayer <文件.wav> [选项]      播放（WAV → WASAPI 独占 → 直推，不做升频）\n"
-        "  simpleplayer --list                列出活动渲染端点\n"
-        "  simpleplayer --list --probe        并探测各端点在独占模式下接受的格式\n"
+        "  simpleplayer --list                列出渲染端点**与各端点的独占支持格式**\n"
+        "  simpleplayer --list --json         同上，机器可读（给 GUI / 脚本用）\n"
         "\n"
         "选项：\n"
         "  --device <id>       指定端点（默认：系统默认渲染端点）\n"
@@ -84,9 +85,6 @@ void usage() {
 }
 
 // 播放源：预读一块，fill 从中拷贝；文件 I/O 放在 tick（设备已吃饱）里做。
-//
-// 为什么这样分：fill 在"设备正在等数据"的时刻被调用，在里面读文件会让 I/O 抖动
-// 直接变成欠载；而 tick 在 submit **之后**调用，此刻设备缓冲已满，是安全的 I/O 时点。
 class WavSource {
 public:
     [[nodiscard]] bool open(const std::string& path, std::string* error) {
@@ -100,7 +98,6 @@ public:
             }
             return false;
         }
-        // M1-g：进播放路径前统一格式 —— 帧对齐必须自洽
         if (fmt_.channels == 0 || fmt_.bytes_per_sample() == 0) {
             if (error != nullptr) {
                 *error = "WAV 的通道数或位深为 0";
@@ -111,7 +108,6 @@ public:
     }
 
     [[nodiscard]] const hrp::io::WavFormat& format() const noexcept { return fmt_; }
-    [[nodiscard]] const std::string& error() const noexcept { return error_; }
 
     // ★ 块大小必须是设备缓冲的整数倍 ★（打开设备后调用；见文件头第 1 条约束）
     void set_block_frames(std::size_t n) {
@@ -125,10 +121,9 @@ public:
         eof_ = false;
     }
 
-    // 预读一块（唯一的文件 I/O 点之一；tick 里也会调）
     bool prefetch() {
         if (pos_ < frames_) {
-            return true;  // 块内还有数据
+            return true;
         }
         if (eof_) {
             return true;
@@ -146,12 +141,11 @@ public:
         return true;
     }
 
-    // 拷贝至多 frames 帧；返回实际拷贝数（0 = 已到结尾）
     std::size_t take(hrp::dsp::ChannelBuffer& out, std::size_t frames) {
         if (pos_ >= frames_) {
             prefetch();
             if (pos_ >= frames_) {
-                return 0;  // 真的结束了
+                return 0;
             }
         }
         const std::size_t avail = frames_ - pos_;
@@ -167,7 +161,6 @@ public:
     [[nodiscard]] std::uint64_t produced() const noexcept { return produced_; }
     [[nodiscard]] bool at_end() const noexcept { return eof_ && pos_ >= frames_; }
 
-    // tick 里的补充预读：剩余不足半块就再读一块（块对齐时这只在接近结尾时发生）
     void top_up() {
         if (pos_ < frames_ && (frames_ - pos_) < block_frames_ / 2) {
             prefetch();
@@ -189,10 +182,52 @@ private:
 
 [[nodiscard]] const char* yes_no(bool b) { return b ? "是" : "否"; }
 
+// ---- --list 输出（人读 + JSON）--------------------------------------------
+//
+// 为什么要有 JSON：GUI 启动时要**读**设备清单与各端点的独占支持格式（SRC 选择界面
+// 只显示设备支持的规格）。解析中文文本既脆弱又难维护，所以给一份稳定的机器可读输出。
+
+void print_json_string(const std::string& s) {
+    std::putchar('"');
+    for (const char ch : s) {
+        const auto c = static_cast<unsigned char>(ch);
+        switch (c) {
+            case '"':
+                std::printf("\\\"");
+                break;
+            case '\\':
+                std::printf("\\\\");
+                break;
+            case '\n':
+                std::printf("\\n");
+                break;
+            case '\r':
+                std::printf("\\r");
+                break;
+            case '\t':
+                std::printf("\\t");
+                break;
+            default:
+                if (c < 0x20u) {
+                    std::printf("\\u%04x", static_cast<unsigned>(c));
+                } else {
+                    std::putchar(ch);  // UTF-8 字节直接输出（JSON 允许）
+                }
+        }
+    }
+    std::putchar('"');
+}
+
 int do_list(const Options& opt) {
     std::string err;
     const std::vector<hrp::io::AudioEndpointInfo> eps = hrp::io::enumerate_endpoints(&err);
     if (eps.empty()) {
+        if (opt.json) {
+            std::printf("{\"default_endpoint_id\":\"\",\"endpoints\":[],\"error\":");
+            print_json_string(err.empty() ? "没有活动的渲染端点" : err);
+            std::printf("}\n");
+            return 1;
+        }
         std::fprintf(stderr, "  未找到活动的渲染端点");
         if (!err.empty()) {
             std::fprintf(stderr, "：%s", err.c_str());
@@ -200,32 +235,74 @@ int do_list(const Options& opt) {
         std::fprintf(stderr, "\n");
         return 1;
     }
-    std::printf("=== 活动渲染端点（%zu 个）===\n", eps.size());
+    // 能力探测走**唯一一份**实现（wasapi_pcm 的 probe_endpoint_capabilities）：
+    // 一次 COM 会话 + 一个 IAudioClient 把候选格式问完。
+    std::vector<hrp::io::EndpointCapabilities> caps;
+    caps.reserve(eps.size());
     for (const hrp::io::AudioEndpointInfo& e : eps) {
-        std::printf("  %s%s\n", e.friendly_name.empty() ? "(无名)" : e.friendly_name.c_str(),
-                    e.is_default ? "   ← 系统默认" : "");
-        std::printf("      id       : %s\n", e.id.c_str());
-        std::printf("      混音格式 : %u Hz / %u ch / %u 位 %s（仅供参考；本播放器只做独占）\n",
-                    e.mix_rate, e.mix_channels, e.mix_bits, e.mix_is_float ? "float" : "int");
+        caps.push_back(hrp::io::probe_endpoint_capabilities(e.id));
     }
-    if (opt.probe) {
-        std::printf("\n=== 独占模式探测（每个端点 × 候选格式；可能较慢）===\n");
+
+    if (opt.json) {
+        std::string default_id;
         for (const hrp::io::AudioEndpointInfo& e : eps) {
-            std::string ok_list;
-            for (const hrp::io::ExclusiveFormat& f : hrp::io::candidate_pcm_formats()) {
-                if (hrp::io::exclusive_format_supported(e.id, f.rate, f.channels, f.bits,
-                                                        f.is_float, f.valid_bits)) {
-                    char b[48];
-                    std::snprintf(b, sizeof(b), "%u/%u/%u%s%s ", f.rate, f.channels, f.bits,
-                                  f.is_float ? "f" : "", f.valid_bits ? "(v24)" : "");
-                    ok_list += b;
-                }
+            if (e.is_default) {
+                default_id = e.id;
             }
-            std::printf("  %s\n      独占接受 : %s\n",
-                        e.friendly_name.empty() ? e.id.c_str() : e.friendly_name.c_str(),
-                        ok_list.empty() ? "（无）" : ok_list.c_str());
         }
+        std::printf("{\"default_endpoint_id\":");
+        print_json_string(default_id);
+        std::printf(",\"endpoints\":[");
+        for (std::size_t i = 0; i < eps.size(); ++i) {
+            const hrp::io::AudioEndpointInfo& e = eps[i];
+            if (i != 0) {
+                std::printf(",");
+            }
+            std::printf("{\"index\":%zu,\"id\":", i);
+            print_json_string(e.id);
+            std::printf(",\"friendly_name\":");
+            print_json_string(e.friendly_name);
+            std::printf(",\"is_default\":%s", e.is_default ? "true" : "false");
+            std::printf(",\"mix\":{\"channels\":%u,\"rate\":%u,\"bits\":%u,\"is_float\":%s}",
+                        e.mix_channels, e.mix_rate, e.mix_bits, e.mix_is_float ? "true" : "false");
+            std::printf(",\"exclusive_supported\":[");
+            const std::vector<hrp::io::ExclusiveFormat>& fs = caps[i].exclusive_supported;
+            for (std::size_t k = 0; k < fs.size(); ++k) {
+                const hrp::io::ExclusiveFormat& f = fs[k];
+                if (k != 0) {
+                    std::printf(",");
+                }
+                std::printf(
+                    "{\"rate\":%u,\"channels\":%u,\"bits\":%u,\"valid_bits\":%u,\"is_float\":%s}",
+                    f.rate, f.channels, f.bits, f.valid_bits, f.is_float ? "true" : "false");
+            }
+            std::printf("]");
+            if (!caps[i].probed) {
+                std::printf(",\"probe_error\":");
+                print_json_string(caps[i].error);
+            }
+            std::printf("}");
+        }
+        std::printf("]}\n");
+        return 0;
     }
+
+    std::printf("===== 渲染端点（%zu 个）=====\n", eps.size());
+    for (std::size_t i = 0; i < eps.size(); ++i) {
+        const hrp::io::AudioEndpointInfo& e = eps[i];
+        std::printf("  [%zu]%s %s\n", i, e.is_default ? "（默认）" : "",
+                    e.friendly_name.empty() ? "(无友好名)" : e.friendly_name.c_str());
+        std::printf("      混音格式 : %u ch / %u Hz / %u 位 %s（仅供参考；本播放器只做独占）\n",
+                    e.mix_channels, e.mix_rate, e.mix_bits, e.mix_is_float ? "float" : "int");
+        if (!caps[i].probed) {
+            std::printf("      独占支持 : （探测失败：%s）\n", caps[i].error.c_str());
+        } else {
+            std::printf("      独占支持 : %s\n",
+                        hrp::io::format_exclusive_caps(caps[i].exclusive_supported).c_str());
+        }
+        std::printf("      端点 ID  : %s\n", e.id.c_str());
+    }
+    std::printf("  注：只列 PCM 独占格式（含「32 容器 + 24 有效」这种组合）；DSD/DoP 不在本项目范围内。\n");
     return 0;
 }
 
@@ -233,7 +310,6 @@ int do_list(const Options& opt) {
 
 int main(int argc, char** argv) {
     hrp::core::ConsoleUtf8 console_utf8;
-    // 窄 argv 在 Windows 上是 ANSI 代码页转换的结果，非 ASCII 文件名会变乱码
 #ifdef _WIN32
     std::vector<std::string> arg_storage;
     std::vector<char*> arg_ptrs;
@@ -269,8 +345,10 @@ int main(int argc, char** argv) {
             return 0;
         } else if (a == "--list") {
             opt.list = true;
+        } else if (a == "--json") {
+            opt.json = true;
         } else if (a == "--probe") {
-            opt.probe = true;
+            opt.probe = true;  // 兼容旧命令行：探测现在默认就做
         } else if (a == "--dry-run") {
             opt.dry_run = true;
         } else if (a == "--yes" || a == "-y") {
@@ -331,7 +409,7 @@ int main(int argc, char** argv) {
     want.channels = fmt.channels;
     want.bits = fmt.bits_per_sample;
     want.valid_bits = (fmt.valid_bits == fmt.bits_per_sample) ? 0 : fmt.valid_bits;
-    want.is_float = false;  // 整数优先（float 只用于共享混音格式，本仓库不做）
+    want.is_float = false;
     want.buffer_ms = opt.buffer_ms;
 
     hrp::io::OutputConfig chosen = want;
@@ -387,7 +465,6 @@ int main(int argc, char** argv) {
                 out.buffer_ms(), out.device_period_ms(),
                 out.diagnostics().empty() ? "" : ("；" + out.diagnostics()).c_str());
     if (neg.sample_rate != fmt.sample_rate || neg.channels != fmt.channels) {
-        // M1-d：格式相关的意外变化必须终止并说清原因（绝不静默继续）
         std::fprintf(stderr,
                      "  ✗ 设备的实际格式与源不一致（源 %u Hz/%u ch，设备 %u Hz/%u ch）。\n"
                      "    本播放器不做重采样与通道映射：请换一个支持源格式的端点。\n",
@@ -414,12 +491,11 @@ int main(int argc, char** argv) {
     std::printf("预读块    : %zu 帧（= 设备缓冲 × 8，**必须**是设备缓冲的整数倍）\n",
                 out.buffer_frames() * 8);
     if (!src.prefetch()) {
-        std::fprintf(stderr, "  预读失败：%s\n", src.error().c_str());
+        std::fprintf(stderr, "  预读失败\n");
         return 1;
     }
 
     // ---- ⑥ 播放 ----
-    // ★ --seconds 按"源侧帧数"判定 ★（见文件头第 2 条约束）
     const std::uint64_t source_limit =
         (opt.seconds > 0.0)
             ? static_cast<std::uint64_t>(opt.seconds * static_cast<double>(neg.sample_rate))
@@ -427,7 +503,7 @@ int main(int argc, char** argv) {
     std::printf("播放      : %s\n", source_limit != 0 ? "限时播放" : "整曲");
     std::fflush(stdout);
 
-    std::uint64_t padded = 0;  // 末尾补零帧数（凑整块；判据对照时忽略这一段）
+    std::uint64_t padded = 0;
     SubmitTrace trace;
     const auto fill = [&src, &trace, &padded, source_limit](hrp::dsp::ChannelBuffer& block,
                                                            std::size_t frames) -> std::size_t {
@@ -436,7 +512,7 @@ int main(int argc, char** argv) {
         if (source_limit != 0) {
             const std::uint64_t done = src.produced();
             if (done >= source_limit) {
-                return 0;  // 到达 --seconds 限制
+                return 0;
             }
             take_want = static_cast<std::size_t>(
                 std::min<std::uint64_t>(take_want, source_limit - done));
@@ -448,9 +524,8 @@ int main(int argc, char** argv) {
             ++trace.n;
         }
         if (got == 0) {
-            return 0;  // 源结束
+            return 0;
         }
-        // 独占模式要求按**整块**提交：只在源末尾（不足一整块）时补零，并自报帧数。
         if (got < frames) {
             for (unsigned ch = 0; ch < src.format().channels; ++ch) {
                 std::memset(block.channel(ch) + got, 0, (frames - got) * sizeof(double));
@@ -459,13 +534,13 @@ int main(int argc, char** argv) {
         }
         return frames;
     };
-    const auto tick = [&src]() { src.top_up(); };  // 设备已吃饱，此刻 I/O 安全
+    const auto tick = [&src]() { src.top_up(); };
 
     hrp::io::AudioRenderer renderer;
     const bool ok = renderer.run(out, fill, 0, opt.timeout_ms, &err, tick);
     const hrp::io::WasapiOutput::Stats& st = out.stats();
 
-    // ---- ⑦ 自报（M1-e：结构化，可被脚本解析）----
+    // ---- ⑦ 自报（M1-e）----
     std::printf("\n=== 结果 ===\n");
     std::printf("提交缓冲  : %llu 次（音频 %llu + 静音排空 %llu）\n",
                 static_cast<unsigned long long>(st.buffers),
@@ -508,9 +583,6 @@ int main(int argc, char** argv) {
         std::printf("判定      : FAIL（%s）\n", err.c_str());
         return 1;
     }
-    // 判定：没有超时、没有提交失败、且"该送出的都送出了"。
-    // ★ 源比 --seconds 短时，源播完就是正常结束 ★ —— 不能拿"没到限制"当失败
-    // （实测踩过：2 秒素材 + --seconds 10 被判 FAIL，而播放本身完全正常、零欠载）。
     const bool reached_limit = (source_limit != 0) && (src.produced() >= source_limit);
     const bool source_done = src.at_end() && (src.produced() > 0);
     const bool complete = (source_limit == 0) ? source_done : (reached_limit || source_done);

@@ -362,6 +362,66 @@ bool exclusive_format_supported(const std::string& device_id, unsigned rate, uns
 #endif
 }
 
+EndpointCapabilities probe_endpoint_capabilities(const std::string& device_id) {
+    EndpointCapabilities out;
+    out.device_id = device_id;
+#ifdef _WIN32
+    ComGuard com;
+    if (!com.usable()) {
+        out.error = "COM 初始化失败：" + hex(com.hr);
+        return out;
+    }
+    IMMDeviceEnumerator* en = nullptr;
+    if (FAILED(::CoCreateInstance(CLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL,
+                                  IID_IMMDeviceEnumerator, reinterpret_cast<void**>(&en))) ||
+        en == nullptr) {
+        out.error = "创建 MMDeviceEnumerator 失败";
+        return out;
+    }
+    std::string err;
+    IMMDevice* dev = find_device(en, device_id, &err);
+    if (dev == nullptr) {
+        out.error = err.empty() ? "找不到该端点" : err;
+        en->Release();
+        return out;
+    }
+    IAudioClient* client = nullptr;
+    if (FAILED(dev->Activate(IID_IAudioClient, CLSCTX_ALL, nullptr,
+                             reinterpret_cast<void**>(&client))) ||
+        client == nullptr) {
+        out.error = "IAudioClient 激活失败";
+        dev->Release();
+        en->Release();
+        return out;
+    }
+    // 同一个 client 上把所有候选问一遍（比每个格式重建一次 COM 链快得多）
+    auto accepts = [&client](unsigned rate, unsigned bits, unsigned valid_bits) {
+        const WAVEFORMATEXTENSIBLE w = make_wfx(2, rate, bits, valid_bits, false);
+        WAVEFORMATEX* closest = nullptr;
+        const bool ok = client->IsFormatSupported(
+                            AUDCLNT_SHAREMODE_EXCLUSIVE,
+                            reinterpret_cast<const WAVEFORMATEX*>(&w), &closest) == S_OK;
+        if (closest != nullptr) {
+            ::CoTaskMemFree(closest);
+        }
+        return ok;
+    };
+    for (const ExclusiveFormat& f : candidate_pcm_formats()) {
+        if (accepts(f.rate, f.bits, f.valid_bits)) {
+            out.exclusive_supported.push_back(f);
+        }
+    }
+    client->Release();
+    dev->Release();
+    en->Release();
+    out.probed = true;
+    return out;
+#else
+    out.error = "非 Windows 平台：WASAPI 能力探测不可用";
+    return out;
+#endif
+}
+
 std::vector<ExclusiveFormat> candidate_pcm_formats() {
     std::vector<ExclusiveFormat> v;
     const unsigned rates[] = {44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000};
