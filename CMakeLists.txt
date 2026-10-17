@@ -127,4 +127,16 @@ add_executable(sp-tests
     tests/test_file_offset.cpp
 )
 target_link_libraries(sp-tests PRIVATE sp_core)
+
+# -----------------------------------------------------------------------------
+# 用例数下限（S5）：判据被"悄悄删减"时 ctest 必须失败。
+#
+# 为什么需要：判据的全部价值在于"它还在跑"。以前发生过判据被注释吞掉（`minimum_phase` 那条），
+# 于是断言永不执行、而输出依旧"全绿"。把用例数写进 ctest 的通过条件后，**只要判据集合变了**
+# 就会失败 —— 那正是应该有人解释一下的时刻。
+#
+# 加/删用例后请同步这个数字（一次有意的改动，而不是无声的漂移）。
+set(SP_TEST_CASE_COUNT 71)
 add_test(NAME sp-tests COMMAND sp-tests)
+set_tests_properties(sp-tests PROPERTIES
+    PASS_REGULAR_EXPRESSION "用例 ${SP_TEST_CASE_COUNT} 个，失败 0 个")
