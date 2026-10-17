@@ -213,6 +213,7 @@ build/         构建树（不入库）；sp_test_fixtures/ 是判据运行时�
 | **非 ASCII 路径** | Windows 上 `main(argc, argv)` 的窄 argv 按 **ANSI** 代码页转换；`std::ifstream`/`fopen` 也按 ANSI 解释路径。必须：参数走 `GetCommandLineW` + `CommandLineToUtf8`，打开文件走 `_wfopen`（`src/core/include/hrp/utf8_path.hpp` 里有现成的 `open_utf8_read` / `path_from_utf8` / `path_to_utf8`） |
 | **独占模式的格式协商** | 请求被拒时要**逐级退让并自报**（旧仓库实测：请求 5644800 Hz 被拒 → 自动改用 96000 Hz，必须说明） |
 | **`fseek` 的 32 位溢出** | `std::fseek(..., static_cast<long>(off))` 在 Windows 上 `long` 是 32 位，>2 GB 会**回绕且不报错**。大文件读取用 `_fseeki64` |
+| **null 门槛要按位深折算** | "100 dB"不是普适门槛。以 −9.1 dBFS 参考（RMS 0.35）为例，**1 LSB** 残余对应：16 位 ≈ **81.2 dB**、24 位 ≈ **129.4 dB**、32 位 ≈ **177.5 dB**。⇒ 100 dB 在 16 位下**严于** 1 LSB，在 24 位下却**允许约 29 LSB** 残余。判据要么按位深给门槛（16 位 ≥100 / 24 位 ≥130 / 32 位 ≥178），要么直接要求**残余恒 0**。`sp-null --threshold` 可调（2026-10-16 实测：1 LSB 差异在 1000 帧里给出 **111.28 dB** 深度） |
 | **控制台 UTF-8** | 中文输出乱码：`ConsoleUtf8`（`src/core/include/hrp/console.hpp`）临时把代码页设为 65001 |
 | **判据写夹具的位置** | **写到构建树内（当前工作目录），不要写 `%TEMP%`**。实测：受限环境里子进程写 `%TEMP%` 会被拒（`std::ofstream` 直接失败，`errno=13`），判据于是报"无法打开文件"，**看起来像解码器坏了**。本仓库已按此实现（`test_wav_reader.cpp` 写 `./sp_test_fixtures/`） |
 | **诊断输出** | 测试进程必须 `setvbuf(stdout, nullptr, _IONBF, 0)`：崩溃时块缓冲不冲出，"崩在哪个用例"就变成猜谜（不能用 `_IOLBF`+size=0，那会分配 0 字节缓冲，输出被截成半行） |

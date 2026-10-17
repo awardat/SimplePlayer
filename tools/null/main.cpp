@@ -1,4 +1,4 @@
-// hrp-null —— 失真判据工具（对应 音响失真-听感描述规范 §4）
+// sp-null —— 失真判据工具（对应 音响失真-听感描述规范 §4）
 //
 // 为什么要有这个工具：本轮排查"听起来像 IMD"的失真时，同一个判据用**手写脚本**做了三遍，
 // 三遍都错（读错字节宽度 / 混算 L↔R / 非整数周期导致假杂散），其中一次差点得出
@@ -6,16 +6,26 @@
 //
 // 两种用法：
 //   1) 两路对照（null test）
-//        hrp-null A.raw B.raw [--raw 32 2 48000] [--skip n] [--frames n] [--top k]
+//        sp-null A.raw B.raw [--raw 32 2 48000] [--skip n] [--frames n] [--top k]
 //      逐样值相减，给出残余峰值/RMS/null 深度，以及残余频谱的前 k 个峰（看残余"形状"）。
 //
 //   2) 单音杂散分析
-//        hrp-null A.raw --spur 1000 [--probes 1500,2500,7300] [--harmonics 6] ...
+//        sp-null A.raw --spur 1000 [--probes 1500,2500,7300] [--harmonics 6] ...
 //      要求所有分析频率在取样长度内为**整数周期**；否则工具会明确拒绝给结论
 //      （非整数周期的泄漏会把干净信号抬成 -68 dBc 的假杂散）。
 //
-// 输入是**原始 PCM**（正是 HRP_DUMP_PCM 转储出来的东西），不是 WAV。
+// 输入是**原始 PCM**（正是 SP_DUMP_PCM 转储出来的东西），不是 WAV。
+//
+// ★ 退出码约定（B1，2026-10-16 加）★
+//   0 = PASS   判定通过（null 深度 ≥ 门槛；或该模式未要求判定）
+//   1 = FAIL   判定不通过（null 深度不足 / 两路长度不等 / 残余可闻）
+//   2 = 用法错误，或**拒绝给结论**（参数无效、spur 非整数周期、基频无能量）
+//
+// 为什么必须有它：判据工具要能**下结论**。曾经的形态是"打印一个数字然后恒 exit 0" ——
+// 实测过两路长度不等也照样打印"完全抵消"并退出 0，于是 M1 的判据 1（null 深度 ≥ 门槛）
+// 根本无法自动判定。"打印了结论"和"给出了结论"是两件事。
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -51,25 +61,33 @@ struct Options {
     double masking = 12.0;    // 掩蔽偏移
     // 是否已从 WAV 取过格式（第一个文件决定；第二个必须与之一致）
     bool format_from_wav = false;
+    // ---- B1：判定相关 ----
+    double null_threshold_db = 100.0;  // null 模式：深度 ≥ 该值才算通过
+    bool frames_given = false;         // 是否显式给了 --frames（决定"长度不等"算不算失败）
+    bool fail_if_audible = false;      // audibility：显式要求"残余可闻即失败"
 };
 
 void usage() {
     std::printf(
         "用法：\n"
-        "  hrp-null A.raw B.raw [选项]              两路对照（null test）\n"
-        "  hrp-null A.raw --spur <f0> [选项]        单音杂散分析\n"
-        "  hrp-null 信号.raw 残余.raw --audibility   可闻性余量（规范 §4.3）\n"
+        "  sp-null A.raw B.raw [选项]              两路对照（null test，给出判定与退出码）\n"
+        "  sp-null A.raw --spur <f0> [选项]        单音杂散分析\n"
+        "  sp-null 信号.raw 残余.raw --audibility   可闻性余量（规范 §4.3）\n"
         "\n"
         "选项：\n"
-        "  --raw <bits> <ch> <rate>   原始 PCM 参数（默认 32 2 48000）\n"
+        "  --raw <bits> <ch> <rate>   原始 PCM 参数（默认 32 2 48000；位宽支持 16/24/32）\n"
         "  --skip <frames>            跳过开头（默认 0；用于躲开淡入/半填缓冲）\n"
-        "  --frames <n>               分析多少帧（默认全部）\n"
+        "  --frames <n>               分析多少帧（默认全部；显式给出时两路会裁到同一长度）\n"
         "  --channel <n>              分析第几个通道（默认 0）\n"
         "  --top <k>                  null 模式：残余频谱前 k 个峰（默认 8）\n"
+        "  --threshold <dB>           null 模式：判定门槛（默认 100；深度 ≥ 该值算通过）\n"
+        "  --fail-if-audible          audibility 模式：残余可闻即判失败（默认只报告不判定）\n"
         "  --harmonics <k>            spur 模式：分析到几倍频（默认 6）\n"
         "  --probes a,b,c             spur 模式：额外探测的非谐波频率\n"
         "  --spl <dB>                 audibility：0 dBFS 对应声压级（默认 90）\n"
         "  --masking <dB>             audibility：掩蔽偏移（默认 12）\n"
+        "\n"
+        "退出码：0 = PASS，1 = FAIL（判定不通过），2 = 用法错误 / 拒绝给结论\n"
         "\n"
         "判据来源：reports/音响失真-听感描述规范.md §4.1（残余/null）、§4.2（电平斜率）、\n"
         "          §4.3（掩蔽余量）。§4.3 为**简化模型**，阈值须本机标定。\n");
@@ -154,38 +172,46 @@ void usage() {
     std::FILE* f = hrp::core::open_utf8_read(path);
     if (f == nullptr) {
         // ★ 打开失败必须给出**可执行的下一步**，而不是一句"打不开" ★
-        // 起因（用户实测）：他先跑了 `hrp-null 源.wav out.raw`，而 out.raw **还没产生** ——
+        // 起因（用户实测）：他先跑了 `sp-null 源.wav out.raw`，而 out.raw **还没产生** ——
         // 转储需要**一次真实播放**（要送到设备上才谈得上"送给设备的字节"）。
         // 原先只报"打不开：.\out.raw"，看不出是"路径写错"还是"根本没转储"。
         *error = "打不开：" + path +
                  "\n  这个文件是**原始 PCM 转储**，需要先由一次真实播放产生：\n"
-                 "     $env:HRP_DUMP_PCM = \"$PWD\\out.raw\"\n"
-                 "     .\\hrp-play.exe <源文件> --seconds 2      # 必须真的播放（要设备）\n"
-                 "     Remove-Item Env:\\HRP_DUMP_PCM\n"
-                 "  播放结束时 hrp-play 会自报「内容转储 : <路径>（N 字节；格式 x 位/y ch/z Hz）」，\n"
+                 "     $env:SP_DUMP_PCM = \"$PWD\\out.raw\"\n"
+                 "     .\\simpleplayer.exe <源文件> --seconds 2      # 必须真的播放（要设备）\n"
+                 "     Remove-Item Env:\\SP_DUMP_PCM\n"
+                 "  播放结束时后端会自报「内容转储 : <路径>（N 字节；格式 x 位/y ch/z Hz）」，\n"
                  "  照它给的命令行再跑本工具即可（格式会自动取源文件的，不需要 --raw）。";
         return false;
     }
+    // ★ 64 位定位（B3 的同类问题：这里先按 64 位读，不再用 32 位 long）★
+#if defined(_WIN32)
+    _fseeki64(f, 0, SEEK_END);
+    const long long size_ll = _ftelli64(f);
+    _fseeki64(f, 0, SEEK_SET);
+#else
     std::fseek(f, 0, SEEK_END);
-    const long size = std::ftell(f);
+    const long long size_ll = static_cast<long long>(std::ftell(f));
     std::fseek(f, 0, SEEK_SET);
-    if (size <= 0) {
+#endif
+    if (size_ll <= 0) {
         std::fclose(f);
         *error = "空文件：" + path;
         return false;
     }
+    const std::size_t size = static_cast<std::size_t>(size_ll);
     const std::size_t bytes_per_sample = o.bits / 8u;
     const std::size_t bytes_per_frame = bytes_per_sample * o.channels;
     // ★ 结构性防线 ★：长度必须能被帧长整除。
     // 本项目曾用错位宽读转储并基于它做分析；不能整除时只能说明格式参数不对，
     // 这时**必须拒绝**而不是"忠实地分析垃圾"。
-    if ((static_cast<std::size_t>(size) % bytes_per_frame) != 0u) {
+    if (bytes_per_frame == 0 || (size % bytes_per_frame) != 0u) {
         *error = "文件长度 " + std::to_string(size) + " 不是帧长 " +
                  std::to_string(bytes_per_frame) + " 的整数倍 —— --raw 的位宽/声道数很可能不对";
         std::fclose(f);
         return false;
     }
-    const std::size_t total_frames = static_cast<std::size_t>(size) / bytes_per_frame;
+    const std::size_t total_frames = size / bytes_per_frame;
     *available_frames = total_frames;
     // 原始 PCM 与 WAV 混用时，格式是从 WAV 那边继承过来的 —— 必须说出来。
     // 否则"WAV + 转储"这种比较会在格式不符时静默拿垃圾相比（本项目踩过同类错）。
@@ -199,7 +225,7 @@ void usage() {
     // 所以要主动暴露歧义，而不是指望使用者猜对。
     if (path == o.path_a) {
         const auto fc =
-            hrp::dsp::check_format(static_cast<std::size_t>(size), o.bits, o.channels, o.rate);
+            hrp::dsp::check_format(size, o.bits, o.channels, o.rate);
         std::printf("  格式自检 : %u 位 / %u 通道 -> %zu 帧（%.3f 秒）", o.bits, o.channels,
                     fc.frames, fc.seconds);
         if (!fc.alternatives.empty()) {
@@ -221,18 +247,32 @@ void usage() {
     }
     out.assign(want, 0.0);
     std::vector<std::uint8_t> buf(bytes_per_frame * want);
+#if defined(_WIN32)
+    _fseeki64(f, static_cast<long long>(begin) * static_cast<long long>(bytes_per_frame), SEEK_SET);
+#else
     std::fseek(f, static_cast<long>(begin * bytes_per_frame), SEEK_SET);
+#endif
     const std::size_t got = std::fread(buf.data(), 1, buf.size(), f);
     std::fclose(f);
     want = got / bytes_per_frame;
     out.resize(want);
+    // 满幅：16 位是 2^15；24 位左对齐进 32 位容器后满幅同样是 2^31（与 32 位一致）
     const double full = (o.bits == 16) ? 32768.0 : 2147483648.0;
     for (std::size_t i = 0; i < want; ++i) {
-        const std::uint8_t* p = buf.data() + i * bytes_per_frame + static_cast<std::size_t>(o.channel) * bytes_per_sample;
+        const std::uint8_t* p =
+            buf.data() + i * bytes_per_frame + static_cast<std::size_t>(o.channel) * bytes_per_sample;
         if (o.bits == 16) {
             std::int16_t v = 0;
             std::memcpy(&v, p, 2);
             out[i] = static_cast<double>(v) / full;
+        } else if (o.bits == 24) {
+            // ★ 24 位（B1 补）★：小端 3 字节有符号，**左对齐**进 32 位容器（低 8 位为 0）。
+            // 以前这里落到 else 分支按 4 字节读 —— 那是静默错读，而本工具存在的意义就是
+            // 不靠"读错字节宽度"的结论。用 uint32 组装再转，避免有符号左移的未定义行为。
+            const std::uint32_t u = (static_cast<std::uint32_t>(p[2]) << 24) |
+                                    (static_cast<std::uint32_t>(p[1]) << 16) |
+                                    (static_cast<std::uint32_t>(p[0]) << 8);
+            out[i] = static_cast<double>(static_cast<std::int32_t>(u)) / full;
         } else {
             std::int32_t v = 0;
             std::memcpy(&v, p, 4);
@@ -250,10 +290,10 @@ int run_null(Options& o) {
     std::size_t fb = 0;
     if (!load_channel(o, o.path_a, a, &fa, &err) || !load_channel(o, o.path_b, b, &fb, &err)) {
         std::fprintf(stderr, "  %s\n", err.c_str());
-        return 1;
+        return 2;
     }
     const std::size_t n = std::min(a.size(), b.size());
-    std::printf("===== hrp-null：两路对照 =====\n");
+    std::printf("===== sp-null：两路对照 =====\n");
     std::printf("  A : %s（%zu 帧）\n", o.path_a.c_str(), fa);
     std::printf("  B : %s（%zu 帧）\n", o.path_b.c_str(), fb);
     std::printf("  格式 : %u 位 / %u 通道 / %.0f Hz，通道 %d，skip %zu\n", o.bits, o.channels, o.rate,
@@ -280,7 +320,31 @@ int run_null(Options& o) {
             std::printf("      %10.1f Hz  %8.2f dBFS\n", p.freq, p.dbfs);
         }
     }
-    return 0;
+
+    // ★ B1 判定 ★
+    // 两条独立判据，缺一不可：
+    //   ① 结构性：两路**可用帧数**必须一致（除非显式 --frames 裁到同一长度）。
+    //      曾实测："长度不等"时残余恰好为 0（短的是长的前缀），于是打印"数值上完全抵消"
+    //      并退出 0 —— 这正是"打印了结论但没有结论"的典型。
+    //   ② 数值：null 深度 ≥ 门槛。
+    bool pass = true;
+    std::string reason;
+    if (a.size() != b.size() && !o.frames_given) {
+        pass = false;
+        reason = "两路长度不等（A " + std::to_string(a.size()) + " 帧 vs B " +
+                 std::to_string(b.size()) +
+                 " 帧）—— 用 --frames 裁到共同长度，或检查转储/素材是否完整";
+    } else if (!(r.null_depth_db() >= o.null_threshold_db)) {
+        pass = false;
+        reason = "null 深度 " + std::to_string(r.null_depth_db()) + " dB < 门槛 " +
+                 std::to_string(o.null_threshold_db) + " dB";
+    }
+    std::printf("  门槛 : null 深度 ≥ %.2f dB（--threshold 可改）\n", o.null_threshold_db);
+    std::printf("  判定 : %s\n", pass ? "PASS" : "FAIL");
+    if (!pass) {
+        std::printf("  原因 : %s\n", reason.c_str());
+    }
+    return pass ? 0 : 1;
 }
 
 // 可闻性余量：A = 参考信号，B = 残余。按 1/3 倍频带给"残余相对掩蔽阈的余量"。
@@ -293,12 +357,12 @@ int run_audibility(Options& o) {
     std::size_t fb = 0;
     if (!load_channel(o, o.path_a, sig, &fa, &err) || !load_channel(o, o.path_b, res, &fb, &err)) {
         std::fprintf(stderr, "  %s\n", err.c_str());
-        return 1;
+        return 2;
     }
     const std::size_t n = std::min(sig.size(), res.size());
     sig.resize(n);
     res.resize(n);
-    std::printf("===== hrp-null：可闻性余量（规范 §4.3，简化模型）=====\n");
+    std::printf("===== sp-null：可闻性余量（规范 §4.3，简化模型）=====\n");
     std::printf("  参考信号 : %s（%zu 帧）\n", o.path_a.c_str(), fa);
     std::printf("  残余     : %s（%zu 帧）\n", o.path_b.c_str(), fb);
     std::printf("  条件     : 0 dBFS = %.1f dB SPL，掩蔽偏移 %.1f dB，比较 %zu 帧\n", o.spl, o.masking,
@@ -319,7 +383,16 @@ int run_audibility(Options& o) {
     std::printf("  最差带   : %.0f Hz，余量 %.1f dB\n", r.worst_center_hz, r.worst_margin_db);
     std::printf("  结论     : %s\n", r.verdict);
     std::printf("  注意     : 简化模型（Terhardt 听阈 + 同带掩蔽偏移）；阈值须按 §6.2 本机标定。\n");
-    return 0;
+    // ★ B1 ★：默认**不判定**（模型是简化的、阈值要本机标定，自动判失败会误导）；
+    // 只有显式 --fail-if-audible 才把它变成有退出码的判据。
+    if (!o.fail_if_audible) {
+        std::printf("  判定 : 未判定（这是报告模式；要判定请加 --fail-if-audible）\n");
+        return 0;
+    }
+    const bool audible = r.worst_margin_db > 0.0;
+    std::printf("  判定 : %s（最差带 %.0f Hz，余量 %+.1f dB）\n", audible ? "FAIL（残余可闻）" : "PASS",
+                r.worst_center_hz, r.worst_margin_db);
+    return audible ? 1 : 0;
 }
 
 int run_spur(Options& o) {
@@ -328,9 +401,9 @@ int run_spur(Options& o) {
     std::size_t fa = 0;
     if (!load_channel(o, o.path_a, a, &fa, &err)) {
         std::fprintf(stderr, "  %s\n", err.c_str());
-        return 1;
+        return 2;
     }
-    std::printf("===== hrp-null：单音杂散分析 =====\n");
+    std::printf("===== sp-null：单音杂散分析 =====\n");
     std::printf("  A : %s（%zu 帧，分析 %zu）\n", o.path_a.c_str(), fa, a.size());
     std::printf("  格式 : %u 位 / %u 通道 / %.0f Hz，通道 %d\n", o.bits, o.channels, o.rate,
                 o.channel);
@@ -369,10 +442,14 @@ int run_spur(Options& o) {
                     o.spur, hint.fundamental_dbc, hint.found_hz, hint.found_dbc);
         std::printf("    这种「能量搬到倍频/半频」最常见于用错位宽读数据。"
                     "请核对 --raw <bits> <ch> <rate> 与产生该转储时的设置是否一致。\n");
+        std::printf("  判定 : FAIL（疑似位宽/声道数选错，结论不可信）\n");
+        return 1;
     }
     std::printf("  结论 : %s\n",
                 r.clean(-200.0) ? "≤ -200 dBc（双精度噪声底，数字域无可测杂散）"
                                 : "存在高于噪声底的杂散，请按规范 §4.1 分类残余形状");
+    std::printf("  判定 : %s\n",
+                r.clean(-200.0) ? "PASS（无可测杂散）" : "未判定（报告模式：杂散电平已给出，阈值由使用者定）");
     return 0;
 }
 
@@ -424,6 +501,11 @@ int main(int argc, char** argv) {
         } else if (a == "--frames") {
             o.frames =
                 static_cast<std::size_t>(std::strtoull(next(i, "--frames").c_str(), nullptr, 10));
+            o.frames_given = true;
+        } else if (a == "--threshold") {
+            o.null_threshold_db = std::atof(next(i, "--threshold").c_str());
+        } else if (a == "--fail-if-audible") {
+            o.fail_if_audible = true;
         } else if (a == "--top") {
             o.top = static_cast<std::size_t>(std::strtoul(next(i, "--top").c_str(), nullptr, 10));
         } else if (a == "--channel") {
@@ -460,6 +542,28 @@ int main(int argc, char** argv) {
         } else {
             positional.push_back(a);
         }
+    }
+    // ★ 参数校验（B1 顺带）★
+    // 这些数字直接参与除/取模：以前 `--raw 0 2 48000` 会在 bytes_per_frame 上整数除零
+    // （实测 0xC0000094 崩溃），而崩溃不是"判据给出了结论"。
+    if (o.bits != 16 && o.bits != 24 && o.bits != 32) {
+        std::fprintf(stderr,
+                     "  --raw 的位宽只支持 16 / 24 / 32（给的是 %u）。8 位未实现 —— "
+                     "宁可直接拒绝，也不静默按别的宽度读。\n",
+                     o.bits);
+        return 2;
+    }
+    if (o.channels == 0 || o.channels > 64) {
+        std::fprintf(stderr, "  --raw 的通道数必须在 1..64（给的是 %u）\n", o.channels);
+        return 2;
+    }
+    if (!(o.rate > 0.0) || o.rate > 768000.0) {
+        std::fprintf(stderr, "  --raw 的采样率必须在 0..768000 Hz（给的是 %.0f）\n", o.rate);
+        return 2;
+    }
+    if (static_cast<unsigned>(o.channel) >= o.channels) {
+        std::fprintf(stderr, "  --channel %d 超出通道数 %u\n", o.channel, o.channels);
+        return 2;
     }
     if (positional.empty()) {
         usage();
