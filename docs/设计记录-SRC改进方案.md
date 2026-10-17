@@ -159,7 +159,7 @@ sp-design --ratio 16/1 --taps-per-phase 512 --atten 160
 
 ```
 phases          = 8         ← = 比值 L（44.1k→352.8k 与 48k→384k 都是 8×），精确多相、无插值误差
-taps_per_phase  = 160       ← 输入域 160 抽头：过渡带 1516 Hz、阻带 −160.35 dB、通带 ≈20.4 kHz
+taps_per_phase  = 160       ← **可配置，默认 160**（范围 128–512）；输入域 160 抽头：过渡带 1516 Hz、阻带 −160.35 dB、通带 ≈20.4 kHz
 attenuation_db  = 160
 系数表          = 8 × 160 = 1,280 个 double ≈ 10 KB
 CPU             = 352.8k × 2ch × 160 ≈ 113 MMAC/s（单线程 10–20 GMAC/s ⇒ 负载 ~1%）
