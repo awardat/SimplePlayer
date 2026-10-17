@@ -1,7 +1,5 @@
 #include <hrp/filter_design.hpp>
 
-#include <hrp/fft.hpp>
-
 #include <algorithm>
 #include <cmath>
 
@@ -109,69 +107,6 @@ std::vector<double> design_for_ratio(std::size_t l, std::size_t m, std::size_t t
     return design_lowpass(l * taps_per_phase, cutoff, attenuation_db);
 }
 
-std::vector<double> minimum_phase(const std::vector<double>& coeffs) {
-    const std::size_t n = coeffs.size();
-    if (n < 3) {
-        return coeffs;
-    }
-    // 补零到 2n 以上：倒谱法要求频域取样足够密，否则折叠段会混叠
-    const std::size_t m = next_power_of_two(4 * n);  // 取样更密：折叠段混叠更小
-    std::vector<std::complex<double>> a(m, {0.0, 0.0});
-    double peak = 0.0;
-    for (std::size_t i = 0; i < n; ++i) {
-        a[i] = {coeffs[i], 0.0};
-        peak = std::max(peak, std::abs(coeffs[i]));
-    }
-    if (!(peak > 1e-300)) {
-        return coeffs;  // 全零输入：无定义，原样返回
-    }
-    fft(a, false);
-    // 幅度下限取峰值的 1e-30（约 -600 dB）：只影响真正的零点，
-    // 不会抬升实际阻带（实际设计做到 -200 dB 已属极端）。
-    const double floor_mag = peak * 1e-30;
-    std::vector<std::complex<double>> c(m);
-    for (std::size_t k = 0; k < m; ++k) {
-        const double mag = std::abs(a[k]);
-        c[k] = {std::log(mag > floor_mag ? mag : floor_mag), 0.0};
-    }
-    fft(c, true);  // -> 实倒谱（虚部约为 0）
-
-    // 折叠：c_min[0]=c[0]；1..M/2-1 加倍；M/2 保留；其余置零
-    std::vector<std::complex<double>> cm(m, {0.0, 0.0});
-    cm[0] = {c[0].real(), 0.0};
-    for (std::size_t k = 1; k < m / 2; ++k) {
-        cm[k] = {2.0 * c[k].real(), 0.0};
-    }
-    cm[m / 2] = {c[m / 2].real(), 0.0};
-
-    fft(cm, false);  // -> 最小相位对数谱
-    for (std::complex<double>& v : cm) {
-        v = std::exp(v);
-    }
-    fft(cm, true);  // -> 最小相位冲激响应（前 n 个样本即因果部分）
-
-    std::vector<double> out(n, 0.0);
-    for (std::size_t i = 0; i < n; ++i) {
-        out[i] = cm[i].real();
-    }
-    // 直流增益对齐：截断会损失一点能量，按总和对齐保证电平不变
-    double s0 = 0.0;
-    double s1 = 0.0;
-    for (const double v : coeffs) {
-        s0 += v;
-    }
-    for (const double v : out) {
-        s1 += v;
-    }
-    if (std::abs(s1) > 1e-300) {
-        const double g = s0 / s1;
-        for (double& v : out) {
-            v *= g;
-        }
-    }
-    return out;
-}
-
 double response_db(const std::vector<double>& coeffs, double freq_normalized) noexcept {
     const double w = 2.0 * kPi * freq_normalized;
     double re = 0.0;
@@ -219,51 +154,6 @@ std::vector<double> PolyphaseFilter::to_prototype() const {
         }
     }
     return out;
-}
-
-std::vector<double> design_fir_from_magnitude(const MagnitudeDbFn& magnitude_db, std::size_t taps,
-                                              double window_attenuation_db) {
-    // 只支持奇数抽头：Type I 线性相位（(taps-1)/2 为整数群延迟）。
-    // 偶数抽头会得到半样本延迟（Type II），那是另一套相位项 —— 宁可不做，也不悄悄换个东西。
-    if (taps < 3 || (taps % 2) == 0 || !magnitude_db) {
-        return {};
-    }
-    // 频域采样长度取 >= 4*taps：让冲激响应的时域支撑远小于窗口长度，
-    // 于是"取前 taps 点"不会切掉有效能量（也避免循环卷积的环绕）。
-    const std::size_t m = next_power_of_two(std::max<std::size_t>(4u * taps, 64u));
-    const double delay = static_cast<double>(taps - 1) / 2.0;  // 整数
-    std::vector<std::complex<double>> x(m);
-    for (std::size_t k = 0; k < m; ++k) {
-        // |H(-f)| = |H(f)|：k > m/2 时取镜像，得到实系数
-        const std::size_t kk = (k <= m / 2) ? k : (m - k);
-        const double f = static_cast<double>(kk) / static_cast<double>(m);  // 0..0.5
-        const double mag = std::pow(10.0, magnitude_db(f) / 20.0);
-        // 线性相位：延迟 (taps-1)/2 个样本
-        const double phase =
-            -2.0 * kPi * static_cast<double>(k) * delay / static_cast<double>(m);
-        x[k] = std::complex<double>(mag * std::cos(phase), mag * std::sin(phase));
-    }
-    fft(x, true);  // 逆变换（内部除以 m）
-    const std::vector<double> w = (window_attenuation_db > 0.0)
-                                      ? kaiser_window(taps, window_attenuation_db)
-                                      : std::vector<double>(taps, 1.0);
-    std::vector<double> h(taps, 0.0);
-    for (std::size_t n = 0; n < taps; ++n) {
-        h[n] = x[n].real() * w[n];
-    }
-    // 按目标在直流处的值对齐（见头文件的两条约定之一）
-    double sum = 0.0;
-    for (const double v : h) {
-        sum += v;
-    }
-    const double want = std::pow(10.0, magnitude_db(0.0) / 20.0);
-    if (std::abs(sum) > 1e-30) {
-        const double g = want / sum;
-        for (double& v : h) {
-            v *= g;
-        }
-    }
-    return h;
 }
 
 }  // namespace hrp::dsp

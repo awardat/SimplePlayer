@@ -7,34 +7,6 @@
 namespace hrp::dsp {
 
 // ---------------------------------------------------------------------
-// ChannelRng
-// ---------------------------------------------------------------------
-void ChannelRng::seed(std::uint64_t s) noexcept {
-    // 0 是 xorshift 的不动点，必须避开
-    state_ = (s == 0) ? 0x9E3779B97F4A7C15ull : s;
-    // 先搅拌几轮，避免相邻种子初期相关
-    for (int i = 0; i < 4; ++i) {
-        (void)next_u64();
-    }
-}
-
-std::uint64_t ChannelRng::next_u64() noexcept {
-    std::uint64_t x = state_;
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    state_ = x;
-    return x * 0x2545F4914F6CDD1Dull;
-}
-
-double ChannelRng::next_bipolar() noexcept {
-    // 取高 53 位映射到 [0,1)，再平移到 [-1,1)
-    const std::uint64_t v = next_u64() >> 11;  // 53 bits
-    const double unit = static_cast<double>(v) * (1.0 / 9007199254740992.0);  // 2^-53
-    return unit * 2.0 - 1.0;
-}
-
-// ---------------------------------------------------------------------
 // FilterPlan
 // ---------------------------------------------------------------------
 FilterPlan::FilterPlan(std::vector<double> coeffs) : coeffs_(std::move(coeffs)) {}

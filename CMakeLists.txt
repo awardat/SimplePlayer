@@ -1,14 +1,15 @@
 # =============================================================================
 # SimplePlayer —— 最小构建
 # =============================================================================
-# 定位：把文件里的样值逐位送进设备；重写 HQPlayer 的滤波器算法。
+# 定位：把文件里的样值逐位送进设备；升频由自研 SRC（M3 主线）完成。
 # 这一份 CMakeLists 只做三件事：一个核心静态库、两个工具、一套判据。
 #
 # 与旧仓库（HRPlayer）的关系：文件是从旧仓库**裁剪搬运**来的（见 docs/交接文档.md），
 # 命名空间仍沿用 `hrp::dsp` / `hrp::io` / `hrp::core`，方便两边对照。
 #
 # 刻意不做的事：不引入 Google Highway（旧仓库证明可以关掉；见 SP_USE_HIGHWAY 注释）、
-# 不引入 DSD/DoP/SDM/EQ/电平表（那些都不在这条线的范围里）。
+# 不引入 DSD/DoP/SDM/EQ/电平表，也不做"滤波器菜单/多种滤波器口味"
+# （原 M3 已取消：HQPlayer 系数不可观察 ⇒ 复刻不可验收；理由见 README §2）。
 
 cmake_minimum_required(VERSION 3.20)
 project(SimplePlayer LANGUAGES CXX)
@@ -47,8 +48,7 @@ add_library(sp_core STATIC
     src/dsp/channel_buffer.cc
     src/dsp/dsp_state.cc
     src/dsp/dsp_graph.cc
-    # dsp：滤波器与重采样（这条线的主体）
-    src/dsp/filter_policy.cc
+    # dsp：滤波器与重采样（M3 主线的主体）
     src/dsp/filter_design.cc
     src/dsp/fir_stage.cc
     src/dsp/fir_kernel_fallback.cc   # 标量内核；启用 Highway 时改编译 fir_kernel.cc
@@ -115,9 +115,7 @@ target_link_libraries(sp-design PRIVATE sp_core)
 enable_testing()
 add_executable(sp-tests
     tests/test_main.cpp
-    tests/test_fir_design_arbitrary.cpp
     tests/test_filter_design.cpp
-    tests/test_filter_policy.cpp
     tests/test_fir_kernel.cpp
     tests/test_resampler.cpp
     tests/test_wav_reader.cpp
