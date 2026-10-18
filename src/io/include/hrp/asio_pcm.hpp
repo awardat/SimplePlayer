@@ -73,7 +73,16 @@ struct PcmPlaybackResult {
     std::string driver_name;
     std::string registry_name;
     double requested_rate = 0.0;
-    double actual_rate = 0.0;  // ASIOGetSampleRate 读回
+    double actual_rate = 0.0;  // setSampleRate 之后立刻 ASIOGetSampleRate 读回
+    // ★ 流真正跑起来之后再回读一次 ★
+    // 为什么需要：实测（2026-10-18）请求 44100 Hz 时，setSampleRate 之后立刻读回是 **96000 Hz**
+    // （驱动可能把换率推迟到 createBuffers/start 才生效，也可能拒绝了但没报错）。
+    // 只信"设置后立刻读回"会让 44.1k 的样值被塞进 96k 的流里 —— 那是**静默的格式变化**
+    // （不变量 2 禁止），听感上是变调。所以这里在 start 之后再读一次，并以它为准。
+    double actual_rate_streaming = 0.0;
+    long can_sample_rate_result = 0;  // ASIOError
+    long set_sample_rate_result = 0;  // ASIOError
+    bool set_sample_rate_called = false;
     long sample_type = 0;      // getChannelInfo 读回
     std::string sample_type_name;
     long buffer_frames = 0;  // ASIOGetBufferSize 读回
@@ -88,6 +97,18 @@ struct PcmPlaybackResult {
     std::uint64_t frames_from_source = 0;  // 源交给我们的帧数
     std::uint64_t underruns = 0;           // 环形供不上而补静音的次数（应为 0）
     double seconds = 0.0;                  // 墙钟耗时
+
+    // ---- 驱动当前的 IO / 总线格式（**只回读，不设置**）----
+    // 为什么要有它：声卡面板的"总线状态"显示 PCM 还是 DSD，取决于**驱动被请求的 IO 格式**。
+    // 老方案的 ASIO 路径是 DSD 专用的：它在 createBuffers **之前**调用
+    //   ASIOFuture(kAsioSetIoFormat, {kASIODSDFormat})
+    // 把总线切到 DSD，面板因此显示 DSD（PCM 素材也会先被重新调制成 DSD）。
+    // 本项目只发 PCM（明确不做 DSD/DoP/SDM），所以我们**只回读**当前格式并自报 ——
+    // 这类"面板上看到什么"的问题应该由我们自己的输出回答，而不是让人去猜。
+    long io_format_type = 0;    // kASIOPCMFormat=0 / kASIODSDFormat=1 / kASIOFormatInvalid=-1
+    std::string io_format_name; // "PCM" / "DSD" / "invalid/unspecified"
+    bool io_format_query_ok = false;
+    std::string io_format_error;  // 查询不被支持时的说明（不是失败）
 
     // ---- 状态标志 ----
     bool interrupted = false;  // 被外部请求中止（Ctrl+C）——此时 ok 仍可为 true（数据完整）
@@ -117,5 +138,8 @@ struct SampleTypeInfo {
     bool is_float = false;
 };
 [[nodiscard]] SampleTypeInfo describe_sample_type(long asio_sample_type);
+
+// 驱动 IO / 总线格式的只读名字映射（kASIOPCMFormat / kASIODSDFormat）
+[[nodiscard]] const char* describe_io_format(long asio_io_format_type);
 
 }  // namespace hrp::io::asio

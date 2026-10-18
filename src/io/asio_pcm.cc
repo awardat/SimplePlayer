@@ -375,6 +375,16 @@ SampleTypeInfo describe_sample_type(long asio_sample_type) {
     return describe_sample_type_impl(asio_sample_type);
 }
 
+const char* describe_io_format(long asio_io_format_type) {
+    if (asio_io_format_type == kASIOPCMFormat) {
+        return "PCM";
+    }
+    if (asio_io_format_type == kASIODSDFormat) {
+        return "DSD";
+    }
+    return "invalid/unspecified";
+}
+
 PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
                            const PcmPlaybackOptions& options) {
     PcmPlaybackResult r;
@@ -462,6 +472,25 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     }
     r.channels = options.channels;
 
+    // ---- 驱动当前的 IO / 总线格式：**只回读，绝不设置** ----
+    // 设置（kAsioSetIoFormat + kASIODSDFormat）是"切到 DSD"，不在本项目范围内；
+    // 回读则是只读的，用来回答"为什么面板上总线状态显示 PCM"。
+    // 老方案在 createBuffers 之前把它切到 DSD（详见 reference/asio_play-完整版.cpp:620-636）。
+    {
+        ASIOIoFormat io_now{};
+        io_now.FormatType = kASIOFormatInvalid;
+        const ASIOError io_err = asio->future(kAsioGetIoFormat, &io_now);
+        if (io_err == ASE_SUCCESS || io_err == ASE_OK) {
+            r.io_format_query_ok = true;
+            r.io_format_type = static_cast<long>(io_now.FormatType);
+            r.io_format_name = describe_io_format(r.io_format_type);
+        } else {
+            r.io_format_name = "unknown";
+            r.io_format_error = "驱动不支持回读 IO 格式（ASIOFuture(kAsioGetIoFormat) 返回 " +
+                                std::to_string(static_cast<long>(io_err)) + "）";
+        }
+    }
+
     // ---- 采样率：读回 + 必要时设置 ----
     ASIOSampleRate current = 0.0;
     if (asio->getSampleRate(&current) != ASE_OK) {
@@ -470,20 +499,28 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     const double want_rate = (options.rate > 0.0) ? options.rate : current;
     r.requested_rate = want_rate;
     if (want_rate != current) {
-        if (asio->canSampleRate(want_rate) != ASE_OK) {
+        const ASIOError can_err = asio->canSampleRate(want_rate);
+        r.can_sample_rate_result = static_cast<long>(can_err);
+        if (can_err != ASE_OK) {
             return fail("驱动不接受采样率 " + std::to_string(static_cast<int>(want_rate)) +
-                        " Hz（当前 " + std::to_string(static_cast<int>(current)) + " Hz）");
+                        " Hz（当前 " + std::to_string(static_cast<int>(current)) +
+                        " Hz，ASIOCanSampleRate=" + std::to_string(static_cast<long>(can_err)) + "）");
         }
-        if (asio->setSampleRate(want_rate) != ASE_OK) {
-            r.note = "setSampleRate 被拒绝，仍用驱动当前率";
+        r.set_sample_rate_called = true;
+        const ASIOError set_err = asio->setSampleRate(want_rate);
+        r.set_sample_rate_result = static_cast<long>(set_err);
+        if (set_err != ASE_OK) {
+            r.note = "setSampleRate 被拒绝（ASIOError " + std::to_string(static_cast<long>(set_err)) +
+                     "）";
         }
     }
     if (asio->getSampleRate(&current) == ASE_OK) {
         r.actual_rate = current;
     }
     if (r.actual_rate != want_rate) {
-        r.note = (r.note.empty() ? "" : r.note + "；") + "驱动实际率 " +
-                 std::to_string(static_cast<int>(r.actual_rate)) + " Hz 与请求不符";
+        r.note = (r.note.empty() ? "" : r.note + "；") + "设置后立刻回读是 " +
+                 std::to_string(static_cast<int>(r.actual_rate)) +
+                 " Hz（与请求不符，稍后在流运行后再回读一次为准）";
     }
 
     // ---- 缓冲长度：读回（min/max/preferred）----
@@ -628,6 +665,13 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
                     (message[0] != '\0' ? "：" + std::string(message) : ""));
     }
 
+    // ★ 流已经跑起来，再回读一次采样率 ★（见头文件里 actual_rate_streaming 的说明）
+    {
+        ASIOSampleRate streaming = 0.0;
+        if (asio->getSampleRate(&streaming) == ASE_OK && streaming > 0.0) {
+            r.actual_rate_streaming = streaming;
+        }
+    }
     step("[6/6] ASIOStart 成功 —— 开始播放（Ctrl+C 可优雅中断）");
     // ---- 主循环：生产（唯一的 I/O 点）----
     const auto t0 = std::chrono::steady_clock::now();

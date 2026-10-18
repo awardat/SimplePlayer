@@ -195,6 +195,10 @@ Expect $r2.Report 'mode' 'asio'
 Expect $r2.Report 'verdict' 'PASS'
 Expect $r2.Report 'underruns' '0'
 Expect $r2.Report 'stalled' '0'
+# 总线 IO 格式：我们是 PCM 流（不做 DSD/DoP），驱动应回读 kASIOPCMFormat(0)
+Expect $r2.Report 'io_format_name' 'PCM'
+# 采样率必须是"流运行后"与请求一致（只看设置后立刻回读会漏掉驱动的延迟生效）
+Expect $r2.Report 'rate_ok' '1'
 if ($r2.Report.ContainsKey('requested_rate') -and $r2.Report.ContainsKey('actual_rate')) {
     if ($r2.Report['requested_rate'] -eq $r2.Report['actual_rate']) {
         Pass ("requested_rate == actual_rate ($($r2.Report['actual_rate']) Hz)")

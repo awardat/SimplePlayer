@@ -531,6 +531,28 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
     std::printf("采样率     : 请求 %.0f Hz → 读回 %.0f Hz\n", res.requested_rate, res.actual_rate);
     std::printf("采样类型   : %s（ASIOSampleType %ld）\n", res.sample_type_name.c_str(),
                 res.sample_type);
+    const double rate_streaming = res.actual_rate_streaming;
+    const bool rate_checked = (rate_streaming > 0.0);
+    const bool rate_ok = (!rate_checked) || (rate_streaming == res.requested_rate);
+    if (res.io_format_query_ok) {
+        std::printf("总线 IO 格式: %s（驱动回读 ASIOFuture(kAsioGetIoFormat) = %ld）%s\n",
+                    res.io_format_name.c_str(), res.io_format_type,
+                    res.io_format_type == 0
+                        ? "   ← 本项目只发 PCM（不做 DSD/DoP/SDM），所以不请求切换格式"
+                        : "");
+    } else {
+        std::printf("总线 IO 格式: 无法回读（%s）\n", res.io_format_error.c_str());
+    }
+    std::printf("采样率回读 : 设置后 %.0f Hz；**流运行后 %.0f Hz**%s\n", res.actual_rate,
+                rate_streaming,
+                rate_checked ? (rate_ok ? "   ← 与请求一致" : "   ← ★与请求不符★") : "（驱动未提供）");
+    if (!rate_ok) {
+        std::printf(
+            "  ★ 驱动把采样率停在 %.0f Hz，而源是 %.0f Hz ⇒ 源样值会被按错误速率播放（变调）。\n"
+            "    本项目**不做重采样**（那是 M3 升频的事），所以这属于「要么等于源格式，要么明确失败」"
+            "里的后者。\n",
+            rate_streaming, res.requested_rate);
+    }
     std::printf("缓冲       : %ld 帧（驱动给：min %ld / max %ld / 优选 %ld）\n", res.buffer_frames,
                 res.min_buffer, res.max_buffer, res.preferred_buffer);
     std::printf("通道       : %ld\n", res.channels);
@@ -561,7 +583,11 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
     const bool source_complete =
         res.interrupted || (source_limit == 0) || (src.produced() >= source_limit) ||
         (src.frame_count_known() && src.produced() >= src.frame_count());
-    const bool pass = res.ok && source_complete;
+    const bool pass = res.ok && source_complete && rate_ok;
+    if (!rate_ok) {
+        std::printf("结束方式   : 采样率不符（驱动 %.0f Hz / 请求 %.0f Hz）\n", rate_streaming,
+                    res.requested_rate);
+    }
     if (res.stalled) {
         std::printf("结束方式   : 看门狗触发（驱动没有回调，流没有真正跑起来）\n");
     } else if (res.interrupted) {
@@ -584,8 +610,20 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
     rep.put("registry_name", res.registry_name);
     rep.put_d("requested_rate", res.requested_rate, 0);
     rep.put_d("actual_rate", res.actual_rate, 0);
+    rep.put_d("actual_rate_streaming", res.actual_rate_streaming, 0);
+    rep.put_b("rate_checked", rate_checked);
+    rep.put_b("rate_ok", rate_ok);
+    rep.put_i("can_sample_rate_result", res.can_sample_rate_result);
+    rep.put_i("set_sample_rate_result", res.set_sample_rate_result);
+    rep.put_b("set_sample_rate_called", res.set_sample_rate_called);
     rep.put_i("sample_type", res.sample_type);
     rep.put("sample_type_name", res.sample_type_name);
+    rep.put_b("io_format_query_ok", res.io_format_query_ok);
+    rep.put_i("io_format_type", res.io_format_type);
+    rep.put("io_format_name", res.io_format_name);
+    if (!res.io_format_error.empty()) {
+        rep.put("io_format_error", res.io_format_error);
+    }
     rep.put_i("buffer_frames", res.buffer_frames);
     rep.put_i("channels", res.channels);
     rep.put_u("callbacks", res.callbacks);
