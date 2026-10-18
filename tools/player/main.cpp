@@ -273,7 +273,11 @@ int do_list(const Options& opt) {
         }
         std::printf("      端点 ID  : %s\n", e.id.c_str());
     }
-    std::printf("  注：只列 PCM 独占格式（含「32 容器 + 24 有效」组合）；DSD/DoP 不在本项目范围内。\n");
+    // ★ 这句话必须与 docs/计划.md §8 口径一致 ★
+    // 2026-10-18 前是"DSD/DoP 不在本项目范围内"；现在 DSD native/DoP 已是**待研究待办**
+    // （不进主队列）。自报文字不能与计划矛盾（不变量 3），所以说清"当前只探 PCM"。
+    std::printf("  注：当前只列 PCM 独占格式（含「32 容器 + 24 有效」组合）；\n"
+                "      DSD native / DoP 是**待研究项**（不进主队列，见 docs/计划.md §8），本工具暂不探测。\n");
     return 0;
 }
 
