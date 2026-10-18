@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <thread>
 #include <vector>
 
@@ -398,6 +399,7 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
             options.on_step(s);
         }
     };
+
     if (!fill) {
         return fail("源回调为空");
     }
@@ -454,6 +456,12 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     (void)asio->getDriverName(name);
     r.driver_name = name;
     step("[3/6] 初始化驱动（ASIOInit）");
+    // ★ 这里**不能**用工作线程加超时 ★（实测 2026-10-18）：
+    // IASIO 对象是在**本线程**用 CoCreateInstance 拿到的，而 stop()/disposeBuffers()/
+    // getSamplePosition() 也在本线程调用；把 init/createBuffers/start 挪到别的线程，
+    // 就是"同一 COM 对象跨 apartment 使用"——WASAPI 侧这么做过，**4/4 崩溃**，
+    // gdb 现场：main → AudioRenderer::run → WasapiOutput::prefill → AudioSes.dll → SIGSEGV。
+    // 真要给驱动调用设上限，正确做法是**整段会话放在同一个工作线程上**（见 README 第六节的记录）。
     if (asio->init(nullptr) == ASIOFalse) {
         char message[124] = {};
         asio->getErrorMessage(message);

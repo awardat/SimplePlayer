@@ -26,6 +26,7 @@
 // 退出码：0 = 播放完成；1 = 失败；2 = 用法错误。
 
 #include <hrp/asio_pcm.hpp>
+#include <hrp/bounded_call.hpp>
 #include <hrp/channel_buffer.hpp>
 #include <hrp/console.hpp>
 #include <hrp/flac_reader.hpp>
@@ -75,6 +76,9 @@ struct Options {
     double seconds = 0.0;
     unsigned timeout_ms = 2000;
     unsigned stall_ms = 5000;     // 看门狗：多久没有进展就判定卡住
+    // ★ 碰设备的操作（枚举/探测/协商/打开）的上限 ★ 见 bounded_call.hpp：
+    // 驱动卡住时 IOCTL 不返回，超时后只能靠"结束进程"释放端点。
+    unsigned device_timeout_ms = 5000;  // 0 = 不设上限
 };
 
 // 提交轨迹（诊断用）：固定数组，实时路径里不分配。
@@ -103,6 +107,8 @@ void usage() {
         "  --report <路径>      写一份 **ASCII 键值** 的机器可读报告（判据脚本用）\n"
         "                       （播放进度**不打印**：库里保留 on_progress 钩子，留给 GUI 订阅）\n"
         "  --stall-ms <n>       看门狗：多久没有进展就判定卡住（默认 5000；0 = 关闭）\n"
+        "  --device-timeout-ms <n>  碰设备的操作（枚举/探测/协商/打开/ASIO 初始化）上限\n"
+        "                       默认 5000；超时即明确失败并立刻退出（释放独占端点）；0 = 不设上限\n"
         "  --dry-run            只解析文件并协商格式，不打开设备、不播放\n"
         "  --yes                跳过满幅输出确认（自动化用）\n"
         "  --timeout-ms <n>     等待超时（默认 2000）\n"
@@ -154,6 +160,24 @@ struct Report {
 };
 
 [[nodiscard]] const char* yes_no(bool b) { return b ? "是" : "否"; }
+
+// ★ 设备调用超时 ⇒ **立即结束进程** ★
+// 为什么必须退出而不是继续：卡住的调用在驱动里，无法中断；而它**占着独占端点**，
+// 会让之后每次尝试（含 --list、协商、ASIO 初始化）一起阻塞 —— 现象上像"驱动彻底坏了"
+// （实测 2026-10-18：gdb 现场主线程阻塞在 ntdll!ZwDeviceIoControlFile ← AUDIOKSE/AudioSes）。
+// 用 _Exit 跳过所有析构/atexit，保证立刻释放端点。
+[[noreturn]] void device_timeout_abort(const char* what, unsigned ms) {
+    std::printf("\n  \u2717 %s 在 %u ms 内没有响应。\n"
+                "    典型原因：音频驱动/端点在独占模式下卡住（IOCTL 不返回）。gdb 现场为\n"
+                "      ntdll!ZwDeviceIoControlFile \u2190 KERNELBASE!DeviceIoControl \u2190 AUDIOKSE.dll \u2190 AudioSes.dll\n"
+                "    \u2605 卡住的进程会**占住独占端点**，让之后每次尝试都跟着阻塞，现象上像\"驱动彻底坏了\"。\n"
+                "      所以这里选择**立即失败退出**（进程一结束，端点即释放），而不是静默挂住。\n"
+                "    止损：`Get-Process simpleplayer` 查看并杀掉残留进程；必要时重置或重新插拔设备。\n"
+                "    上限可用 --device-timeout-ms 调整（0 = 不设上限）。\n",
+                what, ms);
+    std::fflush(stdout);
+    std::_Exit(1);
+}
 
 // ---------------------------------------------------------------------------
 // 读取层：WAV / FLAC（按**魔数**识别，不看扩展名）
@@ -339,7 +363,11 @@ void print_json_string(const std::string& s) {
 
 int do_list(const Options& opt) {
     std::string err;
-    const std::vector<hrp::io::AudioEndpointInfo> eps = hrp::io::enumerate_endpoints(&err);
+    std::vector<hrp::io::AudioEndpointInfo> eps;
+    if (!hrp::core::bounded_call(opt.device_timeout_ms,
+                                 [&]() { eps = hrp::io::enumerate_endpoints(&err); })) {
+        device_timeout_abort("枚举渲染端点", opt.device_timeout_ms);
+    }
     if (eps.empty()) {
         if (opt.json) {
             std::printf("{\"default_endpoint_id\":\"\",\"endpoints\":[],\"error\":");
@@ -357,7 +385,13 @@ int do_list(const Options& opt) {
     std::vector<hrp::io::EndpointCapabilities> caps;
     caps.reserve(eps.size());
     for (const hrp::io::AudioEndpointInfo& e : eps) {
-        caps.push_back(hrp::io::probe_endpoint_capabilities(e.id));
+        hrp::io::EndpointCapabilities cap;
+        if (!hrp::core::bounded_call(opt.device_timeout_ms,
+                                     [&]() { cap = hrp::io::probe_endpoint_capabilities(e.id); })) {
+            device_timeout_abort("探测端点独占能力（IAudioClient::IsFormatSupported）",
+                                 opt.device_timeout_ms);
+        }
+        caps.push_back(cap);
     }
 
     if (opt.json) {
@@ -668,6 +702,9 @@ int main(int argc, char** argv) {
         } else if (a == "--stall-ms") {
             opt.stall_ms =
                 static_cast<unsigned>(std::strtoul(next(i, "--stall-ms").c_str(), nullptr, 10));
+        } else if (a == "--device-timeout-ms") {
+            opt.device_timeout_ms = static_cast<unsigned>(
+                std::strtoul(next(i, "--device-timeout-ms").c_str(), nullptr, 10));
         } else if (!a.empty() && a[0] == '-') {
             std::fprintf(stderr, "  无法识别的参数：%s\n", a.c_str());
             return 2;
@@ -694,6 +731,17 @@ int main(int argc, char** argv) {
     rep.put("mode", "wasapi");
     // 统一收尾：**任何**退出路径都写报告 —— 判据脚本因此总能拿到机器可读的结论
     // （否则"被拒"这种失败路径反而没有报告，脚本只能回去匹配中文，等于白改）。
+    // 设备调用超时：能写报告就写，然后立刻退出（见 device_timeout_abort 的说明）
+    auto abort_device_timeout = [&](const char* what) {
+        rep.put_b("device_timeout", true);
+        rep.put("verdict", "FAIL");
+        rep.put("exit_code", "1");
+        rep.put("error", std::string("设备/引擎在 ") + std::to_string(opt.device_timeout_ms) +
+                             " ms 内没有响应（" + what + "）");
+        std::string werr;
+        (void)write_report(opt.report_path, rep, &werr);
+        device_timeout_abort(what, opt.device_timeout_ms);
+    };
     auto finish = [&](int code, const std::string& why) {
         if (!why.empty()) {
             rep.put("error", why);
@@ -762,13 +810,37 @@ int main(int argc, char** argv) {
     want.is_float = false;
     want.buffer_ms = opt.buffer_ms;
 
+    // ★ 请求格式一确定就写进报告 ★：任何失败路径（含 --strict-format 的预检失败）都应能读到它 ——
+    // 这条是被判据逼出来的：预检失败早于原先写报告的位置，判据就读不到 requested_bits 了。
+    rep.put("requested_rate", std::to_string(want.sample_rate));
+    rep.put("requested_channels", std::to_string(want.channels));
+    rep.put("requested_bits", std::to_string(want.bits));
+    rep.put_b("strict_format", opt.strict_format);
+
     hrp::io::OutputConfig chosen = want;
     std::string note;
     if (opt.strict_format) {
         std::printf("请求格式  : %u Hz / %u ch / %u 位（--strict-format：不做退让）\n",
                     want.sample_rate, want.channels, want.bits);
+        // 这条路不经过协商，所以补一次**自包含**的设备预检：设备卡住时在这里就能超时退出，
+        // 而不是卡在下面那个无法加超时的 open() 里（原因见 open 前的注释）。
+        bool probed = false;
+        if (!hrp::core::bounded_call(opt.device_timeout_ms, [&]() {
+                probed = hrp::io::exclusive_format_supported(opt.device_id, want.sample_rate,
+                                                             want.channels, want.bits, false, 0);
+            })) {
+            abort_device_timeout("设备预检（IAudioClient::IsFormatSupported）");
+        }
+        if (!probed) {
+            std::fprintf(stderr, "  设备预检不接受该格式（--strict-format：不做退让；未进入 Initialize）\n");
+            return finish(1, "设备预检不接受请求的格式（IAudioClient::IsFormatSupported 返回不支持）");
+        }
     } else {
-        const hrp::io::ChosenOutput c = hrp::io::choose_output_format(want);
+        hrp::io::ChosenOutput c;
+        if (!hrp::core::bounded_call(opt.device_timeout_ms,
+                                     [&]() { c = hrp::io::choose_output_format(want); })) {
+            abort_device_timeout("格式协商（读端点独占支持）");
+        }
         if (!c.ok) {
             std::fprintf(stderr, "  格式协商失败：%s\n", c.error.c_str());
             return finish(1, c.error);
@@ -807,12 +879,14 @@ int main(int argc, char** argv) {
 
     // ---- ④ 打开设备 ----
     std::printf("  [步骤] 打开输出设备（独占模式）…\n");
+    // ★ 这一步**不能**放到工作线程去加超时 ★（实测 2026-10-18，4/4 崩溃）：
+    // open() 在本线程创建 IAudioClient/RenderClient，之后 prefill/submit 也在本线程用；
+    // 挪到工作线程就是 COM 对象跨 apartment 使用 —— gdb 现场 main → run → prefill → AudioSes.dll → SIGSEGV。
+    // 我们能安全设上限的是**调用自包含**的步骤（枚举 / 探测 / 协商，见上面几处）：
+    // 设备卡住时会在那里先超时退出，从而挡住下面这一步。
     hrp::io::WasapiOutput out;
     if (!out.open(chosen, &err)) {
         std::fprintf(stderr, "  打开输出设备失败：%s\n", err.c_str());
-        rep.put("requested_rate", std::to_string(want.sample_rate));
-        rep.put("requested_bits", std::to_string(want.bits));
-        rep.put_b("strict_format", opt.strict_format);
         return finish(1, err);
     }
     const hrp::io::OutputConfig& neg = out.negotiated();
