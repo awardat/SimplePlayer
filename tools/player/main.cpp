@@ -74,7 +74,6 @@ struct Options {
     unsigned buffer_ms = 0;
     double seconds = 0.0;
     unsigned timeout_ms = 2000;
-    unsigned progress_ms = 2000;  // 0 = 不报进度
     unsigned stall_ms = 5000;     // 看门狗：多久没有进展就判定卡住
 };
 
@@ -102,7 +101,7 @@ void usage() {
         "  --seconds <n>        只播放 n 秒（按**源侧**帧数判定；长文件建议用它）\n"
         "  --strict-format      WASAPI：**不做位深退让**，设备拒绝就失败\n"
         "  --report <路径>      写一份 **ASCII 键值** 的机器可读报告（判据脚本用）\n"
-        "  --progress-ms <n>    进度行间隔（默认 2000；0 = 关闭）\n"
+        "                       （播放进度**不打印**：库里保留 on_progress 钩子，留给 GUI 订阅）\n"
         "  --stall-ms <n>       看门狗：多久没有进展就判定卡住（默认 5000；0 = 关闭）\n"
         "  --dry-run            只解析文件并协商格式，不打开设备、不播放\n"
         "  --yes                跳过满幅输出确认（自动化用）\n"
@@ -307,38 +306,6 @@ private:
     std::size_t starvation_ = 0;
 };
 
-// ---------------------------------------------------------------------------
-// 进度（节流）
-// ---------------------------------------------------------------------------
-struct ProgressClock {
-    unsigned interval_ms = 2000;
-    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
-    bool due() {
-        if (interval_ms == 0) {
-            return false;
-        }
-        const auto now = std::chrono::steady_clock::now();
-        const auto since =
-            std::chrono::duration_cast<std::chrono::milliseconds>(now - last).count();
-        if (since < static_cast<long long>(interval_ms)) {
-            return false;
-        }
-        last = now;
-        return true;
-    }
-};
-
-void print_progress(double played_seconds, double total_seconds, unsigned long long a,
-                    const char* a_name, unsigned long long b, const char* b_name) {
-    if (total_seconds > 0.0) {
-        std::printf("  [进度] %7.1fs / %7.1fs (%5.1f%%)  %s %llu  %s %llu\n", played_seconds,
-                    total_seconds, 100.0 * played_seconds / total_seconds, a_name, a, b_name, b);
-    } else {
-        std::printf("  [进度] %7.1fs  %s %llu  %s %llu\n", played_seconds, a_name, a, b_name, b);
-    }
-    std::fflush(stdout);
-}
-
 void print_json_string(const std::string& s) {
     std::putchar('"');
     for (const char ch : s) {
@@ -481,11 +448,6 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
     const std::uint64_t source_limit =
         (opt.seconds > 0.0) ? static_cast<std::uint64_t>(opt.seconds * static_cast<double>(rate))
                             : 0;
-    const double total_seconds =
-        (src.frame_count_known() && rate > 0)
-            ? static_cast<double>(source_limit != 0 ? source_limit : src.frame_count()) /
-                  static_cast<double>(rate)
-            : 0.0;
 
     constexpr std::size_t kBlock = 8192;
     src.set_block_frames(kBlock);
@@ -510,16 +472,11 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
     popt.rate = static_cast<double>(rate);
     popt.channels = static_cast<long>(channels);
     popt.max_frames = source_limit;
-    popt.progress_ms = opt.progress_ms;
     popt.stall_ms = opt.stall_ms;
     popt.should_stop = []() { return g_interrupted.load(); };
     popt.on_step = [](const std::string& s) {
         std::printf("  [步骤] %s\n", s.c_str());
         std::fflush(stdout);
-    };
-    popt.on_progress = [total_seconds](double played, unsigned long long cb,
-                                       unsigned long long under) {
-        print_progress(played, total_seconds, cb, "回调", under, "欠载");
     };
 
     const hrp::io::asio::PcmPlaybackResult res =
@@ -708,9 +665,6 @@ int main(int argc, char** argv) {
         } else if (a == "--timeout-ms") {
             opt.timeout_ms =
                 static_cast<unsigned>(std::strtoul(next(i, "--timeout-ms").c_str(), nullptr, 10));
-        } else if (a == "--progress-ms") {
-            opt.progress_ms =
-                static_cast<unsigned>(std::strtoul(next(i, "--progress-ms").c_str(), nullptr, 10));
         } else if (a == "--stall-ms") {
             opt.stall_ms =
                 static_cast<unsigned>(std::strtoul(next(i, "--stall-ms").c_str(), nullptr, 10));
@@ -903,17 +857,11 @@ int main(int argc, char** argv) {
         (opt.seconds > 0.0)
             ? static_cast<std::uint64_t>(opt.seconds * static_cast<double>(src.rate()))
             : 0;
-    const double total_seconds = (source_limit != 0)
-                                     ? static_cast<double>(source_limit) /
-                                           static_cast<double>(src.rate())
-                                     : file_seconds;
     std::printf("  [步骤] 开始播放（Ctrl+C 可优雅中断）…\n");
     std::fflush(stdout);
 
     SubmitTrace trace;
     std::uint64_t padded = 0;
-    ProgressClock clock;
-    clock.interval_ms = opt.progress_ms;
 
     // ★ M1-f：fill **只做内存拷贝**；文件 I/O 在 tick（submit 之后）★
     const auto fill = [&src, &trace, &padded, source_limit, channels = src.channels()](
@@ -947,18 +895,8 @@ int main(int argc, char** argv) {
         }
         return frames;
     };
-    const auto tick = [&src, &out, &clock, total_seconds]() {
-        src.top_up();  // I/O 在安全点
-        if (clock.due()) {
-            const hrp::io::WasapiOutput::Stats& st = out.stats();
-            const double played = (out.negotiated().sample_rate > 0)
-                                      ? static_cast<double>(st.frames) /
-                                            static_cast<double>(out.negotiated().sample_rate)
-                                      : 0.0;
-            print_progress(played, total_seconds, static_cast<unsigned long long>(st.frames),
-                           "已送帧", static_cast<unsigned long long>(st.timeouts), "超时");
-        }
-    };
+    // tick 只做 I/O（安全点）。**进度不打印** —— 库里的 on_progress 钩子留给 GUI 订阅。
+    const auto tick = [&src]() { src.top_up(); };
 
     bool stalled = false;
     hrp::io::AudioRenderer renderer;

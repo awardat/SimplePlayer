@@ -85,7 +85,7 @@ int main(int argc, char** argv) {
     }
 
     std::wstring cmdline = L"\"" + exe + L"\" \"" + file + L"\" --yes --report \"" +
-                           report_w + L"\" --progress-ms 500 --stall-ms 0 --seconds 30" + extra;
+                           report_w + L"\" --stall-ms 0 --seconds 30" + extra;
     std::vector<wchar_t> mutable_cmd(cmdline.begin(), cmdline.end());
     mutable_cmd.push_back(L'\0');
 

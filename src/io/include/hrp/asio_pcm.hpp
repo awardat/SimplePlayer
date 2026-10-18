@@ -52,11 +52,14 @@ struct PcmPlaybackOptions {
     // 分步自报：每到一个关键步骤调用一次（打开驱动 / 协商 / 建缓冲 / 启动 / 收尾）。
     // 有它才能在出问题时看出**死在哪一步**，而不是只有一行"=== 播放 ===" 之后什么都没有。
     std::function<void(const std::string&)> on_step;
-    // 播放中的进度（由调用方决定怎么打印；**节流由这里做**，progress_ms 控制频率）。
+    // 播放进度（**接口**，不是输出）：回调频率由 progress_ms 节流。
+    // ★ 命令行播放器**故意不打印进度**（2026-10-18 用户口径）：它订阅这个钩子只为将来
+    //   做 GUI —— GUI 需要"播到哪了"来做进度条，而不需要往控制台刷百分比。
+    //   所以这个钩子必须留着：删掉它，GUI 就得回去解析控制台文本。
     std::function<void(double seconds_played, unsigned long long callbacks,
                        unsigned long long underruns)>
         on_progress;
-    unsigned progress_ms = 2000;  // 0 = 不报进度
+    unsigned progress_ms = 2000;  // 钩子的最小调用间隔（ms）；0 = 不调用
     // ★ 看门狗 ★：驱动连续多久没有回调就判定为"流没真正跑起来"。
     // 没有它，驱动不回调时生产循环会一直等下去（实测：表现是"卡住不动、也不报错"）。
     unsigned stall_ms = 5000;
