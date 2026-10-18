@@ -1,0 +1,691 @@
+// ASIO PCM 输出（M2）—— 见 include/hrp/asio_pcm.hpp 的说明
+//
+// 结构：
+//   · `Ring`      —— 单生产者/单消费者无锁环形（planar double）。生产者=主线程，消费者=驱动线程；
+//   · `g_state`   —— 回调需要的**全部**状态（ASIO 的回调是 C 函数指针，必须是全局的）；
+//   · `play_pcm`  —— init → 协商 → createBuffers → start → 生产循环 → stop → dispose。
+//
+// 三条纪律（沿用 M1 的音频线程纪律）：
+//   1. `buffer_switch` 里**不分配、不打印、不阻塞**（本文件里它只做 memcpy + 定点转换）；
+//   2. 所有 I/O（读文件、写转储、打印）都在主线程；
+//   3. 采样类型**由驱动决定**，不认识就明确拒绝（绝不静默按 32 位写）。
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <objbase.h>
+
+#include <iasiodrv.h>
+
+#include <mmsystem.h>  // timeBeginPeriod（提升计时器精度，见 play_pcm）
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <hrp/asio_info.hpp>
+#include <hrp/asio_pcm.hpp>
+#include <hrp/pcm_format.hpp>
+#include <hrp/utf8_path.hpp>
+
+namespace hrp::io::asio {
+namespace {
+
+constexpr long kMaxChannels = 32;  // ASIO 常见上限；回调里用定长数组，避免分配
+
+// ---------------------------------------------------------------------------
+// 采样类型描述
+// ---------------------------------------------------------------------------
+SampleTypeInfo describe_sample_type_impl(long asio_sample_type) {
+    switch (asio_sample_type) {
+        case ASIOSTInt16LSB:
+            return {"ASIOSTInt16LSB", 16, 0, false};
+        case ASIOSTInt24LSB:
+            return {"ASIOSTInt24LSB", 24, 0, false};
+        case ASIOSTInt32LSB:
+            return {"ASIOSTInt32LSB", 32, 0, false};
+        case ASIOSTInt32LSB16:
+            return {"ASIOSTInt32LSB16", 32, 16, false};
+        case ASIOSTInt32LSB18:
+            return {"ASIOSTInt32LSB18", 32, 18, false};
+        case ASIOSTInt32LSB20:
+            return {"ASIOSTInt32LSB20", 32, 20, false};
+        case ASIOSTInt32LSB24:
+            return {"ASIOSTInt32LSB24", 32, 24, false};
+        case ASIOSTFloat32LSB:
+            return {"ASIOSTFloat32LSB", 32, 0, true};
+        case ASIOSTFloat64LSB:
+            return {"ASIOSTFloat64LSB", 64, 0, true};
+        default:
+            return {"unknown", 0, 0, false};
+    }
+}
+
+// 单通道：double [-1,1) -> 该采样类型的设备字节（**回调里调用，必须无分配**）
+void write_channel(void* dst, const double* src, std::size_t frames, const SampleTypeInfo& ti) {
+    if (ti.is_float) {
+        if (ti.container_bits == 32) {
+            auto* p = static_cast<float*>(dst);
+            for (std::size_t i = 0; i < frames; ++i) {
+                const double x = (src[i] < -1.0) ? -1.0 : ((src[i] > 1.0) ? 1.0 : src[i]);
+                p[i] = static_cast<float>(x);
+            }
+        } else {
+            auto* p = static_cast<double*>(dst);
+            std::memcpy(p, src, frames * sizeof(double));
+        }
+        return;
+    }
+    switch (ti.container_bits) {
+        case 16: {
+            auto* p = static_cast<std::int16_t*>(dst);
+            for (std::size_t i = 0; i < frames; ++i) {
+                p[i] = static_cast<std::int16_t>(hrp::io::quantize_sample(src[i], 16));
+            }
+            break;
+        }
+        case 24: {
+            auto* p = static_cast<std::uint8_t*>(dst);
+            for (std::size_t i = 0; i < frames; ++i) {
+                const auto v = static_cast<std::uint32_t>(hrp::io::quantize_sample(src[i], 24));
+                p[i * 3 + 0] = static_cast<std::uint8_t>(v & 0xFFu);
+                p[i * 3 + 1] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
+                p[i * 3 + 2] = static_cast<std::uint8_t>((v >> 16) & 0xFFu);
+            }
+            break;
+        }
+        case 32: {
+            auto* p = static_cast<std::int32_t*>(dst);
+            for (std::size_t i = 0; i < frames; ++i) {
+                p[i] = static_cast<std::int32_t>(
+                    hrp::io::quantize_sample(src[i], 32, ti.valid_bits));
+            }
+            break;
+        }
+        default:
+            // 不认识的类型：写静音（主线程已经因此拒绝启动，走到这里说明有 bug）
+            std::memset(dst, 0, frames * (ti.container_bits / 8u));
+            break;
+    }
+}
+
+// 交错 double -> 交错设备字节（**主线程转储用**；与 write_channel 共用同一套量化）
+void pack_interleaved(std::uint8_t* dst, const double* interleaved, std::size_t frames,
+                      long channels, const SampleTypeInfo& ti) {
+    const std::size_t bytes_per = ti.is_float ? (ti.container_bits / 8u) : (ti.container_bits / 8u);
+    for (std::size_t i = 0; i < frames; ++i) {
+        for (long c = 0; c < channels; ++c) {
+            std::uint8_t* p = dst + (i * static_cast<std::size_t>(channels) +
+                                     static_cast<std::size_t>(c)) *
+                                        bytes_per;
+            write_channel(p, interleaved + i * static_cast<std::size_t>(channels) +
+                                  static_cast<std::size_t>(c),
+                          1, ti);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 无锁环形（planar）
+// ---------------------------------------------------------------------------
+struct Ring {
+    std::vector<double> data;  // channels × cap
+    std::size_t cap = 0;
+    long ch = 0;
+    std::atomic<std::uint64_t> w{0};
+    std::atomic<std::uint64_t> r{0};
+
+    void init(long channels, std::size_t frames) {
+        ch = channels;
+        cap = frames;
+        data.assign(static_cast<std::size_t>(channels) * cap, 0.0);
+        w.store(0, std::memory_order_relaxed);
+        r.store(0, std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::size_t avail() const noexcept {
+        const std::uint64_t wi = w.load(std::memory_order_acquire);
+        const std::uint64_t ri = r.load(std::memory_order_relaxed);
+        return static_cast<std::size_t>(wi - ri);
+    }
+    [[nodiscard]] std::size_t space() const noexcept {
+        const std::size_t used = avail();
+        return (used >= cap) ? 0 : (cap - used);
+    }
+    // 生产者（主线程）：交错 double -> planar
+    std::size_t write(const double* interleaved, std::size_t frames) {
+        const std::uint64_t wi = w.load(std::memory_order_relaxed);
+        const std::uint64_t ri = r.load(std::memory_order_acquire);
+        const std::size_t used = static_cast<std::size_t>(wi - ri);
+        const std::size_t free_frames = (used >= cap) ? 0 : (cap - used);
+        const std::size_t n = std::min(frames, free_frames);
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::size_t frame = static_cast<std::size_t>((wi + i) % cap);
+            for (long c = 0; c < ch; ++c) {
+                data[static_cast<std::size_t>(c) * cap + frame] =
+                    interleaved[i * static_cast<std::size_t>(ch) + static_cast<std::size_t>(c)];
+            }
+        }
+        w.store(wi + n, std::memory_order_release);
+        return n;
+    }
+    // 消费者（驱动线程）：读到 planar scratch（处理环形跨界）；返回实际帧数
+    std::size_t read_planar(double* const* dst, std::size_t frames) {
+        const std::uint64_t ri = r.load(std::memory_order_relaxed);
+        const std::uint64_t wi = w.load(std::memory_order_acquire);
+        const std::size_t available = static_cast<std::size_t>(wi - ri);
+        const std::size_t n = std::min(frames, available);
+        for (long c = 0; c < ch; ++c) {
+            const double* base = data.data() + static_cast<std::size_t>(c) * cap;
+            const std::size_t start = static_cast<std::size_t>(ri % cap);
+            const std::size_t first = std::min(n, cap - start);
+            std::memcpy(dst[c], base + start, first * sizeof(double));
+            if (n > first) {
+                std::memcpy(dst[c] + first, base, (n - first) * sizeof(double));
+            }
+        }
+        r.store(ri + n, std::memory_order_release);
+        return n;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 回调状态（ASIO 的回调是 C 指针 ⇒ 必须全局；同一时刻只有一个流）
+// ---------------------------------------------------------------------------
+struct CallbackState {
+    ASIOBufferInfo* infos = nullptr;
+    long channels = 0;
+    long buffer_frames = 0;
+    SampleTypeInfo type_info{};
+    Ring* ring = nullptr;
+    double* scratch = nullptr;  // channels × buffer_frames（预分配，回调里不分配）
+    std::atomic<std::uint64_t>* callbacks = nullptr;
+    std::atomic<std::uint64_t>* frames_written = nullptr;
+    std::atomic<std::uint64_t>* underruns = nullptr;
+    // 源是否已结束：结束后环形回空时的静音是**收尾排空**，不能算欠载
+    // （实测：不区分的话每次正常结束都会多记 1-2 次假欠载）
+    std::atomic<bool>* source_done = nullptr;
+};
+
+CallbackState g_state{};
+
+void buffer_switch(long index, ASIOBool /*direct_process*/) {
+    CallbackState& st = g_state;
+    if (st.ring == nullptr || st.infos == nullptr || st.scratch == nullptr) {
+        return;
+    }
+    double* chans[kMaxChannels] = {};
+    const long ch = std::min(st.channels, kMaxChannels);
+    for (long c = 0; c < ch; ++c) {
+        chans[c] = st.scratch + static_cast<std::size_t>(c) * static_cast<std::size_t>(st.buffer_frames);
+    }
+    const auto want = static_cast<std::size_t>(st.buffer_frames);
+    const std::size_t got = st.ring->read_planar(chans, want);
+    if (got < want) {
+        // 供不上：补静音并计数。**只有"源还没结束却供不上"才算欠载** ——
+        // 源结束后的静音是收尾排空（否则每次正常结束都会记 1-2 次假欠载）。
+        for (long c = 0; c < ch; ++c) {
+            std::memset(chans[c] + got, 0, (want - got) * sizeof(double));
+        }
+        if (st.source_done == nullptr || !st.source_done->load(std::memory_order_relaxed)) {
+            st.underruns->fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    for (long c = 0; c < ch; ++c) {
+        write_channel(st.infos[c].buffers[index], chans[c], want, st.type_info);
+    }
+    st.callbacks->fetch_add(1, std::memory_order_relaxed);
+    st.frames_written->fetch_add(want, std::memory_order_relaxed);
+}
+
+void sample_rate_did_change(ASIOSampleRate /*rate*/) {}
+
+long asio_message(long selector, long /*value*/, void* /*message*/, double* /*opt*/) {
+    switch (selector) {
+        case kAsioSelectorSupported:
+        case kAsioEngineVersion:
+            return 1;
+        case kAsioSupportsTimeInfo:
+        case kAsioSupportsTimeCode:
+            return 0;
+        default:
+            return 0;
+    }
+}
+
+ASIOTime* buffer_switch_time_info(ASIOTime* params, long index, ASIOBool direct_process) {
+    if (params != nullptr && params->timeInfo.flags & kSystemTimeValid) {
+        // 有时间戳时走同一条路径（本实现不依赖时间戳）
+    }
+    buffer_switch(index, direct_process);
+    return params;
+}
+
+// ---------------------------------------------------------------------------
+// 小工具
+// ---------------------------------------------------------------------------
+[[nodiscard]] std::string hresult_text(long hr) {
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "0x%08lX", static_cast<unsigned long>(hr));
+    return buf;
+}
+
+[[nodiscard]] std::uint64_t asio_sample_count(const ASIOSamples& s) {
+    return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(s.hi)) << 32) |
+           static_cast<std::uint64_t>(static_cast<std::uint32_t>(s.lo));
+}
+
+// 转储：真送到驱动的字节（主线程写）
+struct DumpSink {
+    HANDLE file = INVALID_HANDLE_VALUE;
+    std::string path;
+    std::uint64_t bytes = 0;
+    std::string error;
+
+    void open_once() {
+        if (file != INVALID_HANDLE_VALUE) {
+            return;
+        }
+        wchar_t wpath[32768] = {};
+        const DWORD got = ::GetEnvironmentVariableW(L"SP_DUMP_PCM", wpath, 32768);
+        if (got == 0) {
+            return;  // 没要求
+        }
+        if (got >= 32768) {
+            error = "SP_DUMP_PCM 的路径太长";
+            file = INVALID_HANDLE_VALUE;
+            return;
+        }
+        const HANDLE h = ::CreateFileW(wpath, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                       CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            error = "无法创建转储文件（错误码 " + std::to_string(::GetLastError()) +
+                    "）：" + hrp::core::wide_to_utf8(wpath);
+            return;
+        }
+        file = h;
+        path = hrp::core::wide_to_utf8(wpath);
+    }
+    void write(const void* data, std::size_t size) {
+        if (file == INVALID_HANDLE_VALUE || size == 0) {
+            return;
+        }
+        DWORD written = 0;
+        if (::WriteFile(file, data, static_cast<DWORD>(size), &written, nullptr) != 0) {
+            bytes += written;
+        } else if (error.empty()) {
+            error = "写入转储文件失败（错误码 " + std::to_string(::GetLastError()) + "）";
+        }
+    }
+    void close() {
+        if (file != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(file);
+            file = INVALID_HANDLE_VALUE;
+        }
+    }
+};
+
+struct AsioHandle {
+    IASIO* asio = nullptr;
+    ~AsioHandle() {
+        if (asio != nullptr) {
+            asio->Release();
+        }
+    }
+};
+
+struct ComGuard {
+    HRESULT hr = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    bool owned = SUCCEEDED(hr);
+    ~ComGuard() {
+        if (owned) {
+            ::CoUninitialize();
+        }
+    }
+};
+
+// 把一个驱动报告解析成 CLSID（从注册表键名或 CLSID 文本）
+[[nodiscard]] bool resolve_driver(const std::string& want, DriverReport& out, std::string& error) {
+    std::string enum_error;
+    const std::vector<DriverReport> drivers = enumerate_drivers(&enum_error, false);
+    if (drivers.empty()) {
+        error = "注册表里没有 ASIO 驱动" + (enum_error.empty() ? "" : "（" + enum_error + "）");
+        return false;
+    }
+    for (const DriverReport& d : drivers) {
+        if (want.empty() || d.registry_name == want || d.clsid == want) {
+            out = d;
+            return true;
+        }
+    }
+    error = "找不到指定的 ASIO 驱动：" + want + "；可用的是：";
+    for (std::size_t i = 0; i < drivers.size(); ++i) {
+        error += (i == 0 ? "" : "、") + drivers[i].registry_name;
+    }
+    return false;
+}
+
+}  // namespace
+
+SampleTypeInfo describe_sample_type(long asio_sample_type) {
+    return describe_sample_type_impl(asio_sample_type);
+}
+
+PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
+                           const PcmPlaybackOptions& options) {
+    PcmPlaybackResult r;
+    auto fail = [&](const std::string& m) {
+        r.error = m;
+        return r;
+    };
+    if (!fill) {
+        return fail("源回调为空");
+    }
+    if (options.channels <= 0 || options.channels > kMaxChannels) {
+        return fail("通道数非法（1..32）：" + std::to_string(options.channels));
+    }
+    if (source_channels != options.channels) {
+        return fail("源的通道数（" + std::to_string(source_channels) +
+                    "）与请求的输出通道数（" + std::to_string(options.channels) +
+                    "）不一致；本项目不做通道映射");
+    }
+
+    ComGuard com;
+    if (FAILED(com.hr) && com.hr != RPC_E_CHANGED_MODE) {
+        return fail("CoInitializeEx 失败：" + hresult_text(com.hr));
+    }
+    // ★ 提升计时器精度到 1 ms ★
+    // 默认精度下 sleep_for(1ms) 实际可能睡 15.6 ms：环满之后每轮只补回"这段时间消费掉的量"，
+    // 稳态刚好卡在需求线上，抖动就欠载（实测 3 次）。ASIO 宿主普遍这么做。
+    const bool timer_raised = (::timeBeginPeriod(1) == TIMERR_NOERROR);
+    struct TimerGuard {
+        bool raised = false;
+        ~TimerGuard() {
+            if (raised) {
+                ::timeEndPeriod(1);
+            }
+        }
+    } timer_guard{timer_raised};
+
+    DriverReport driver;
+    std::string resolve_error;
+    if (!resolve_driver(options.driver, driver, resolve_error)) {
+        return fail(resolve_error);
+    }
+    r.registry_name = driver.registry_name;
+
+    CLSID clsid{};
+    const std::wstring clsid_w = hrp::core::utf8_to_wide(driver.clsid);
+    if (FAILED(::CLSIDFromString(clsid_w.c_str(), &clsid))) {
+        return fail("CLSID 无法解析：" + driver.clsid);
+    }
+    AsioHandle handle;
+    // ★ 驱动的 CLSID 同时就是请求的 IID（见 asio_info.cc 的说明）★
+    const HRESULT create_hr = ::CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, clsid,
+                                                 reinterpret_cast<void**>(&handle.asio));
+    if (FAILED(create_hr) || handle.asio == nullptr) {
+        return fail("CoCreateInstance 失败：" + hresult_text(create_hr));
+    }
+    IASIO* asio = handle.asio;
+
+    char name[32] = {};
+    (void)asio->getDriverName(name);
+    r.driver_name = name;
+    if (asio->init(nullptr) == ASIOFalse) {
+        char message[124] = {};
+        asio->getErrorMessage(message);
+        return fail(std::string("ASIO init 失败") +
+                    (message[0] != '\0' ? "：" + std::string(message) : ""));
+    }
+
+    long in_ch = 0;
+    long out_ch = 0;
+    if (asio->getChannels(&in_ch, &out_ch) != ASE_OK) {
+        return fail("ASIOGetChannels 失败");
+    }
+    if (out_ch < options.channels) {
+        return fail("驱动的输出通道只有 " + std::to_string(out_ch) + " 个，而请求了 " +
+                    std::to_string(options.channels) + " 个");
+    }
+    r.channels = options.channels;
+
+    // ---- 采样率：读回 + 必要时设置 ----
+    ASIOSampleRate current = 0.0;
+    if (asio->getSampleRate(&current) != ASE_OK) {
+        return fail("ASIOGetSampleRate 失败");
+    }
+    const double want_rate = (options.rate > 0.0) ? options.rate : current;
+    r.requested_rate = want_rate;
+    if (want_rate != current) {
+        if (asio->canSampleRate(want_rate) != ASE_OK) {
+            return fail("驱动不接受采样率 " + std::to_string(static_cast<int>(want_rate)) +
+                        " Hz（当前 " + std::to_string(static_cast<int>(current)) + " Hz）");
+        }
+        if (asio->setSampleRate(want_rate) != ASE_OK) {
+            r.note = "setSampleRate 被拒绝，仍用驱动当前率";
+        }
+    }
+    if (asio->getSampleRate(&current) == ASE_OK) {
+        r.actual_rate = current;
+    }
+    if (r.actual_rate != want_rate) {
+        r.note = (r.note.empty() ? "" : r.note + "；") + "驱动实际率 " +
+                 std::to_string(static_cast<int>(r.actual_rate)) + " Hz 与请求不符";
+    }
+
+    // ---- 缓冲长度：读回（min/max/preferred）----
+    long min_buf = 0;
+    long max_buf = 0;
+    long preferred = 0;
+    long granularity = 0;
+    if (asio->getBufferSize(&min_buf, &max_buf, &preferred, &granularity) != ASE_OK) {
+        return fail("ASIOGetBufferSize 失败");
+    }
+    r.min_buffer = min_buf;
+    r.max_buffer = max_buf;
+    r.preferred_buffer = preferred;
+    const long buffer_frames = (preferred > 0) ? preferred : min_buf;
+    if (buffer_frames <= 0) {
+        return fail("驱动没有给出可用的缓冲长度");
+    }
+
+    // ---- 采样类型：读回（getChannelInfo），全通道必须一致 ----
+    long sample_type = 0;
+    for (long c = 0; c < options.channels; ++c) {
+        ASIOChannelInfo info{};
+        info.channel = c;
+        info.isInput = ASIOFalse;
+        if (asio->getChannelInfo(&info) != ASE_OK) {
+            return fail("ASIOGetChannelInfo 失败（通道 " + std::to_string(c) + "）");
+        }
+        if (c == 0) {
+            sample_type = static_cast<long>(info.type);
+        } else if (static_cast<long>(info.type) != sample_type) {
+            return fail("各输出通道的采样类型不一致（通道 0=" + std::to_string(sample_type) +
+                        "，通道 " + std::to_string(c) + "=" +
+                        std::to_string(static_cast<long>(info.type)) +
+                        "）；本实现不支持逐通道不同类型");
+        }
+    }
+    const SampleTypeInfo type_info = describe_sample_type_impl(sample_type);
+    r.sample_type = sample_type;
+    r.sample_type_name = type_info.name;
+    if (type_info.container_bits == 0) {
+        return fail("驱动给出的采样类型不支持：" + std::to_string(sample_type) +
+                    "（支持 Int16/Int24/Int32/Int32LSB16..24/Float32/Float64）");
+    }
+
+    // ---- 环形缓冲与回调状态 ----
+    Ring ring;
+    const std::size_t ring_frames =
+        std::max<std::size_t>(static_cast<std::size_t>(options.ring_ms) *
+                                  static_cast<std::size_t>(r.actual_rate > 0.0 ? r.actual_rate : 48000.0) /
+                                  1000u,
+                              static_cast<std::size_t>(buffer_frames) * 4u);
+    ring.init(options.channels, ring_frames);
+    std::vector<double> scratch(static_cast<std::size_t>(options.channels) *
+                                static_cast<std::size_t>(buffer_frames));
+    std::atomic<std::uint64_t> callbacks{0};
+    std::atomic<std::uint64_t> frames_written{0};
+    std::atomic<std::uint64_t> underruns{0};
+    std::atomic<bool> source_done_flag{false};
+    g_state.infos = nullptr;  // 稍后填
+    g_state.channels = options.channels;
+    g_state.buffer_frames = buffer_frames;
+    g_state.type_info = type_info;
+    g_state.ring = &ring;
+    g_state.scratch = scratch.data();
+    g_state.callbacks = &callbacks;
+    g_state.frames_written = &frames_written;
+    g_state.underruns = &underruns;
+    g_state.source_done = &source_done_flag;
+
+    // ---- createBuffers ----
+    ASIOBufferInfo infos[kMaxChannels] = {};
+    for (long c = 0; c < options.channels; ++c) {
+        infos[c].isInput = ASIOFalse;
+        infos[c].channelNum = c;
+        infos[c].buffers[0] = nullptr;
+        infos[c].buffers[1] = nullptr;
+    }
+    g_state.infos = infos;
+    ASIOCallbacks callbacks_s{};
+    callbacks_s.bufferSwitch = &buffer_switch;
+    callbacks_s.sampleRateDidChange = &sample_rate_did_change;
+    callbacks_s.asioMessage = &asio_message;
+    callbacks_s.bufferSwitchTimeInfo = &buffer_switch_time_info;
+    if (asio->createBuffers(infos, options.channels, buffer_frames, &callbacks_s) != ASE_OK) {
+        g_state.infos = nullptr;
+        return fail("ASIOCreateBuffers 失败（" + std::to_string(options.channels) + " 通道 × " +
+                    std::to_string(buffer_frames) + " 帧）");
+    }
+    r.buffer_frames = buffer_frames;
+
+    // ---- 转储 ----
+    DumpSink dump;
+    dump.open_once();
+
+    // ---- 生产缓冲与预填（start **之前**）----
+    // ★ 生产块大小与 ASIO 缓冲无关 ★：ASIO 缓冲可能只有 256 帧（5.8 ms @44.1k），
+    // 每轮只生产 256 帧会让主线程跟不上（Windows 的 sleep_for(1ms) 实际可能睡 15.6 ms
+    // ⇒ 生产 16k 帧/秒 < 44.1k 需求）⇒ 实测 582 次欠载。改成每轮尽量填满环形。
+    constexpr std::size_t kProduceFrames = 4096;
+    std::vector<double> block(kProduceFrames * static_cast<std::size_t>(options.channels));
+    std::vector<std::uint8_t> packed(kProduceFrames * static_cast<std::size_t>(options.channels) *
+                                     (type_info.container_bits / 8u));
+    bool source_done = false;
+    std::uint64_t from_source = 0;
+    std::uint64_t limit = options.max_frames;
+
+    // 预填：start 之后 5.8 ms 内就会有第一次回调，环形空着必然欠载（实测 1 次）。
+    // 目标 = 环形容量的 **1/2**（本机 500 ms ⇒ 250 ms 余量）——1/4 实测仍会漏 1 次。
+    {
+        const std::size_t target = ring.cap / 2;
+        while (ring.avail() < target) {
+            if (limit != 0 && from_source >= limit) {
+                break;
+            }
+            const std::size_t want = std::min<std::size_t>(kProduceFrames, target - ring.avail());
+            const std::size_t got = fill(block.data(), want);
+            if (got == 0) {
+                source_done = true;
+                source_done_flag.store(true, std::memory_order_relaxed);
+                break;
+            }
+            ring.write(block.data(), got);
+            from_source += got;
+            pack_interleaved(packed.data(), block.data(), got, options.channels, type_info);
+            dump.write(packed.data(), got * static_cast<std::size_t>(options.channels) *
+                                          (type_info.container_bits / 8u));
+        }
+    }
+
+    // ---- start ----
+    if (asio->start() != ASE_OK) {
+        char message[124] = {};
+        asio->getErrorMessage(message);
+        asio->disposeBuffers();
+        g_state.infos = nullptr;
+        return fail(std::string("ASIOStart 失败") +
+                    (message[0] != '\0' ? "：" + std::string(message) : ""));
+    }
+
+    // ---- 主循环：生产（唯一的 I/O 点）----
+    const auto t0 = std::chrono::steady_clock::now();
+    for (;;) {
+        const std::size_t space = ring.space();
+        std::size_t want = std::min<std::size_t>(space, kProduceFrames);
+        if (limit != 0) {
+            if (from_source >= limit) {
+                want = 0;
+            } else {
+                want = std::min<std::size_t>(want, static_cast<std::size_t>(limit - from_source));
+            }
+        }
+        if (want > 0) {
+            const std::size_t got = fill(block.data(), want);
+            if (got > 0) {
+                ring.write(block.data(), got);
+                from_source += got;
+                // 转储：把"交给驱动的内容"按设备格式写出（主线程，不在回调里）
+                const std::size_t frames = got;
+                pack_interleaved(packed.data(), block.data(), frames, options.channels, type_info);
+                dump.write(packed.data(), frames * static_cast<std::size_t>(options.channels) *
+                                              (type_info.container_bits / 8u));
+            } else {
+                source_done = true;
+                source_done_flag.store(true, std::memory_order_relaxed);
+            }
+        }
+        const bool limit_reached = (limit != 0) && (from_source >= limit);
+        if (limit_reached && !source_done) {
+            // ★ 达到 --seconds 时源并未结束，但**我们不再供数据**；
+            // 此后回调补的静音属于收尾，不该算欠载（实测：不置位会多记 1-2 次假欠载）。
+            source_done_flag.store(true, std::memory_order_relaxed);
+        }
+        if ((source_done || limit_reached) && ring.avail() == 0) {
+            // ★ 退出前必须置位 ★：达到 --seconds 限制时源并未结束，
+            // 但**我们不再供数据了**；stop() 之前可能还有回调补静音，那不该算欠载。
+            source_done_flag.store(true, std::memory_order_relaxed);
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+
+    // ---- 收尾：先停再释放 ----
+    asio->stop();
+    // 自证：驱动样本时钟 / 我们写入的帧数
+    ASIOSamples pos{};
+    ASIOTimeStamp ts{};
+    if (asio->getSamplePosition(&pos, &ts) == ASE_OK) {
+        const std::uint64_t drv = asio_sample_count(pos);
+        const std::uint64_t wr = frames_written.load(std::memory_order_relaxed);
+        if (wr != 0) {
+            r.driver_vs_written = static_cast<double>(drv) / static_cast<double>(wr);
+        }
+    }
+    asio->disposeBuffers();
+    g_state.infos = nullptr;
+    dump.close();
+
+    r.callbacks = callbacks.load(std::memory_order_relaxed);
+    r.frames_written = frames_written.load(std::memory_order_relaxed);
+    r.frames_from_source = from_source;
+    r.underruns = underruns.load(std::memory_order_relaxed);
+    r.seconds = std::chrono::duration<double>(t1 - t0).count();
+    r.dump_path = dump.path;
+    r.dump_bytes = dump.bytes;
+    r.dump_error = dump.error;
+    r.ok = (r.underruns == 0) && (r.error.empty());
+    if (!r.ok && r.error.empty()) {
+        r.error = "发生 " + std::to_string(r.underruns) + " 次欠载（环形缓冲供不上）";
+    }
+    return r;
+}
+
+}  // namespace hrp::io::asio

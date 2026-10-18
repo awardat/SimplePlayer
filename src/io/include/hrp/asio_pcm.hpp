@@ -1,0 +1,102 @@
+#pragma once
+
+// ============================================================================
+// ASIO PCM 输出（M2）
+// ============================================================================
+// 只做 **PCM**：本项目明确不做 DSD/DoP（`README.md` §1），所以这里既不请求
+// `ASIOSTInt32LSB` 之外的 DSD 载体格式，也不探测 `future(kAsioCanDoIoFormat)`。
+//
+// ## 数据流
+// 源（主线程）→ **环形缓冲**（planar double）→ `bufferSwitch` 回调（**驱动线程**）→ 设备缓冲。
+// 回调里**不分配、不打印、不阻塞**（音频线程纪律，M1-f 同样适用）；所有 I/O 与日志都在主线程。
+//
+// ## 为什么必须环形缓冲而不是"回调里读文件"
+// ASIO 的 `bufferSwitch` 在驱动线程上按固定周期被调用（本机实测缓冲 256 帧 @44.1k = 172 次/秒），
+// 在回调里读文件会让磁盘抖动直接变成欠载；而且回调里做任何阻塞都会拖垮驱动的时间线。
+//
+// ## 采样类型由驱动决定，我们只适配
+// `getChannelInfo` 返回该通道的 `ASIOSampleType`（`ASIOSTInt32LSB` / `ASIOSTInt24LSB` / …），
+// **不是**我们能选的。所以按类型分别打包：
+//   · `ASIOSTInt16LSB` / `Int24LSB` / `Int32LSB` ⇒ 容器位深 16/24/32、有效位 = 容器
+//   · `ASIOSTInt32LSB16/18/20/24` ⇒ 32 位容器 + 有效位左对齐（与 WASAPI 的 v24 同一套约定）
+//   · `ASIOSTFloat32LSB` / `Float64LSB` ⇒ 浮点
+// 其余类型明确拒绝（不静默按 32 位写 —— 那是"听感像失真但指标全绿"的经典来源）。
+//
+// ## 自报清单（M2 判据之一）
+// 结果里必须同时给出：驱动名、**请求率**与**读回率**（`ASIOGetSampleRate`）、
+// **采样类型**（`getChannelInfo`）、**缓冲长度**（`ASIOGetBufferSize`）、通道数、回调次数、
+// 欠载次数，以及 `driver_vs_written`（用 `ASIOGetSamplePosition` 的驱动样本时钟
+// 除以我们写入的帧数 —— ≈1.0 才说明"我们写的量"与"驱动消费的量"单位一致）。
+//
+// ## 转储
+// 设 `SP_DUMP_PCM` 就把**交给驱动的字节**写下来（宽字符路径），并自报路径/字节数/失败原因。
+// 转储在主线程进行（回调里不能做 I/O），因此它记录的是"写入环形的内容"。
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace hrp::io::asio {
+
+struct PcmPlaybackOptions {
+    std::string driver;  // 注册表键名或 CLSID 字符串；空 = 第一个可用驱动
+    double rate = 0.0;   // 0 = 用驱动当前率
+    long channels = 2;   // 要用的输出通道数（从硬件通道 0 开始）
+    std::uint64_t max_frames = 0;  // 0 = 直到源结束
+    unsigned ring_ms = 500;        // 环形缓冲时长（毫秒）
+    unsigned timeout_ms = 5000;    // 启动/收尾的等待上限
+};
+
+struct PcmPlaybackResult {
+    bool ok = false;
+    std::string error;
+    std::string note;  // 非致命说明（例如"驱动改了采样率"）
+
+    // ---- 自报清单（判据要逐项检查）----
+    std::string driver_name;
+    std::string registry_name;
+    double requested_rate = 0.0;
+    double actual_rate = 0.0;  // ASIOGetSampleRate 读回
+    long sample_type = 0;      // getChannelInfo 读回
+    std::string sample_type_name;
+    long buffer_frames = 0;  // ASIOGetBufferSize 读回
+    long channels = 0;
+    long min_buffer = 0;
+    long max_buffer = 0;
+    long preferred_buffer = 0;
+
+    // ---- 计数 ----
+    std::uint64_t callbacks = 0;
+    std::uint64_t frames_written = 0;      // 回调真正写进设备缓冲的帧数
+    std::uint64_t frames_from_source = 0;  // 源交给我们的帧数
+    std::uint64_t underruns = 0;           // 环形供不上而补静音的次数（应为 0）
+    double seconds = 0.0;                  // 墙钟耗时
+
+    // 自证：驱动样本时钟 / 写入帧数。0 = 没取到；1.0 = 一致；8.0 = 少写 8 倍（单位错）
+    double driver_vs_written = 0.0;
+
+    // ---- 转储 ----
+    std::string dump_path;
+    std::uint64_t dump_bytes = 0;
+    std::string dump_error;
+};
+
+// 源回调：主线程调用，写入 frames 帧**交错** double [-1,1)；返回实际产出帧数（0 = 结束）。
+using PcmFillFn = std::function<std::size_t(double* interleaved, std::size_t frames)>;
+
+// 播放直到源返回 0、达到 max_frames 或出错。阻塞调用（内部做主线程生产 + 等待）。
+[[nodiscard]] PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
+                                         const PcmPlaybackOptions& options);
+
+// 采样类型 -> 名字与位深/有效位（判据与自报共用同一份映射）
+struct SampleTypeInfo {
+    const char* name = "unknown";
+    unsigned container_bits = 0;  // 0 = 不支持
+    unsigned valid_bits = 0;      // 0 = 与容器相同
+    bool is_float = false;
+};
+[[nodiscard]] SampleTypeInfo describe_sample_type(long asio_sample_type);
+
+}  // namespace hrp::io::asio

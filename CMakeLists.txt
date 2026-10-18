@@ -53,9 +53,10 @@ endif()
 # 核心库：DSP（滤波器/重采样/FFT）+ 少量 core + 读取器
 # -----------------------------------------------------------------------------
 add_library(sp_core STATIC
-    # core：线程池（并行 FIR）与 CPU 能力探测
+    # core：线程池（并行 FIR）、CPU 能力探测、MD5（FLAC 校验用）
     src/core/thread_pool.cpp
     src/core/cpu_capabilities.cpp
+    src/core/md5.cc
     # dsp：链路骨架
     src/dsp/channel_buffer.cc
     src/dsp/dsp_state.cc
@@ -70,6 +71,8 @@ add_library(sp_core STATIC
     # io：读取器（WAV 自建、FLAC 走 dr_flac）+ 输出（WASAPI 独占）
     src/io/wav_reader.cc
     src/io/wasapi_pcm.cc
+    src/io/asio_info.cc
+    src/io/asio_pcm.cc
     third_party/dr_flac_impl.cc
 )
 target_include_directories(sp_core PUBLIC
@@ -84,7 +87,7 @@ target_link_libraries(sp_core PUBLIC sp_warnings)
 if(WIN32)
     # asio_sdk 只有头文件；ASIO 输出（M2）会用到
     target_include_directories(sp_core SYSTEM PRIVATE third_party/asio_sdk)
-    target_link_libraries(sp_core PRIVATE ole32 uuid)
+    target_link_libraries(sp_core PRIVATE ole32 uuid winmm)
 endif()
 
 # dr_flac 的实现单元单独抑制警告：只有这一个 TU 放宽，自己的代码维持零警告
@@ -144,8 +147,13 @@ add_executable(sp-tests
     tests/test_file_offset.cpp
     tests/test_dsp_chain.cpp
     tests/test_resampler_contract.cpp
+    tests/test_md5.cpp
+    tests/test_flac_reader.cpp
+    tests/test_asio_info.cpp
 )
 target_link_libraries(sp-tests PRIVATE sp_core)
+# 入库夹具目录：用**编译期绝对路径**（ctest 的工作目录是 build/，手动运行是调用者所在目录）
+target_compile_definitions(sp-tests PRIVATE SP_FIXTURE_DIR="${CMAKE_SOURCE_DIR}/tests/fixtures")
 
 # -----------------------------------------------------------------------------
 # 用例数下限（S5）：判据被"悄悄删减"时 ctest 必须失败。
@@ -155,7 +163,7 @@ target_link_libraries(sp-tests PRIVATE sp_core)
 # 就会失败 —— 那正是应该有人解释一下的时刻。
 #
 # 加/删用例后请同步这个数字（一次有意的改动，而不是无声的漂移）。
-set(SP_TEST_CASE_COUNT 76)
+set(SP_TEST_CASE_COUNT 86)
 add_test(NAME sp-tests COMMAND sp-tests)
 set_tests_properties(sp-tests PROPERTIES
     PASS_REGULAR_EXPRESSION "用例 ${SP_TEST_CASE_COUNT} 个，失败 0 个")
