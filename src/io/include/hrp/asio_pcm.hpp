@@ -47,6 +47,21 @@ struct PcmPlaybackOptions {
     std::uint64_t max_frames = 0;  // 0 = 直到源结束
     unsigned ring_ms = 500;        // 环形缓冲时长（毫秒）
     unsigned timeout_ms = 5000;    // 启动/收尾的等待上限
+
+    // ---- 可观察性（都是"看起来没生效"这类问题的解药）----
+    // 分步自报：每到一个关键步骤调用一次（打开驱动 / 协商 / 建缓冲 / 启动 / 收尾）。
+    // 有它才能在出问题时看出**死在哪一步**，而不是只有一行"=== 播放 ===" 之后什么都没有。
+    std::function<void(const std::string&)> on_step;
+    // 播放中的进度（由调用方决定怎么打印；**节流由这里做**，progress_ms 控制频率）。
+    std::function<void(double seconds_played, unsigned long long callbacks,
+                       unsigned long long underruns)>
+        on_progress;
+    unsigned progress_ms = 2000;  // 0 = 不报进度
+    // ★ 看门狗 ★：驱动连续多久没有回调就判定为"流没真正跑起来"。
+    // 没有它，驱动不回调时生产循环会一直等下去（实测：表现是"卡住不动、也不报错"）。
+    unsigned stall_ms = 5000;
+    // 外部中断请求（例如用户按了 Ctrl+C）：返回 true 时**优雅收尾**并自报。
+    std::function<bool()> should_stop;
 };
 
 struct PcmPlaybackResult {
@@ -73,6 +88,10 @@ struct PcmPlaybackResult {
     std::uint64_t frames_from_source = 0;  // 源交给我们的帧数
     std::uint64_t underruns = 0;           // 环形供不上而补静音的次数（应为 0）
     double seconds = 0.0;                  // 墙钟耗时
+
+    // ---- 状态标志 ----
+    bool interrupted = false;  // 被外部请求中止（Ctrl+C）——此时 ok 仍可为 true（数据完整）
+    bool stalled = false;      // 看门狗判定"驱动没有回调"⇒ 流没真正跑起来
 
     // 自证：驱动样本时钟 / 写入帧数。0 = 没取到；1.0 = 一致；8.0 = 少写 8 倍（单位错）
     double driver_vs_written = 0.0;

@@ -19,6 +19,7 @@
 #include <hrp/wasapi_pcm.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -932,7 +933,12 @@ bool WasapiOutput::submit(const hrp::dsp::ChannelBuffer& buf, std::size_t frames
 // ---------------------------------------------------------------------------
 
 bool AudioRenderer::run(WasapiOutput& out, const FillFn& fill, std::size_t max_frames,
-                        unsigned timeout_ms, std::string* error, const TickFn& tick) {
+                        unsigned timeout_ms, std::string* error, const TickFn& tick,
+                        const std::function<bool()>& should_stop, unsigned stall_ms,
+                        bool* stalled) {
+    if (stalled != nullptr) {
+        *stalled = false;
+    }
     if (!out.is_open()) {
         if (error != nullptr) {
             *error = "输出设备未打开";
@@ -961,7 +967,15 @@ bool AudioRenderer::run(WasapiOutput& out, const FillFn& fill, std::size_t max_f
     unsigned consecutive_failures = 0;
     unsigned submit_failures = 0;
     bool ok = true;
+    // ★ 看门狗 ★：设备不回事件、也不消费缓冲时，循环会一直等下去
+    // （表现是"卡住不动、也不报错"）。用"进展"（提交帧数或成功唤醒次数）判定。
+    auto last_progress = std::chrono::steady_clock::now();
+    std::size_t last_total = 0;
+    std::uint64_t last_wakes = 0;
     for (;;) {
+        if (should_stop && should_stop()) {
+            break;  // 优雅收尾：把设备缓冲排空后正常返回（调用方自报"被中断"）
+        }
         const std::size_t space = out.wait_for_space(timeout_ms);
         if (space == 0) {
             if (++consecutive_failures < 10) {
@@ -1027,6 +1041,38 @@ bool AudioRenderer::run(WasapiOutput& out, const FillFn& fill, std::size_t max_f
         total += got;
         if (tick) {
             tick();  // 数据已交给设备，此刻做 I/O 不再威胁缓冲
+        }
+        // ---- 看门狗：有进展就刷新计时，长时间无进展即失败 ----
+        if (stall_ms != 0) {
+            const WasapiOutput::Stats& st = out.stats();
+            if (total != last_total || st.wakes != last_wakes) {
+                last_total = total;
+                last_wakes = st.wakes;
+                last_progress = std::chrono::steady_clock::now();
+            } else {
+                const auto idle = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now() - last_progress).count();
+                if (idle >= static_cast<long long>(stall_ms)) {
+                    if (stalled != nullptr) {
+                        *stalled = true;
+                    }
+                    if (error != nullptr) {
+                        char buf3[320];
+                        std::snprintf(buf3, sizeof(buf3),
+                                      "看门狗：%u ms 内没有任何进展（提交帧数停在 %zu，成功唤醒 %llu 次，"
+                                      "无空间 %llu 次）。缓冲 %zu 帧（%.2f ms），设备周期 %.2f ms。"
+                                      "典型原因：该端点没有真实时钟（虚拟机/未连接的虚拟声卡），"
+                                      "或设备被其它程序以独占方式占用。",
+                                      stall_ms, total,
+                                      static_cast<unsigned long long>(st.wakes),
+                                      static_cast<unsigned long long>(st.no_space),
+                                      out.buffer_frames(), out.buffer_ms(), out.device_period_ms());
+                        *error = buf3;
+                    }
+                    ok = false;
+                    break;
+                }
+            }
         }
     }
     out.set_render_seconds(out.stats().render_seconds);

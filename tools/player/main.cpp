@@ -9,15 +9,19 @@
 //   M1-b 独占 + 事件驱动 + 大缓冲（WASAPI 的 `--buffer-ms`；ASIO 的缓冲由驱动给）
 //   M1-c 协商退让必自报（WASAPI 的 `--strict-format` 可关掉退让）
 //   M1-d 格式相关的意外变化 ⇒ 终止报因
-//   M1-e 结构化自报（`键 : 值`）
-//   M1-f 音频线程纪律：fill 只做内存拷贝，I/O 在主线程
+//   M1-e 结构化自报（`键 : 值`）+ **ASCII 机器可读报告**（`--report`）
+//   M1-f 音频线程纪律：**fill 只做内存拷贝**，文件 I/O 放在 `tick`（`StagedSource` 两段式）
 //   M1-g 进播放路径前统一格式 + 帧对齐校验
 //   M1-h SP_DUMP_PCM 转储（宽字符路径；两条输出路径各自转储"真正交给设备的字节"）
 //
-// ★ 两条实测得来的硬约束（都曾造成"音频少送一截"）★
+// ★ 三条实测得来的硬约束（前两条都曾造成"音频少送一截"）★
 //   1. **WASAPI 的块帧数必须是设备缓冲的整数倍**（否则独占下 GetBuffer 会失败，
 //      那些帧静默丢失）⇒ 打开设备后 `set_block_frames(buffer_frames × 8)`。
 //   2. **`--seconds` 必须按"源侧帧数"判定**（渲染侧按提交帧数累计会被末尾补零提前满足）。
+//   3. **必须让人看得见它在播**（2026-10-18 实测教训）：一次 163 秒的播放，
+//      旧版在"=== 播放（ASIO）==="之后**什么也不打印**，于是看起来像"参数没生效"，
+//      用户中断了进程 —— 而管道下 stdout 是**块缓冲**，中断会把输出全部丢掉。
+//      ⇒ 本版三件事一起做：① stdout 关缓冲；② 分步自报 + 节流进度；③ 看门狗（无进展必失败）。
 //
 // 退出码：0 = 播放完成；1 = 失败；2 = 用法错误。
 
@@ -30,20 +34,37 @@
 #include <hrp/wav_reader.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <shellapi.h>  // 必须在 windows.h 之后
 
 namespace {
 
+// ---------------------------------------------------------------------------
+// Ctrl+C：**优雅收尾**（排空设备缓冲 + 给出完整自报），而不是被硬杀掉
+// ---------------------------------------------------------------------------
+std::atomic<bool> g_interrupted{false};
+
+BOOL WINAPI console_ctrl_handler(DWORD type) {
+    if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT || type == CTRL_CLOSE_EVENT) {
+        g_interrupted.store(true);
+        return TRUE;  // 已处理：别直接杀，让我们把自报打完
+    }
+    return FALSE;
+}
+
 struct Options {
     std::string path;
     std::string device_id;    // WASAPI 端点
     std::string asio_driver;  // ASIO 注册表名/CLSID（空 = 第一个）
+    std::string report_path;  // ASCII 机器可读报告（判据脚本用它，避免控制台编码问题）
     bool list = false;
     bool json = false;
     bool asio = false;
@@ -53,9 +74,11 @@ struct Options {
     unsigned buffer_ms = 0;
     double seconds = 0.0;
     unsigned timeout_ms = 2000;
+    unsigned progress_ms = 2000;  // 0 = 不报进度
+    unsigned stall_ms = 5000;     // 看门狗：多久没有进展就判定卡住
 };
 
-// 提交轨迹（诊断用）：固定数组，音频线程里不分配。
+// 提交轨迹（诊断用）：固定数组，实时路径里不分配。
 struct SubmitTrace {
     static constexpr std::size_t kMax = 64;
     std::size_t want[kMax] = {};
@@ -76,8 +99,11 @@ void usage() {
         "  --driver <名>        ASIO 驱动（注册表键名或 CLSID；默认第一个）\n"
         "  --device <id>        WASAPI 端点（默认系统默认）\n"
         "  --buffer-ms <n>      WASAPI 独占缓冲时长（默认 40 ms）\n"
-        "  --seconds <n>        只播放 n 秒（按**源侧**帧数判定）\n"
+        "  --seconds <n>        只播放 n 秒（按**源侧**帧数判定；长文件建议用它）\n"
         "  --strict-format      WASAPI：**不做位深退让**，设备拒绝就失败\n"
+        "  --report <路径>      写一份 **ASCII 键值** 的机器可读报告（判据脚本用）\n"
+        "  --progress-ms <n>    进度行间隔（默认 2000；0 = 关闭）\n"
+        "  --stall-ms <n>       看门狗：多久没有进展就判定卡住（默认 5000；0 = 关闭）\n"
         "  --dry-run            只解析文件并协商格式，不打开设备、不播放\n"
         "  --yes                跳过满幅输出确认（自动化用）\n"
         "  --timeout-ms <n>     等待超时（默认 2000）\n"
@@ -85,16 +111,57 @@ void usage() {
         "环境变量：\n"
         "  SP_DUMP_PCM=<路径>   转储**真正交给设备的字节**（宽字符路径），结束后自报\n"
         "\n"
+        "播放中按 Ctrl+C 会**优雅收尾**（排空缓冲后给出完整自报），不是硬中断。\n"
+        "用户中断**不算失败**：退出码 0，报告里 interrupted=1（脚本据此区分「播完」与「被停」）。\n"
         "退出码：0 = 播放完成；1 = 失败（格式被拒 / 设备或文件错误）；2 = 用法错误\n");
 }
 
 // ---------------------------------------------------------------------------
-// 播放源：WAV 与 FLAC 统一成"读 planar double"
+// ASCII 机器可读报告
 // ---------------------------------------------------------------------------
-class PlaybackSource {
+// 为什么需要它：判据脚本原来靠**匹配中文输出**（"等待超时 : 0 次"）。
+// 而中文要经过控制台编码才到达脚本 —— 实测（2026-10-18）：父进程用 GBK 解码子进程的
+// UTF-8 输出时全部变乱码（`婧愭牸寮?`），于是**所有中文断言一律假失败**，
+// 而字节对照那些纯 ASCII 断言照样通过。判据不能取决于控制台的编码。
+// ⇒ 程序写一份 key=value 的报告（**键与判定值全 ASCII**），脚本只断言这些键 + 退出码。
+struct Report {
+    std::vector<std::pair<std::string, std::string>> items;
+
+    void put(const std::string& key, const std::string& value) { items.emplace_back(key, value); }
+    void put_u(const std::string& key, unsigned long long value) {
+        items.emplace_back(key, std::to_string(value));
+    }
+    void put_i(const std::string& key, long long value) {
+        items.emplace_back(key, std::to_string(value));
+    }
+    void put_b(const std::string& key, bool value) {
+        items.emplace_back(key, value ? "1" : "0");
+    }
+    void put_d(const std::string& key, double value, int prec = 3) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.*f", prec, value);
+        items.emplace_back(key, buf);
+    }
+    [[nodiscard]] std::string text() const {
+        std::string s;
+        for (const auto& kv : items) {
+            s += kv.first;
+            s += '=';
+            s += kv.second;
+            s += '\n';
+        }
+        return s;
+    }
+};
+
+[[nodiscard]] const char* yes_no(bool b) { return b ? "是" : "否"; }
+
+// ---------------------------------------------------------------------------
+// 读取层：WAV / FLAC（按**魔数**识别，不看扩展名）
+// ---------------------------------------------------------------------------
+class Reader {
 public:
     [[nodiscard]] bool open(const std::string& path, std::string* error) {
-        // 用**魔数**判断格式，不依赖扩展名（扩展名改错是常事）
         std::FILE* probe = hrp::core::open_utf8_read(path);
         if (probe == nullptr) {
             if (error != nullptr) {
@@ -115,6 +182,7 @@ public:
             rate_ = f.sample_rate;
             bits_ = f.bits_per_sample;
             frame_count_ = f.frame_count;
+            frame_count_known_ = f.frame_count_known;
             return true;
         }
         if (got == 4 && std::memcmp(magic, "RIFF", 4) == 0) {
@@ -127,6 +195,7 @@ public:
             rate_ = f.sample_rate;
             bits_ = f.bits_per_sample;
             frame_count_ = f.frame_count;
+            frame_count_known_ = f.frame_count_known;
             return true;
         }
         if (error != nullptr) {
@@ -140,6 +209,7 @@ public:
     [[nodiscard]] unsigned rate() const noexcept { return rate_; }
     [[nodiscard]] unsigned bits() const noexcept { return bits_; }
     [[nodiscard]] std::size_t frame_count() const noexcept { return frame_count_; }
+    [[nodiscard]] bool frame_count_known() const noexcept { return frame_count_known_; }
 
     std::size_t read_frames(hrp::dsp::ChannelBuffer& out, std::size_t max_frames) {
         if (kind_ == "FLAC") {
@@ -156,9 +226,118 @@ private:
     unsigned rate_ = 0;
     unsigned bits_ = 0;
     std::size_t frame_count_ = 0;
+    bool frame_count_known_ = false;
 };
 
-[[nodiscard]] const char* yes_no(bool b) { return b ? "是" : "否"; }
+// ---------------------------------------------------------------------------
+// ★ 两段式源（M1-f）★
+//   take()   —— **只做内存拷贝**，可以在实时路径（WASAPI 的 fill）里调用；
+//   top_up() —— 才做文件 I/O 与解码，只能在安全点（tick，submit 之后）调用。
+// 之前把两者合成一个函数（fill 里直接解码）是对 M1-f 的回归：
+// 磁盘抖动与大文件解码会发生在"设备正等数据"的那一刻。
+// ---------------------------------------------------------------------------
+class StagedSource {
+public:
+    [[nodiscard]] bool open(const std::string& path, std::string* error) {
+        return reader_.open(path, error);
+    }
+    [[nodiscard]] const std::string& kind() const noexcept { return reader_.kind(); }
+    [[nodiscard]] unsigned channels() const noexcept { return reader_.channels(); }
+    [[nodiscard]] unsigned rate() const noexcept { return reader_.rate(); }
+    [[nodiscard]] unsigned bits() const noexcept { return reader_.bits(); }
+    [[nodiscard]] std::size_t frame_count() const noexcept { return reader_.frame_count(); }
+    [[nodiscard]] bool frame_count_known() const noexcept { return reader_.frame_count_known(); }
+
+    // 分配预读块（帧数须不小于实时路径单次取用的量）
+    void set_block_frames(std::size_t n) {
+        block_frames_ = (n == 0) ? 1 : n;
+        front_ = hrp::dsp::ChannelBuffer(reader_.channels(), block_frames_);
+        front_frames_ = 0;
+        front_pos_ = 0;
+        eof_ = false;
+    }
+
+    // I/O：装好第一块（播放开始前调用）
+    void prefetch() {
+        if (front_pos_ < front_frames_ || eof_) {
+            return;
+        }
+        const std::size_t got = reader_.read_frames(front_, block_frames_);
+        if (got == 0) {
+            eof_ = true;
+            front_frames_ = 0;
+            front_pos_ = 0;
+            return;
+        }
+        front_frames_ = got;
+        front_pos_ = 0;
+    }
+
+    // I/O：当前块读完才装下一块（安全点调用）
+    void top_up() { prefetch(); }
+
+    // 只拷贝：返回实际交出的帧数（0 = 当前块已空或已到末尾）
+    std::size_t take(hrp::dsp::ChannelBuffer& out, std::size_t frames) {
+        if (front_pos_ >= front_frames_ || frames == 0) {
+            return 0;
+        }
+        const std::size_t avail = front_frames_ - front_pos_;
+        const std::size_t n = std::min(frames, avail);
+        for (unsigned ch = 0; ch < reader_.channels(); ++ch) {
+            std::memcpy(out.channel(ch), front_.channel(ch) + front_pos_, n * sizeof(double));
+        }
+        front_pos_ += n;
+        produced_ += n;
+        return n;
+    }
+
+    [[nodiscard]] bool at_end() const noexcept { return eof_ && front_pos_ >= front_frames_; }
+    [[nodiscard]] std::uint64_t produced() const noexcept { return produced_; }
+    [[nodiscard]] std::size_t starvation() const noexcept { return starvation_; }
+    void note_starvation() noexcept { ++starvation_; }
+
+private:
+    Reader reader_;
+    hrp::dsp::ChannelBuffer front_;
+    std::size_t block_frames_ = 0;
+    std::size_t front_frames_ = 0;
+    std::size_t front_pos_ = 0;
+    bool eof_ = false;
+    std::uint64_t produced_ = 0;
+    std::size_t starvation_ = 0;
+};
+
+// ---------------------------------------------------------------------------
+// 进度（节流）
+// ---------------------------------------------------------------------------
+struct ProgressClock {
+    unsigned interval_ms = 2000;
+    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+    bool due() {
+        if (interval_ms == 0) {
+            return false;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        const auto since =
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - last).count();
+        if (since < static_cast<long long>(interval_ms)) {
+            return false;
+        }
+        last = now;
+        return true;
+    }
+};
+
+void print_progress(double played_seconds, double total_seconds, unsigned long long a,
+                    const char* a_name, unsigned long long b, const char* b_name) {
+    if (total_seconds > 0.0) {
+        std::printf("  [进度] %7.1fs / %7.1fs (%5.1f%%)  %s %llu  %s %llu\n", played_seconds,
+                    total_seconds, 100.0 * played_seconds / total_seconds, a_name, a, b_name, b);
+    } else {
+        std::printf("  [进度] %7.1fs  %s %llu  %s %llu\n", played_seconds, a_name, a, b_name, b);
+    }
+    std::fflush(stdout);
+}
 
 void print_json_string(const std::string& s) {
     std::putchar('"');
@@ -273,44 +452,48 @@ int do_list(const Options& opt) {
         }
         std::printf("      端点 ID  : %s\n", e.id.c_str());
     }
-    // ★ 这句话必须与 docs/计划.md §8 口径一致 ★
-    // 2026-10-18 前是"DSD/DoP 不在本项目范围内"；现在 DSD native/DoP 已是**待研究待办**
-    // （不进主队列）。自报文字不能与计划矛盾（不变量 3），所以说清"当前只探 PCM"。
     std::printf("  注：当前只列 PCM 独占格式（含「32 容器 + 24 有效」组合）；\n"
-                "      DSD native / DoP 是**待研究项**（不进主队列，见 docs/计划.md §8），本工具暂不探测。\n");
+                "      DSD native / DoP 是**待研究项**（不进主队列，见 docs/计划.md §8），"
+                "本工具暂不探测。\n");
     return 0;
 }
 
+[[nodiscard]] bool write_report(const std::string& path, const Report& r, std::string* error) {
+    if (path.empty()) {
+        return true;
+    }
+    // 宽字符路径：报告路径也可能在中文目录里
+    if (!hrp::core::write_text_file_utf8(path, r.text())) {
+        if (error != nullptr) {
+            *error = "写报告失败：" + path;
+        }
+        return false;
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
-// ASIO 播放（M2）：自报清单 + 位精确（转储）
+// ASIO 播放
 // ---------------------------------------------------------------------------
-int run_asio(PlaybackSource& src, const Options& opt) {
+int run_asio(StagedSource& src, const Options& opt, Report& rep) {
     const unsigned channels = src.channels();
     const unsigned rate = src.rate();
     const std::uint64_t source_limit =
         (opt.seconds > 0.0) ? static_cast<std::uint64_t>(opt.seconds * static_cast<double>(rate))
                             : 0;
+    const double total_seconds =
+        (src.frame_count_known() && rate > 0)
+            ? static_cast<double>(source_limit != 0 ? source_limit : src.frame_count()) /
+                  static_cast<double>(rate)
+            : 0.0;
 
-    std::printf("\n=== 播放（ASIO）===\n");
-    std::fflush(stdout);
-
-    // 源 -> 交错 double（预分配；asio_fill 在**主线程**被调用）
-    constexpr std::size_t kBlock = 4096;
+    constexpr std::size_t kBlock = 8192;
+    src.set_block_frames(kBlock);
+    src.prefetch();
     hrp::dsp::ChannelBuffer planar(channels, kBlock);
-    std::vector<double> interleaved(kBlock * channels);
-    std::uint64_t produced = 0;
-    const auto fill = [&src, &planar, channels, source_limit, &produced, kBlock](double* dst,
-                                                                        std::size_t frames)
-        -> std::size_t {
-        std::size_t want = std::min(frames, kBlock);
-        if (source_limit != 0) {
-            if (produced >= source_limit) {
-                return 0;
-            }
-            want = static_cast<std::size_t>(
-                std::min<std::uint64_t>(want, source_limit - produced));
-        }
-        const std::size_t got = src.read_frames(planar, want);
+    const auto fill = [&src, &planar, channels](double* dst, std::size_t frames) -> std::size_t {
+        src.top_up();  // I/O 在这里做（ASIO 的生产侧不是实时线程）
+        const std::size_t got = src.take(planar, frames);
         if (got == 0) {
             return 0;
         }
@@ -319,7 +502,6 @@ int run_asio(PlaybackSource& src, const Options& opt) {
                 dst[i * channels + c] = planar.channel(c)[i];
             }
         }
-        produced += got;
         return got;
     };
 
@@ -328,12 +510,22 @@ int run_asio(PlaybackSource& src, const Options& opt) {
     popt.rate = static_cast<double>(rate);
     popt.channels = static_cast<long>(channels);
     popt.max_frames = source_limit;
+    popt.progress_ms = opt.progress_ms;
+    popt.stall_ms = opt.stall_ms;
+    popt.should_stop = []() { return g_interrupted.load(); };
+    popt.on_step = [](const std::string& s) {
+        std::printf("  [步骤] %s\n", s.c_str());
+        std::fflush(stdout);
+    };
+    popt.on_progress = [total_seconds](double played, unsigned long long cb,
+                                       unsigned long long under) {
+        print_progress(played, total_seconds, cb, "回调", under, "欠载");
+    };
+
     const hrp::io::asio::PcmPlaybackResult res =
         hrp::io::asio::play_pcm(fill, static_cast<long>(channels), popt);
-    (void)interleaved;
 
-    // ---- 自报清单（M2 判据）----
-    std::printf("\n=== 结果 ===\n");
+    std::printf("\n=== 结果（ASIO）===\n");
     std::printf("ASIO 驱动  : %s（注册表名 %s）\n", res.driver_name.c_str(),
                 res.registry_name.c_str());
     std::printf("采样率     : 请求 %.0f Hz → 读回 %.0f Hz\n", res.requested_rate, res.actual_rate);
@@ -355,30 +547,69 @@ int run_asio(PlaybackSource& src, const Options& opt) {
     }
     if (!res.dump_path.empty() || !res.dump_error.empty()) {
         if (!res.dump_error.empty()) {
-            std::printf("内容转储  : 失败 —— %s\n", res.dump_error.c_str());
+            std::printf("内容转储   : 失败 —— %s\n", res.dump_error.c_str());
         } else {
-            std::printf("内容转储  : %s（%llu 字节）\n", res.dump_path.c_str(),
+            std::printf("内容转储   : %s（%llu 字节）\n", res.dump_path.c_str(),
                         static_cast<unsigned long long>(res.dump_bytes));
         }
     } else {
-        std::printf("内容转储  : 未要求（设 SP_DUMP_PCM=<路径> 可转储交给设备的字节）\n");
+        std::printf("内容转储   : 未要求（设 SP_DUMP_PCM=<路径> 可转储）\n");
     }
     if (!res.note.empty()) {
         std::printf("说明       : %s\n", res.note.c_str());
     }
-    const bool source_complete = (source_limit == 0) || (produced >= source_limit);
+    const bool source_complete =
+        res.interrupted || (source_limit == 0) || (src.produced() >= source_limit) ||
+        (src.frame_count_known() && src.produced() >= src.frame_count());
     const bool pass = res.ok && source_complete;
-    if (pass) {
-        std::printf("判定       : PASS（无欠载、数据已完整送出）\n");
+    if (res.stalled) {
+        std::printf("结束方式   : 看门狗触发（驱动没有回调，流没有真正跑起来）\n");
+    } else if (res.interrupted) {
+        std::printf("结束方式   : 用户中断（Ctrl+C；中断点之前的数据是完整的）\n");
     } else {
-        std::printf("判定       : FAIL（%s）\n", res.error.c_str());
+        std::printf("结束方式   : %s\n", source_complete ? "已播完" : "提前结束（异常）");
     }
+    std::printf("判定       : %s\n", pass ? "PASS（无欠载、数据已完整送出）" : "FAIL");
+    if (!pass && !res.error.empty()) {
+        std::printf("原因       : %s\n", res.error.c_str());
+    }
+
+    rep.put("mode", "asio");
+    rep.put("kind", src.kind());
+    rep.put("source_rate", std::to_string(rate));
+    rep.put("source_channels", std::to_string(channels));
+    rep.put("source_bits", std::to_string(src.bits()));
+    rep.put_u("source_frames", static_cast<unsigned long long>(src.frame_count()));
+    rep.put("driver_name", res.driver_name);
+    rep.put("registry_name", res.registry_name);
+    rep.put_d("requested_rate", res.requested_rate, 0);
+    rep.put_d("actual_rate", res.actual_rate, 0);
+    rep.put_i("sample_type", res.sample_type);
+    rep.put("sample_type_name", res.sample_type_name);
+    rep.put_i("buffer_frames", res.buffer_frames);
+    rep.put_i("channels", res.channels);
+    rep.put_u("callbacks", res.callbacks);
+    rep.put_u("frames_written", res.frames_written);
+    rep.put_u("frames_from_source", res.frames_from_source);
+    rep.put_u("source_produced", static_cast<unsigned long long>(src.produced()));
+    rep.put_u("underruns", res.underruns);
+    rep.put_d("driver_vs_written", res.driver_vs_written, 6);
+    rep.put_b("interrupted", res.interrupted);
+    rep.put_b("stalled", res.stalled);
+    rep.put("dump_path", res.dump_path);
+    rep.put_u("dump_bytes", res.dump_bytes);
     return pass ? 0 : 1;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+    // ★ stdout 关缓冲 ★：管道/重定向下默认是块缓冲，进程被中断会把输出整段丢掉
+    // （实测教训：一次 163 秒的 ASIO 播放被中断后，控制台上只剩一行"=== 播放（ASIO）==="）。
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
+    ::SetConsoleCtrlHandler(&console_ctrl_handler, TRUE);
+
     hrp::core::ConsoleUtf8 console_utf8;
 #ifdef _WIN32
     std::vector<std::string> arg_storage;
@@ -421,6 +652,8 @@ int main(int argc, char** argv) {
             opt.asio = true;
         } else if (a == "--driver") {
             opt.asio_driver = next(i, "--driver");
+        } else if (a == "--report") {
+            opt.report_path = next(i, "--report");
         } else if (a == "--dry-run") {
             opt.dry_run = true;
         } else if (a == "--yes" || a == "-y") {
@@ -437,6 +670,12 @@ int main(int argc, char** argv) {
         } else if (a == "--timeout-ms") {
             opt.timeout_ms =
                 static_cast<unsigned>(std::strtoul(next(i, "--timeout-ms").c_str(), nullptr, 10));
+        } else if (a == "--progress-ms") {
+            opt.progress_ms =
+                static_cast<unsigned>(std::strtoul(next(i, "--progress-ms").c_str(), nullptr, 10));
+        } else if (a == "--stall-ms") {
+            opt.stall_ms =
+                static_cast<unsigned>(std::strtoul(next(i, "--stall-ms").c_str(), nullptr, 10));
         } else if (!a.empty() && a[0] == '-') {
             std::fprintf(stderr, "  无法识别的参数：%s\n", a.c_str());
             return 2;
@@ -457,24 +696,53 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // ---- ① 解析文件 ----
+    Report rep;
+    rep.put("tool", "simpleplayer");
+    rep.put("report_version", "1");
+    rep.put("mode", "wasapi");
+    // 统一收尾：**任何**退出路径都写报告 —— 判据脚本因此总能拿到机器可读的结论
+    // （否则"被拒"这种失败路径反而没有报告，脚本只能回去匹配中文，等于白改）。
+    auto finish = [&](int code, const std::string& why) {
+        if (!why.empty()) {
+            rep.put("error", why);
+        }
+        rep.put("verdict", code == 0 ? "PASS" : "FAIL");
+        rep.put("exit_code", std::to_string(code));
+        std::string werr;
+        if (!write_report(opt.report_path, rep, &werr)) {
+            std::fprintf(stderr, "  %s\n", werr.c_str());
+        }
+        return code;
+    };
+
+    // ---- ① 解析文件（重活前置）----
     std::printf("=== SimplePlayer（M2）===\n");
     std::printf("源文件    : %s\n", opt.path.c_str());
-    PlaybackSource src;
+    std::fflush(stdout);
+    StagedSource src;
     std::string err;
     if (!src.open(opt.path, &err)) {
         std::fprintf(stderr, "  打不开或格式不支持：%s\n", err.c_str());
-        return 1;
+        return finish(1, err);
     }
-    std::printf("源格式    : %u Hz / %u ch / %u 位（%s，%zu 帧）\n", src.rate(), src.channels(),
-                src.bits(), src.kind().c_str(), src.frame_count());
+    std::printf("源格式    : %u Hz / %u ch / %u 位（%s，%zu 帧%s）\n", src.rate(), src.channels(),
+                src.bits(), src.kind().c_str(), src.frame_count(),
+                src.frame_count_known() ? "" : "，流式未知");
+    const double file_seconds =
+        (src.frame_count_known() && src.rate() > 0)
+            ? static_cast<double>(src.frame_count()) / static_cast<double>(src.rate())
+            : 0.0;
+    if (file_seconds > 0.0) {
+        std::printf("文件时长  : %.1f 秒（整曲播放需要这么久；--seconds 可限时）\n", file_seconds);
+    }
 
-    // ---- ② ASIO 分支（不需要 WASAPI 的协商/块对齐）----
+    // ---- ② ASIO 分支 ----
     if (opt.asio) {
         if (opt.dry_run) {
             std::printf("模式      : --dry-run（ASIO：不打开驱动、不播放）\n");
             std::printf("判定      : PASS（解析完成）\n");
-            return 0;
+            rep.put("mode", "asio-dry-run");
+            return finish(0, "");
         }
         if (!opt.yes) {
             std::printf(
@@ -487,7 +755,9 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        return run_asio(src, opt);
+        std::printf("\n=== 播放（ASIO）===\n");
+        std::fflush(stdout);
+        return finish(run_asio(src, opt, rep), err);
     }
 
     // ---- ③ WASAPI 独占：协商 ----
@@ -509,7 +779,7 @@ int main(int argc, char** argv) {
         const hrp::io::ChosenOutput c = hrp::io::choose_output_format(want);
         if (!c.ok) {
             std::fprintf(stderr, "  格式协商失败：%s\n", c.error.c_str());
-            return 1;
+            return finish(1, c.error);
         }
         chosen = c.config;
         note = c.note;
@@ -529,14 +799,29 @@ int main(int argc, char** argv) {
     if (opt.dry_run) {
         std::printf("模式      : --dry-run（不打开设备、不播放）\n");
         std::printf("判定      : PASS（解析与协商完成）\n");
-        return 0;
+        rep.put("mode", "wasapi-dry-run");
+        rep.put("kind", src.kind());
+        rep.put("source_rate", std::to_string(src.rate()));
+        rep.put("source_channels", std::to_string(src.channels()));
+        rep.put("source_bits", std::to_string(src.bits()));
+        rep.put("requested_rate", std::to_string(want.sample_rate));
+        rep.put("requested_bits", std::to_string(want.bits));
+        rep.put("negotiated_rate", std::to_string(chosen.sample_rate));
+        rep.put("negotiated_bits", std::to_string(chosen.bits));
+        rep.put("negotiated_valid_bits", std::to_string(chosen.valid_bits));
+        rep.put_b("bypass", bypass);
+        return finish(0, "");
     }
 
-    // ---- ④ WASAPI：打开设备 ----
+    // ---- ④ 打开设备 ----
+    std::printf("  [步骤] 打开输出设备（独占模式）…\n");
     hrp::io::WasapiOutput out;
     if (!out.open(chosen, &err)) {
         std::fprintf(stderr, "  打开输出设备失败：%s\n", err.c_str());
-        return 1;
+        rep.put("requested_rate", std::to_string(want.sample_rate));
+        rep.put("requested_bits", std::to_string(want.bits));
+        rep.put_b("strict_format", opt.strict_format);
+        return finish(1, err);
     }
     const hrp::io::OutputConfig& neg = out.negotiated();
     std::printf("设备      : %s（独占模式）\n",
@@ -551,7 +836,9 @@ int main(int argc, char** argv) {
                      "  ✗ 设备实际格式与源不一致（源 %u Hz/%u ch，设备 %u Hz/%u ch）——"
                      "本播放器不做重采样与通道映射。\n",
                      src.rate(), src.channels(), neg.sample_rate, neg.channels);
-        return 1;
+        rep.put("negotiated_rate", std::to_string(neg.sample_rate));
+        rep.put("negotiated_channels", std::to_string(neg.channels));
+        return finish(1, "设备实际格式与源不一致");
     }
 
     // ---- ⑤ 满幅确认 ----
@@ -567,37 +854,52 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- ⑥ 播放（块大小与设备缓冲对齐见文件头约束 1）----
-    constexpr std::size_t kBlock = 16384;
-    hrp::dsp::ChannelBuffer block(src.channels(), kBlock);
-    std::uint64_t produced = 0;
+    // ---- ⑥ 预读首块（I/O 前置；块大小与设备缓冲对齐 —— 见文件头约束 1）----
+    src.set_block_frames(std::max<std::size_t>(out.buffer_frames() * 8, 4096));
+    src.prefetch();
+    std::printf("预读块    : %zu 帧（= 设备缓冲 × 8，**必须**是设备缓冲的整数倍）\n",
+                out.buffer_frames() * 8);
+
+    // ---- ⑦ 播放 ----
     const std::uint64_t source_limit =
-        (opt.seconds > 0.0) ? static_cast<std::uint64_t>(opt.seconds * static_cast<double>(src.rate()))
-                            : 0;
+        (opt.seconds > 0.0)
+            ? static_cast<std::uint64_t>(opt.seconds * static_cast<double>(src.rate()))
+            : 0;
+    const double total_seconds = (source_limit != 0)
+                                     ? static_cast<double>(source_limit) /
+                                           static_cast<double>(src.rate())
+                                     : file_seconds;
+    std::printf("  [步骤] 开始播放（Ctrl+C 可优雅中断）…\n");
+    std::fflush(stdout);
+
     SubmitTrace trace;
     std::uint64_t padded = 0;
-    const auto fill = [&src, &block, &trace, &produced, &padded, source_limit,
-                       channels = src.channels()](hrp::dsp::ChannelBuffer& dst,
-                                                  std::size_t frames) -> std::size_t {
+    ProgressClock clock;
+    clock.interval_ms = opt.progress_ms;
+
+    // ★ M1-f：fill **只做内存拷贝**；文件 I/O 在 tick（submit 之后）★
+    const auto fill = [&src, &trace, &padded, source_limit, channels = src.channels()](
+                          hrp::dsp::ChannelBuffer& dst, std::size_t frames) -> std::size_t {
         std::size_t take_want = frames;
         if (source_limit != 0) {
-            if (produced >= source_limit) {
+            if (src.produced() >= source_limit) {
                 return 0;
             }
             take_want = static_cast<std::size_t>(
-                std::min<std::uint64_t>(take_want, source_limit - produced));
+                std::min<std::uint64_t>(take_want, source_limit - src.produced()));
         }
-        const std::size_t got = src.read_frames(block, take_want);
+        const std::size_t got = src.take(dst, take_want);
         if (trace.n < SubmitTrace::kMax) {
             trace.want[trace.n] = take_want;
             trace.got[trace.n] = got;
             ++trace.n;
         }
         if (got == 0) {
+            if (!src.at_end()) {
+                // ★ 饿死 ≠ 结束 ★：绝不能静默当成「源结束」而提前收工
+                src.note_starvation();
+            }
             return 0;
-        }
-        for (unsigned ch = 0; ch < channels; ++ch) {
-            std::memcpy(dst.channel(ch), block.channel(ch), got * sizeof(double));
         }
         if (got < frames) {
             for (unsigned ch = 0; ch < channels; ++ch) {
@@ -605,29 +907,60 @@ int main(int argc, char** argv) {
             }
             padded += static_cast<std::uint64_t>(frames - got);
         }
-        produced += got;
         return frames;
     };
-    const auto tick = []() {};
+    const auto tick = [&src, &out, &clock, total_seconds]() {
+        src.top_up();  // I/O 在安全点
+        if (clock.due()) {
+            const hrp::io::WasapiOutput::Stats& st = out.stats();
+            const double played = (out.negotiated().sample_rate > 0)
+                                      ? static_cast<double>(st.frames) /
+                                            static_cast<double>(out.negotiated().sample_rate)
+                                      : 0.0;
+            print_progress(played, total_seconds, static_cast<unsigned long long>(st.frames),
+                           "已送帧", static_cast<unsigned long long>(st.timeouts), "超时");
+        }
+    };
 
+    bool stalled = false;
     hrp::io::AudioRenderer renderer;
-    const bool ok = renderer.run(out, fill, 0, opt.timeout_ms, &err, tick);
+    const bool ok = renderer.run(out, fill, 0, opt.timeout_ms, &err, tick,
+                                 []() { return g_interrupted.load(); }, opt.stall_ms, &stalled);
     const hrp::io::WasapiOutput::Stats& st = out.stats();
 
-    // ---- ⑦ 结果 ----
-    std::printf("\n=== 结果 ===\n");
+    // ---- ⑧ 结果 ----
+    std::printf("\n=== 结果（WASAPI 独占）===\n");
     std::printf("提交缓冲  : %llu 次（音频 %llu + 静音排空 %llu）\n",
                 static_cast<unsigned long long>(st.buffers),
                 static_cast<unsigned long long>(st.audio_submits),
                 static_cast<unsigned long long>(st.silence_submits));
     std::printf("提交帧数  : %llu（源产出 %llu）\n", static_cast<unsigned long long>(st.frames),
-                static_cast<unsigned long long>(produced));
-    std::printf("末尾补零  : %llu 帧\n", static_cast<unsigned long long>(padded));
+                static_cast<unsigned long long>(src.produced()));
+    std::printf("末尾补零  : %llu 帧（凑整块用；逐字节对照时忽略这一段）\n",
+                static_cast<unsigned long long>(padded));
     if (st.submit_failures != 0) {
         std::printf("提交失败  : %llu 次（0x%lX）—— 这些帧**没有**送进设备\n",
                     static_cast<unsigned long long>(st.submit_failures), st.last_submit_hr);
     }
     std::printf("等待超时  : %llu 次\n", static_cast<unsigned long long>(st.timeouts));
+    std::printf("被唤醒    : %llu 次（其中无空间 %llu 次）\n",
+                static_cast<unsigned long long>(st.wakes),
+                static_cast<unsigned long long>(st.no_space));
+    if (src.starvation() != 0) {
+        std::printf("预读饿死  : %zu 次（实时路径没拿到数据 —— 这是缺陷，不是「源结束」）\n",
+                    src.starvation());
+    }
+    if (trace.n != 0) {
+        std::printf("fill 轨迹 : ");
+        const std::size_t show = (trace.n < 12) ? trace.n : 12;
+        for (std::size_t i = 0; i < show; ++i) {
+            std::printf("(%zu→%zu) ", trace.want[i], trace.got[i]);
+        }
+        if (trace.n > show) {
+            std::printf("…（共 %zu 次）", trace.n);
+        }
+        std::printf("\n");
+    }
     if (!st.dump_path.empty() || !st.dump_error.empty()) {
         if (!st.dump_error.empty()) {
             std::printf("内容转储  : 失败 —— %s\n", st.dump_error.c_str());
@@ -638,14 +971,59 @@ int main(int argc, char** argv) {
     } else {
         std::printf("内容转储  : 未要求（设 SP_DUMP_PCM=<路径> 可转储）\n");
     }
-    if (!ok) {
-        std::printf("判定      : FAIL（%s）\n", err.c_str());
-        return 1;
+    const bool interrupted = g_interrupted.load();
+    const bool complete = interrupted || (source_limit == 0) || (src.produced() >= source_limit) ||
+                          (src.frame_count_known() && src.produced() >= src.frame_count());
+    const bool pass = ok && complete && (st.timeouts == 0) && (st.submit_failures == 0) &&
+                      (src.starvation() == 0) && !stalled;
+    if (stalled) {
+        std::printf("结束方式  : 看门狗触发（设备长时间没有进展）\n");
+    } else if (interrupted) {
+        std::printf("结束方式  : 用户中断（Ctrl+C；中断点之前的数据是完整的）\n");
+    } else {
+        std::printf("结束方式  : %s\n", complete ? "已播完" : "提前结束（异常）");
     }
-    const bool complete = (source_limit == 0) || (produced >= source_limit) ||
-                          (src.frame_count() != 0 && produced >= src.frame_count());
-    const bool pass = (st.timeouts == 0) && (st.submit_failures == 0) && complete;
-    std::printf("判定      : %s\n", pass ? "PASS（无超时、无提交失败、数据已完整送出）"
-                                       : "FAIL（见上面的计数）");
-    return pass ? 0 : 1;
+    std::printf("判定      : %s\n",
+                pass ? "PASS（无超时、无提交失败、数据已完整送出）" : "FAIL");
+    if (!pass && !err.empty()) {
+        std::printf("原因      : %s\n", err.c_str());
+    }
+
+    rep.put("mode", "wasapi");
+    rep.put("kind", src.kind());
+    rep.put("source_rate", std::to_string(src.rate()));
+    rep.put("source_channels", std::to_string(src.channels()));
+    rep.put("source_bits", std::to_string(src.bits()));
+    rep.put_u("source_frames", static_cast<unsigned long long>(src.frame_count()));
+    rep.put("requested_rate", std::to_string(want.sample_rate));
+    rep.put("requested_channels", std::to_string(want.channels));
+    rep.put("requested_bits", std::to_string(want.bits));
+    rep.put("negotiated_rate", std::to_string(neg.sample_rate));
+    rep.put("negotiated_channels", std::to_string(neg.channels));
+    rep.put("negotiated_bits", std::to_string(neg.bits));
+    rep.put("negotiated_valid_bits", std::to_string(neg.valid_bits));
+    rep.put_b("negotiated_is_float", neg.is_float);
+    rep.put_b("bypass", bypass);
+    // allowance = 是否发生了退让（note 为空是**正确**的"无需退让"，不能拿它当断言目标）
+    rep.put_b("allowance", !note.empty());
+    rep.put("allowance_note", note);
+    rep.put_u("buffer_frames", static_cast<unsigned long long>(out.buffer_frames()));
+    rep.put_d("buffer_ms", out.buffer_ms(), 2);
+    rep.put_d("device_period_ms", out.device_period_ms(), 2);
+    rep.put_u("submitted_buffers", st.buffers);
+    rep.put_u("audio_submits", st.audio_submits);
+    rep.put_u("silence_submits", st.silence_submits);
+    rep.put_u("submitted_frames", st.frames);
+    rep.put_u("source_produced", static_cast<unsigned long long>(src.produced()));
+    rep.put_u("padded_frames", padded);
+    rep.put_u("submit_failures", st.submit_failures);
+    rep.put_u("wait_timeouts", st.timeouts);
+    rep.put_u("wakes", st.wakes);
+    rep.put_u("no_space", st.no_space);
+    rep.put_u("starvation", static_cast<unsigned long long>(src.starvation()));
+    rep.put_b("stalled", stalled);
+    rep.put_b("interrupted", interrupted);
+    rep.put("dump_path", st.dump_path);
+    rep.put_u("dump_bytes", st.dump_bytes);
+    return finish(pass ? 0 : 1, pass ? "" : err);
 }

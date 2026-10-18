@@ -1,33 +1,97 @@
-# M1 判据（需要真音频设备与真实播放）
+# M1 check (needs a real audio device; it actually plays and makes sound).
 #
-# 为什么是独立脚本而不是 ctest：这三条判据都要**真的把字节送进设备**（还要能出声），
-# 无头环境/CI 上跑不了。所以它是"过程级判据"：本地验收与发布前必须跑一遍。
+# WHY THIS SCRIPT IS ASCII-ONLY, AND WHY IT READS A REPORT FILE
+# ------------------------------------------------------------
+# The first version matched the player's *Chinese* output, e.g. 'wait timeouts : 0'.
+# Measured 2026-10-18: when the parent PowerShell decodes the child's UTF-8 stdout
+# with a legacy code page (GBK/936 on a zh-CN system), every Chinese character turns
+# into mojibake. Result: ALL Chinese assertions failed while the pure-binary ones
+# (byte comparison, exit code) still passed -- i.e. the judgement silently measured
+# the console encoding instead of the audio path.
+#   => A judgement must never depend on console encoding. So:
+#      * the player writes an ASCII key=value report (--report <path>);
+#      * this script asserts only on that report + exit codes + raw bytes;
+#      * this script's own messages are ASCII-only, and report/byte reads use
+#        explicit UTF-8 / raw bytes.
 #
-# 判据：
-#   ① 位精确：16 位源 → 独占 16 位，转储与源 data **逐字节相同**（多余尾部必须全 0）
-#   ② 格式被拒必须失败：--strict-format + 24 位源（本机端点不接受 24 位容器）⇒ 退出码 1
-#   ③ 自报：输出里必须同时出现"实际格式"与"是否旁通"
+# Checks:
+#   1) bit-exact: 16-bit source -> exclusive 16-bit, dump == source data byte for byte
+#      (plus: tail padding must be all zero, and the report must self-describe)
+#   2) refused format must fail: --strict-format + 24-bit source -> exit code 1,
+#      with verdict=FAIL and a non-empty reason in the report
 #
-# 用法：pwsh -File tools/dev/check-m1.ps1 [-Seconds 2] [-BufferMs 40]
-# 退出码：0 = 全部通过；1 = 有判据失败；2 = 环境问题（没有播放器/没有设备）
+# Usage: pwsh -File check-m1.ps1 [-Player <exe>] [-Seconds 2] [-BufferMs 40]
+# Exit:  0 = all passed; 1 = a check failed; 2 = environment/usage problem
 param(
-    [string]$Player = "build\bin\simpleplayer.exe",
+    [string]$Player = "",
     [int]$Seconds = 2,
     [int]$BufferMs = 40,
     [string]$Work = "sp_test_fixtures\m1check"
 )
 
-$ErrorActionPreference = 'Stop'
-$fail = 0
-
-function Say([string]$s) { Write-Output $s }
-
-if (-not (Test-Path -LiteralPath $Player)) {
-    Say "找不到播放器：$Player（先构建：cmake --build build）"
+if ($args.Count -gt 0) {
+    Write-Output ("ERROR: unknown argument(s): " + ($args -join ' '))
+    Write-Output "Usage: pwsh -File check-m1.ps1 [-Player <exe>] [-Seconds 2] [-BufferMs 40]"
     exit 2
 }
-New-Item -ItemType Directory -Force -Path $Work | Out-Null
 
+$ErrorActionPreference = 'Stop'
+# PowerShell binds the first positional argument to $Player, so a typo like
+# "-FlacExeC:\path\flac.exe" (missing space) arrives here as a garbage player path.
+# Say so explicitly instead of the generic "player not found" -- a mistyped parameter
+# must never be able to look like anything other than an error.
+if ($Player.StartsWith('-')) {
+    Write-Output ("ERROR: '" + $Player + "' looks like a parameter missing its space.")
+    Write-Output "       (e.g. write '-FlacExe C:\path\flac.exe', not '-FlacExeC:\path\flac.exe')"
+    exit 2
+}
+$script:fail = 0
+
+function Say([string]$s) { Write-Output $s }
+function Fail([string]$s) { Write-Output ("  FAIL " + $s); $script:fail++ }
+function Pass([string]$s) { Write-Output ("  ok   " + $s) }
+
+# --- locate the player: packaged layout first, then the build tree ---
+if ([string]::IsNullOrWhiteSpace($Player)) {
+    foreach ($cand in @(".\simpleplayer.exe", "build\bin\simpleplayer.exe")) {
+        if (Test-Path -LiteralPath $cand) { $Player = $cand; break }
+    }
+}
+if ([string]::IsNullOrWhiteSpace($Player) -or -not (Test-Path -LiteralPath $Player)) {
+    Say ("ERROR: player not found (tried .\simpleplayer.exe and build\bin\simpleplayer.exe).")
+    Say "       Build it first: cmake --build build"
+    exit 2
+}
+Say ("player : " + (Resolve-Path -LiteralPath $Player).Path)
+Say ("seconds: $Seconds   buffer-ms: $BufferMs")
+
+New-Item -ItemType Directory -Force -Path $Work | Out-Null
+$workAbs = (Resolve-Path $Work).Path
+
+# --- read the ASCII report (explicit UTF-8; keys are ASCII, values may be any text) ---
+function Read-Report([string]$path) {
+    $h = @{}
+    if (-not (Test-Path -LiteralPath $path)) { return $h }
+    $text = [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)
+    foreach ($line in ($text -split "`r?`n")) {
+        if ($line -match '^([A-Za-z0-9_]+)=(.*)$') { $h[$Matches[1]] = $Matches[2] }
+    }
+    return $h
+}
+
+function Expect([hashtable]$rep, [string]$key, [string]$want) {
+    if (-not $rep.ContainsKey($key)) { Fail ("report key '$key' missing"); return }
+    if ($rep[$key] -ne $want) { Fail ("$key = '$($rep[$key])' (want '$want')") }
+    else { Pass ("$key = $want") }
+}
+
+function ExpectNonEmpty([hashtable]$rep, [string]$key) {
+    if (-not $rep.ContainsKey($key) -or [string]::IsNullOrWhiteSpace($rep[$key])) {
+        Fail ("report key '$key' missing or empty")
+    } else { Pass ("$key is present") }
+}
+
+# --- 16/24-bit test WAV writer (no external tool needed) ---
 function New-TestWav([string]$path, [int]$bits, [double]$seconds, [int]$rate = 44100,
                      [double]$freq = 997.0, [double]$amp = 0.5) {
     $frames = [int]($seconds * $rate)
@@ -62,52 +126,96 @@ function New-TestWav([string]$path, [int]$bits, [double]$seconds, [int]$rate = 4
     return $data
 }
 
-# ---------------- 判据 ①：位精确 ----------------
-Say "=== 判据 ①：位精确（16 位源 → 独占 16 位）==="
-$wav16 = Join-Path $Work 'm1_16.wav'
+function Wav-Data([string]$path) {
+    $raw = [System.IO.File]::ReadAllBytes($path)
+    $pos = 12; $data = $null
+    while ($pos + 8 -le $raw.Length) {
+        $cid = [System.Text.Encoding]::ASCII.GetString($raw, $pos, 4)
+        $ln = [BitConverter]::ToUInt32($raw, $pos + 4)
+        if ($cid -eq 'data') { $data = New-Object byte[] $ln; [Array]::Copy($raw, $pos + 8, $data, 0, $ln) }
+        $pos += 8 + $ln + ($ln -band 1)
+    }
+    return $data
+}
+
+# ============================ check 1: bit-exact ============================
+Say ""
+Say "=== check 1: bit-exact (16-bit source -> exclusive 16-bit) ==="
+$wav16 = Join-Path $workAbs 'm1_16.wav'
 $src16 = New-TestWav -path $wav16 -bits 16 -seconds $Seconds
-$dump16 = Join-Path $Work 'm1_16.raw'
-Remove-Item -LiteralPath $dump16 -ErrorAction SilentlyContinue
-$env:SP_DUMP_PCM = (Resolve-Path $Work).Path + '\m1_16.raw'
-$out = & $Player $wav16 --seconds $Seconds --yes --buffer-ms $BufferMs 2>&1 | Out-String
+$dump16 = Join-Path $workAbs 'm1_16.raw'
+$rep16 = Join-Path $workAbs 'm1_16.report.txt'
+Remove-Item -LiteralPath $dump16, $rep16 -ErrorAction SilentlyContinue
+$env:SP_DUMP_PCM = $dump16
+& $Player $wav16 --seconds $Seconds --yes --buffer-ms $BufferMs --report $rep16 2>&1 | Out-Null
 $code = $LASTEXITCODE
 Remove-Item Env:\SP_DUMP_PCM -ErrorAction SilentlyContinue
-if ($code -ne 0) { Say "  ✗ 播放退出码 $code"; Say $out; $fail++ }
-if (-not (Test-Path -LiteralPath $dump16)) { Say "  ✗ 没有生成转储"; $fail++ }
-else {
+
+$rep = Read-Report $rep16
+if ($code -ne 0) { Fail "playback exit code $code" }
+if ($rep.Count -eq 0) { Fail "no report written (--report)" }
+
+Expect $rep 'mode' 'wasapi'
+Expect $rep 'kind' 'WAV'
+Expect $rep 'verdict' 'PASS'
+Expect $rep 'exit_code' '0'
+Expect $rep 'bypass' '1'
+Expect $rep 'wait_timeouts' '0'
+Expect $rep 'submit_failures' '0'
+Expect $rep 'starvation' '0'
+ExpectNonEmpty $rep 'negotiated_rate'
+ExpectNonEmpty $rep 'buffer_frames'
+ExpectNonEmpty $rep 'dump_path'
+ExpectNonEmpty $rep 'dump_bytes'
+Expect $rep 'allowance' '0'   # no concession should be needed for 16-bit -> 16-bit
+ExpectNonEmpty $rep 'negotiated_channels'
+
+if (-not (Test-Path -LiteralPath $dump16)) {
+    Fail "no dump produced"
+} else {
     $dump = [System.IO.File]::ReadAllBytes($dump16)
-    Say ("  源 data {0:N0} 字节；转储 {1:N0} 字节" -f $src16.Length, $dump.Length)
-    if ($dump.Length -lt $src16.Length) { Say "  ✗ 转储比源短（有帧没送出去）"; $fail++ }
-    else {
+    Say ("       source data {0:N0} bytes; dump {1:N0} bytes" -f $src16.Length, $dump.Length)
+    if ($rep.ContainsKey('dump_bytes') -and $rep['dump_bytes'] -ne "$($dump.Length)") {
+        Fail ("report dump_bytes=$($rep['dump_bytes']) but file is $($dump.Length)")
+    }
+    if ($dump.Length -lt $src16.Length) {
+        Fail "dump shorter than source (frames were dropped)"
+    } else {
         $same = $true
         for ($i = 0; $i -lt $src16.Length; $i++) {
-            if ($dump[$i] -ne $src16[$i]) { $same = $false; Say "  ✗ 首个差异在偏移 $i"; $fail++; break }
+            if ($dump[$i] -ne $src16[$i]) { Fail "first difference at offset $i"; $same = $false; break }
         }
-        if ($same) { Say "  ✔ 与源 data 逐字节相同" }
+        if ($same) { Pass ("dump == source data, byte for byte ({0:N0} bytes)" -f $src16.Length) }
         if ($dump.Length -gt $src16.Length) {
             $tailZero = $true
             for ($i = $src16.Length; $i -lt $dump.Length; $i++) { if ($dump[$i] -ne 0) { $tailZero = $false; break } }
-            Say ("  尾部多出 {0:N0} 字节，全 0 = {1}" -f ($dump.Length - $src16.Length), $tailZero)
-            if (-not $tailZero) { Say "  ✗ 尾部非 0（末尾补零段应全 0）"; $fail++ }
+            Say ("       tail beyond source: {0:N0} bytes, all zero = {1}" -f ($dump.Length - $src16.Length), $tailZero)
+            if (-not $tailZero) { Fail "tail padding is not zero" }
         }
     }
-    # 自报（判据 ③ 的一部分）
-    if ($out -match '实际格式' -and $out -match '是否旁通') { Say "  ✔ 自报含"实际格式"与"是否旁通"" }
-    else { Say "  ✗ 自报缺少实际格式或旁通状态"; $fail++ }
 }
 
-# ---------------- 判据 ②：格式被拒必须失败 ----------------
+# ==================== check 2: refused format must fail ====================
 Say ""
-Say "=== 判据 ②：--strict-format + 24 位源 ⇒ 必须失败（退出码 1）==="
-$wav24 = Join-Path $Work 'm1_24.wav'
+Say "=== check 2: --strict-format + 24-bit source => must fail with exit 1 ==="
+$wav24 = Join-Path $workAbs 'm1_24.wav'
 [void](New-TestWav -path $wav24 -bits 24 -seconds 0.5)
-$out2 = & $Player $wav24 --strict-format --yes 2>&1 | Out-String
+$rep24 = Join-Path $workAbs 'm1_24.report.txt'
+Remove-Item -LiteralPath $rep24 -ErrorAction SilentlyContinue
+& $Player $wav24 --strict-format --yes --report $rep24 2>&1 | Out-Null
 $code2 = $LASTEXITCODE
-if ($code2 -eq 1) { Say "  ✔ 退出码 1" } else { Say "  ✗ 退出码 $code2（期望 1）"; $fail++ }
-$reason = ($out2 -split "`r?`n" | Where-Object { $_ -match '拒绝|失败' } | Select-Object -First 1)
-if ($reason) { Say ("  原因：{0}" -f $reason.Trim()) } else { Say "  ✗ 没有说清原因"; $fail++ }
+$rep2 = Read-Report $rep24
+if ($code2 -eq 1) { Pass "exit code 1" } else { Fail "exit code $code2 (want 1)" }
+if ($rep2.Count -eq 0) {
+    Fail "no report written on the failure path"
+} else {
+    Expect $rep2 'verdict' 'FAIL'
+    Expect $rep2 'exit_code' '1'
+    Expect $rep2 'requested_bits' '24'
+    ExpectNonEmpty $rep2 'error'
+}
 
 Say ""
-if ($fail -eq 0) { Say "M1 判据：全部通过 ✔"; exit 0 }
-Say ("M1 判据：{0} 项失败 ✗" -f $fail)
+if ($script:fail -eq 0) { Say "M1 checks: ALL PASSED"; exit 0 }
+Say ("M1 checks: {0} FAILED" -f $script:fail)
 exit 1

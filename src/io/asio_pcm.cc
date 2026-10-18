@@ -382,6 +382,12 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
         r.error = m;
         return r;
     };
+    // 分步自报：出问题时能看出**死在哪一步**（否则只有一行"=== 播放 ==="之后什么都没有）
+    auto step = [&](const std::string& s) {
+        if (options.on_step) {
+            options.on_step(s);
+        }
+    };
     if (!fill) {
         return fail("源回调为空");
     }
@@ -411,6 +417,7 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
         }
     } timer_guard{timer_raised};
 
+    step("[1/6] 解析驱动（只读注册表，不激活 COM）");
     DriverReport driver;
     std::string resolve_error;
     if (!resolve_driver(options.driver, driver, resolve_error)) {
@@ -430,11 +437,13 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     if (FAILED(create_hr) || handle.asio == nullptr) {
         return fail("CoCreateInstance 失败：" + hresult_text(create_hr));
     }
+    step("[2/6] 驱动 COM 对象已创建（CLSID 同时作为 IID 请求）");
     IASIO* asio = handle.asio;
 
     char name[32] = {};
     (void)asio->getDriverName(name);
     r.driver_name = name;
+    step("[3/6] 初始化驱动（ASIOInit）");
     if (asio->init(nullptr) == ASIOFalse) {
         char message[124] = {};
         asio->getErrorMessage(message);
@@ -511,6 +520,9 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
                         "）；本实现不支持逐通道不同类型");
         }
     }
+    step("[4/6] 已协商：采样率 " + std::to_string(static_cast<int>(r.actual_rate)) + " Hz、" +
+         describe_sample_type_impl(sample_type).name + "、" + std::to_string(buffer_frames) +
+         " 帧缓冲");
     const SampleTypeInfo type_info = describe_sample_type_impl(sample_type);
     r.sample_type = sample_type;
     r.sample_type_name = type_info.name;
@@ -564,6 +576,8 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
                     std::to_string(buffer_frames) + " 帧）");
     }
     r.buffer_frames = buffer_frames;
+    step("[5/6] ASIOCreateBuffers 成功（" + std::to_string(options.channels) + " 通道 × " +
+         std::to_string(buffer_frames) + " 帧）");
 
     // ---- 转储 ----
     DumpSink dump;
@@ -614,9 +628,20 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
                     (message[0] != '\0' ? "：" + std::string(message) : ""));
     }
 
+    step("[6/6] ASIOStart 成功 —— 开始播放（Ctrl+C 可优雅中断）");
     // ---- 主循环：生产（唯一的 I/O 点）----
     const auto t0 = std::chrono::steady_clock::now();
+    bool interrupted = false;
+    bool stalled = false;
+    auto last_progress = t0;
+    std::uint64_t last_callbacks = callbacks.load(std::memory_order_relaxed);
+    auto last_callback_time = t0;
     for (;;) {
+        if (options.should_stop && options.should_stop()) {
+            interrupted = true;
+            step("收到中断请求 —— 优雅收尾（排空后停止，仍会给出完整自报）");
+            break;
+        }
         const std::size_t space = ring.space();
         std::size_t want = std::min<std::size_t>(space, kProduceFrames);
         if (limit != 0) {
@@ -653,6 +678,35 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
             source_done_flag.store(true, std::memory_order_relaxed);
             break;
         }
+        // ---- 进度（节流；没有它，长文件看起来就是"没反应"）----
+        if (options.on_progress && options.progress_ms != 0) {
+            const auto now = std::chrono::steady_clock::now();
+            const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   now - last_progress).count();
+            if (since >= static_cast<long long>(options.progress_ms)) {
+                last_progress = now;
+                const double rate = (r.actual_rate > 0.0) ? r.actual_rate : 48000.0;
+                options.on_progress(
+                    static_cast<double>(frames_written.load(std::memory_order_relaxed)) / rate,
+                    callbacks.load(std::memory_order_relaxed),
+                    underruns.load(std::memory_order_relaxed));
+            }
+        }
+        // ---- ★ 看门狗 ★：驱动不回调时不能一直等下去 ----
+        if (options.stall_ms != 0) {
+            const std::uint64_t cb_now = callbacks.load(std::memory_order_relaxed);
+            if (cb_now != last_callbacks) {
+                last_callbacks = cb_now;
+                last_callback_time = std::chrono::steady_clock::now();
+            } else {
+                const auto idle = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now() - last_callback_time).count();
+                if (idle >= static_cast<long long>(options.stall_ms)) {
+                    stalled = true;
+                    break;
+                }
+            }
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     const auto t1 = std::chrono::steady_clock::now();
@@ -673,6 +727,7 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     g_state.infos = nullptr;
     dump.close();
 
+    step("已停止流并释放缓冲（收尾）");
     r.callbacks = callbacks.load(std::memory_order_relaxed);
     r.frames_written = frames_written.load(std::memory_order_relaxed);
     r.frames_from_source = from_source;
@@ -681,9 +736,22 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     r.dump_path = dump.path;
     r.dump_bytes = dump.bytes;
     r.dump_error = dump.error;
-    r.ok = (r.underruns == 0) && (r.error.empty());
-    if (!r.ok && r.error.empty()) {
-        r.error = "发生 " + std::to_string(r.underruns) + " 次欠载（环形缓冲供不上）";
+    r.interrupted = interrupted;
+    r.stalled = stalled;
+    if (r.stalled) {
+        r.error = "看门狗：驱动在 " + std::to_string(options.stall_ms) +
+                  " ms 内没有任何回调 ⇒ ASIO 流没有真正跑起来（回调 " +
+                  std::to_string(r.callbacks) + " 次，写入 " + std::to_string(r.frames_written) +
+                  " 帧）。常见原因：设备被其它程序独占、驱动面板占着设备、"
+                  "或该驱动不接受当前采样率/缓冲长度。";
+    } else {
+        // ★ 用户中断**不是**错误 ★（实测踩过：把 interrupted 计入 ok 会让 ASIO 路径
+        // 在 Ctrl+C 时报 FAIL/退出 1，而 WASAPI 路径报 PASS/退出 0 —— 两条路径语义不一致）。
+        // ok = "流本身跑得对不对"；interrupted 由独立标志承载，调用方据此措辞与判分。
+        r.ok = (r.underruns == 0) && (r.error.empty());
+        if (!r.ok && r.error.empty()) {
+            r.error = "发生 " + std::to_string(r.underruns) + " 次欠载（环形缓冲供不上）";
+        }
     }
     return r;
 }

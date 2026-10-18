@@ -194,10 +194,19 @@ public:
     // 而设备正在消耗缓冲 —— 足以造成欠载。
     using TickFn = std::function<void()>;
 
-    // 阻塞渲染直到回调返回 0、连续失败次数过多或出错。
+    // 阻塞渲染直到回调返回 0、连续失败次数过多、出错，或 should_stop() 返回 true。
     // max_frames > 0 时提交到该帧数即停（便于自动化测试）。
+    //
+    // should_stop：每个循环开头询问一次。给的是"用户按了 Ctrl+C"这类外部请求 ——
+    //   有它才能优雅收尾（把设备缓冲排空 + 打印自报），而不是让进程被硬杀、
+    //   连"播到哪了"都不知道（实测踩过：管道下 stdout 是块缓冲，硬杀会丢光输出）。
+    // stalled：★ 看门狗 ★ 在**没有任何进展**（提交帧数与成功唤醒次数都不涨）超过
+    //   `stall_ms` 时置为 true，并在 error 里说明。没有它，驱动不回事件时循环会
+    //   一直等下去（表现为"卡住不动、也不报错"）。
     [[nodiscard]] bool run(WasapiOutput& out, const FillFn& fill, std::size_t max_frames,
-                           unsigned timeout_ms, std::string* error, const TickFn& tick = {});
+                           unsigned timeout_ms, std::string* error, const TickFn& tick = {},
+                           const std::function<bool()>& should_stop = {},
+                           unsigned stall_ms = 5000, bool* stalled = nullptr);
 };
 
 }  // namespace hrp::io
