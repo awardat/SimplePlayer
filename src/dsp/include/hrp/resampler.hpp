@@ -53,6 +53,28 @@ class ThreadPool;
 
 namespace hrp::dsp {
 
+// 设计指标自报（S1）：`prepare()` 通过后由 `metrics()` 取用，供播放器打印。
+// **为什么必须自报**：不变量 3 —— "已启用但没说"是缺陷；而"通带只剩 14 kHz"这种事实
+// 恰恰是最容易被沉默掉的一项。
+struct DesignMetrics {
+    std::size_t phases = 0;
+    std::size_t taps_per_phase = 0;
+    std::size_t table_length = 0;       // = phases × taps_per_phase（系数个数）
+    double attenuation_db = 0.0;        // 请求的阻带衰减
+    double achieved_stop_db = 0.0;      // 实测阻带最差点（负值）
+    // ★ 下面两个频率量都是**输入域**口径（归一化到输入采样率，0.5 = 输入奈奎斯特）★
+    // 由"输入域等效设计"测得：多相插值在输入域的每相滤波器 = 按 L 抽取 prototype_，
+    // 其截止 = 0.5×passband_scale、长度 = taps，且 Kaiser 过渡带里的 L 精确抵消 ⇒ 与量原型等价。
+    // （等价性由 tests/test_resampler.cpp 的 `metrics_match_prototype_evaluation` 钉住。）
+    double transition_width = 0.0;      // 输入域（归一化）
+    double transition_hz = 0.0;         // 输入域 Hz
+    double pass_edge = 0.0;             // 输入域（归一化）
+    double pass_edge_hz = 0.0;          // ★ 输入域 Hz —— 人看的那个数
+    double passband_ripple_db = 0.0;
+    double group_delay_input = 0.0;     // 输入样本数
+    double mac_per_output = 0.0;        // 每个输出样本的乘加次数 = taps_per_phase
+};
+
 struct ResamplerConfig {
     double in_rate = 44100.0;
     double out_rate = 705600.0;
@@ -61,10 +83,18 @@ struct ResamplerConfig {
     //   · 索引乘法可以退化成移位。
     unsigned phases = 1024;
     // 每相抽头数（偶数）。总表长 = phases × taps_per_phase。
-    std::size_t taps_per_phase = 32;
+    // ★ 默认 160（2026-10-19，S1）：`taps_per_phase` 是**通带宽度 / 过渡带 / MAC 三者的唯一旋钮**
+    // ——它越大，通带越宽、过渡带越窄、MAC 越大。原默认 32 与 160 dB 是**不可能的组合**：
+    // 折算到输入域，通带边缘只剩 ≈14.3 kHz（把 16–20 kHz 砍掉）⇒ prepare() 会明确拒绝（S1）。
+    std::size_t taps_per_phase = 160;
     // 目标阻带衰减（dB）与截止前的保护带系数。
     double attenuation_db = 160.0;
     double passband_scale = 0.98;
+    // ★ S1 ★ 通带边缘下限，相对**输入奈奎斯特**的比例（0.5 即奈奎斯特）。
+    // 默认 0.9 ⇒ 44.1k 下要求通带边缘 ≥ 19.845 kHz。取 0.9 而不是 1.0 的理由：
+    // `fp = f_in/2` 时可用过渡带为 0，**全通带在数学上不存在**（计划 §2.6 A-2，
+    // 商用 ASRC 也一致取 0.4535/0.5465·fs）。设 0 = 关闭该门槛（只在测机制时显式使用）。
+    double min_passband_ratio = 0.9;
 
     [[nodiscard]] bool validate(std::string* error = nullptr) const;
 };
@@ -90,6 +120,9 @@ class Resampler {
     [[nodiscard]] double ratio() const noexcept { return config_.in_rate / config_.out_rate; }
     [[nodiscard]] const ResamplerConfig& config() const noexcept { return config_; }
     [[nodiscard]] unsigned channels() const noexcept { return channels_; }
+
+    // S1：设计指标（构造期算好；prepare() 未通过时它仍然可用，便于报出"差在哪"）
+    [[nodiscard]] const DesignMetrics& metrics() const noexcept { return metrics_; }
 
     // 滤波器群延迟（输入样本）。输出已做读前瞻补偿，故对上层报告 0 延迟。
     [[nodiscard]] std::size_t filter_group_delay() const noexcept { return half_; }
@@ -120,6 +153,7 @@ class Resampler {
     std::size_t phases_ = 0;
     std::vector<double> prototype_;
     std::vector<double> rev_;
+    DesignMetrics metrics_{};
     std::vector<ChannelState> states_;
     ThreadPool* pool_ = nullptr;
     double pos_ = 0.0;

@@ -1,4 +1,6 @@
 #include <hrp/resampler.hpp>
+#include <string>
+#include <cstdio>
 
 #include <algorithm>
 #include <cmath>
@@ -30,6 +32,9 @@ bool ResamplerConfig::validate(std::string* error) const {
     }
     if (!(passband_scale > 0.0) || passband_scale > 1.0) {
         return fail("passband_scale 必须落在 (0,1] 内");
+    }
+    if (min_passband_ratio < 0.0 || min_passband_ratio > 1.0) {
+        return fail("min_passband_ratio 必须落在 [0,1] 内（0 = 关闭通带门槛）");
     }
     return true;
 }
@@ -67,6 +72,45 @@ Resampler::Resampler(ResamplerConfig config) : config_(config) {
             rev_[p * taps_ + t] = prototype_[(taps_ - 1 - t) * phases_ + p];
         }
     }
+
+    // ---- S1：算出设计指标（自报与自洽判定都用它）----
+    // ★ 为什么在"标准原型 L=8"上度量，而不是直接量 prototype_ ★（2026-10-19 实测）
+    //   ① **成本**：prototype_ 长 `phases × taps`（默认 1024×160 = 163,840 个系数），
+    //      而 evaluate_design 是约 2000 点**直接 DFT** ⇒ O(2000·N)。
+    //      实测：L=8（1280 抽头）评估 **30 ms**；L=1024（163,840 抽头）**4500 ms** ⇒ 构造函数里不可接受。
+    //   ② **口径无关性**：Kaiser 过渡带 Δ = (A−8)/(2.285·2π·N) 里 N 同时含 L ⇒ 折算到**输入域**后
+    //      **L 精确抵消**。实测对照（本机 2026-10-19）：L=8 与 L=1024 的输入域
+    //      通带边缘都是 **20,093 Hz**、过渡带都是 **1516 Hz**（完全一致）。
+    //      相位只决定时间精度，不改善频率指标（设计记录 §7.2）。
+    //   ③ **为什么取 L=8**：过渡带要落在带内才量得到（输入域截止 0.49 的等效滤波器，其过渡带
+    //      延伸到 0.5 之外 ⇒ 量不到 —— 这是我先踩的一个坑）；而 L=8 与文献的
+    //      `sp-design --ratio 8/1 --taps-per-phase N` 是同一口径。
+    //   ④ **保守性**：更大的 L 会让原型阻带**更深**（实测 L=8 −160.86 dB、L=1024 −172.53 dB），
+    //      所以自报的阻带值是**保守**的（不会把一个实际更好的配置说成达标）。
+    //      这一条由 tests/test_resampler.cpp 的 `metrics_are_independent_of_phase_count` 钉住。
+    {
+        constexpr unsigned kMetricPhases = 8;
+        const double cutoff_canonical =
+            0.5 * config_.passband_scale / static_cast<double>(kMetricPhases);
+        const std::vector<double> h_canonical =
+            design_lowpass(static_cast<std::size_t>(kMetricPhases) * taps_, cutoff_canonical,
+                           config_.attenuation_db);
+        const DesignReport rep =
+            evaluate_design(h_canonical, cutoff_canonical, config_.attenuation_db, 0.1);
+        const double to_input = static_cast<double>(kMetricPhases);   // 原型域 → 输入域归一化
+        metrics_.phases = phases_;
+        metrics_.taps_per_phase = taps_;
+        metrics_.table_length = prototype_.size();
+        metrics_.attenuation_db = config_.attenuation_db;
+        metrics_.achieved_stop_db = rep.worst_stop_db;
+        metrics_.transition_width = rep.transition_width * to_input;   // 输入域归一化
+        metrics_.pass_edge = rep.pass_edge * to_input;                 // 输入域归一化
+        metrics_.passband_ripple_db = rep.passband_ripple_db;
+        metrics_.transition_hz = metrics_.transition_width * config_.in_rate;
+        metrics_.pass_edge_hz = metrics_.pass_edge * config_.in_rate;  // ★ 人看的那个数
+        metrics_.group_delay_input = static_cast<double>(half_);
+        metrics_.mac_per_output = static_cast<double>(taps_);
+    }
 }
 
 bool Resampler::prepare(unsigned max_channels, std::size_t max_in_frames, std::string* error) {
@@ -84,6 +128,42 @@ bool Resampler::prepare(unsigned max_channels, std::size_t max_in_frames, std::s
     }
     if (max_in_frames == 0) {
         return fail("max_in_frames 必须为正");
+    }
+
+    // ---- ★ S1：参数自洽（不自洽 ⇒ 明确失败，并把实测数字报出来）★ ----
+    // "taps_per_phase 配 attenuation_db 达不到"这件事必须**当场失败**，不能沉默着跑出
+    // 一个"高频被砍掉一半"的升频结果。两条门槛：
+    //   ① 实测阻带最差点必须达到请求的衰减；
+    //   ② 通带边缘必须达到 min_passband_ratio × 输入奈奎斯特。
+    // 两项都由 taps_per_phase 决定（相位只影响时间精度，不影响频率指标 —— 计划 §7.2）。
+    {
+        const double want_pass = config_.min_passband_ratio * 0.5;   // 输入域归一化
+        const double got_pass = metrics_.pass_edge;   // 已是输入域归一化
+        std::string why;
+        char buf[320] = {};
+        if (metrics_.achieved_stop_db > -config_.attenuation_db) {
+            std::snprintf(buf, sizeof(buf), "阻带实测 %.2f dB，未达到请求的 %.1f dB",
+                          metrics_.achieved_stop_db, -config_.attenuation_db);
+            why = buf;
+        }
+        if (got_pass < want_pass) {
+            std::snprintf(buf, sizeof(buf),
+                          "%s通带边缘只有 %.0f Hz（%.2f kHz），低于要求的 %.0f Hz"
+                          "（输入奈奎斯特的 %.0f%%）",
+                          why.empty() ? "" : "；", metrics_.pass_edge_hz,
+                          metrics_.pass_edge_hz / 1000.0, want_pass * config_.in_rate,
+                          config_.min_passband_ratio * 100.0);
+            why += buf;
+        }
+        if (!why.empty()) {
+            std::snprintf(buf, sizeof(buf),
+                          "SRC 参数不自洽：%s。当前 taps_per_phase = %zu（表长 %zu 个系数）—— "
+                          "请增大 taps_per_phase 或降低 attenuation_db；"
+                          "taps_per_phase 是通带宽度/过渡带/MAC 的**唯一**旋钮。",
+                          why.c_str(), taps_, prototype_.size());
+            if (error != nullptr) { *error = buf; }
+            return false;
+        }
     }
     channels_ = max_channels;
     max_in_frames_ = max_in_frames;

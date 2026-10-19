@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <hrp/channel_buffer.hpp>
+#include <hrp/filter_design.hpp>
 #include <hrp/resampler.hpp>
 #include <hrp/thread_pool.hpp>
 
@@ -21,13 +22,13 @@ constexpr double kPi = 3.14159265358979323846;
 
 [[nodiscard]] hrp::dsp::ResamplerConfig make_config(double in_rate, double out_rate,
                                                     unsigned phases = 1024,
-                                                    std::size_t tpp = 16) {
+                                                    std::size_t tpp = 160) {
     hrp::dsp::ResamplerConfig c;
     c.in_rate = in_rate;
     c.out_rate = out_rate;
     c.phases = phases;
     c.taps_per_phase = tpp;
-    c.attenuation_db = 140.0;
+    c.attenuation_db = 160.0;   // 与 taps_per_phase=160 自洽（S1）
     return c;
 }
 
@@ -104,27 +105,27 @@ HRP_TEST(resampler_config_validation) {
 
 HRP_TEST(resampler_prepare_requires_valid_input) {
     hrp::dsp::Resampler rs(make_config(44100.0, 705600.0));
-    HRP_CHECK_EQ(rs.table_length() == 1024u * 16u, true);
+    HRP_CHECK_EQ(rs.table_length() == 1024u * 160u, true);
     HRP_CHECK_EQ(rs.prepare(2, 256), true);
     HRP_CHECK_EQ(rs.channels() == 2, true);
     HRP_CHECK_EQ(rs.prepare(0, 256), false);
     HRP_CHECK_EQ(rs.prepare(2, 0), false);
     // 表长 = phases × taps_per_phase
-    HRP_CHECK_EQ(rs.prototype().size() == 1024u * 16u, true);
+    HRP_CHECK_EQ(rs.prototype().size() == 1024u * 160u, true);
 }
 
 HRP_TEST(resampler_dc_preservation) {
     // 常量输入必须原样输出（直流增益 1），且与块长无关
-    // tpp=8 的插值核只有 8 个输入域抽头，相位和波纹约 -74 dB -> 直流偏差 5e-5。
-    // 取 tpp=32（波纹 -140 dB）并给 1e-6 容差：实测偏差 7.9e-08，余量充足。
-    hrp::dsp::Resampler rs(make_config(44100.0, 705600.0, 256, 32));
+    // 用默认的 taps_per_phase=160（S1 起默认值就是它，且是自洽配置）：
+    // 输入域 160 抽头 ⇒ 通带边缘 ≈20.2 kHz、波纹在 0.000000 dB 量级 ⇒ 直流偏差远小于 1e-6。
+    hrp::dsp::Resampler rs(make_config(44100.0, 705600.0, 256));
     HRP_CHECK_EQ(rs.prepare(1, 512), true);
     std::vector<double> in(4096, 0.5);
     const std::vector<double> out = run_stream(rs, in, 512);
     HRP_CHECK_EQ(out.size() > 1000, true);
     // 跳过启动瞬态：滤波器的支撑长度是 taps_per_phase 个**输入**样本，
     // 折算到输出域要乘 out/in；再留 4 倍余量。只跳 64 个输出是不够的
-    // （tpp=32 时瞬态延续约 512 个输出，会把它误判成直流误差）。
+    // （taps_per_phase=160 时瞬态延续约 2560 个输出，跳少了会把它误判成直流误差）。
     const std::size_t skip =
         static_cast<std::size_t>(4.0 * static_cast<double>(rs.config().taps_per_phase) *
                                  rs.config().out_rate / rs.config().in_rate) + 64;
@@ -140,8 +141,7 @@ HRP_TEST(resampler_integer_ratio_matches_direct_polyphase) {
     // 16× 是 2 的幂比 → φ·L 恰为整数 → 必须与"直接从原型算"的公式一致。
     // 这条测试同时校验了相位抽取布局与反转约定（最容易写错的地方）。
     const unsigned phases = 256;
-    const std::size_t tpp = 8;
-    hrp::dsp::Resampler rs(make_config(44100.0, 705600.0, phases, tpp));
+        hrp::dsp::Resampler rs(make_config(44100.0, 705600.0, phases));
     HRP_CHECK_EQ(rs.prepare(1, 1024), true);
 
     const std::size_t n_in = 512;
@@ -150,7 +150,7 @@ HRP_TEST(resampler_integer_ratio_matches_direct_polyphase) {
     HRP_CHECK_EQ(out.size() > 100, true);
 
     const std::vector<double>& proto = rs.prototype();
-    const std::size_t half = tpp / 2;
+    const std::size_t half = rs.config().taps_per_phase / 2;
     // 独立公式：y(p) = Σ_q c_k[q]·x[i−q]，c_k[q] = proto[q·L + k]
     double worst = 0.0;
     for (std::size_t n = 0; n < out.size(); ++n) {
@@ -160,7 +160,7 @@ HRP_TEST(resampler_integer_ratio_matches_direct_polyphase) {
         const auto k = static_cast<std::size_t>(q + 0.5);  // 应为整数
         const auto i = static_cast<long long>(ip);
         double ref = 0.0;
-        for (std::size_t t = 0; t < tpp; ++t) {
+        for (std::size_t t = 0; t < rs.config().taps_per_phase; ++t) {
             const long long idx = i - static_cast<long long>(t);
             if (idx < 0 || idx >= static_cast<long long>(n_in)) {
                 continue;
@@ -177,11 +177,11 @@ HRP_TEST(resampler_block_size_invariance) {
     // 因此分块喂入应与一次喂入**逐位相同** —— 这是流式正确性的硬指标。
     std::vector<double> in = sine(4096, 0.03);
 
-    hrp::dsp::Resampler a(make_config(44100.0, 705600.0, 256, 8));
+    hrp::dsp::Resampler a(make_config(44100.0, 705600.0, 256));
     HRP_CHECK_EQ(a.prepare(1, 4096), true);
     const std::vector<double> one_shot = run_stream(a, in, 4096);
 
-    hrp::dsp::Resampler b(make_config(44100.0, 705600.0, 256, 8));
+    hrp::dsp::Resampler b(make_config(44100.0, 705600.0, 256));
     HRP_CHECK_EQ(b.prepare(1, 4096), true);
     const std::vector<double> chunked = run_stream(b, in, 37);  // 故意用非 2 的幂的块长
 
@@ -198,7 +198,7 @@ HRP_TEST(resampler_block_size_invariance) {
 HRP_TEST(resampler_output_rate_matches_ratio) {
     // 长期输出速率必须等于比值（不能漂移）。
     // 前 half 个输入样本用于前瞻，故比较时要扣掉。
-    hrp::dsp::Resampler rs(make_config(48000.0, 96000.0, 128, 8));  // 2×
+    hrp::dsp::Resampler rs(make_config(48000.0, 96000.0, 128));  // 2×
     HRP_CHECK_EQ(rs.prepare(1, 1024), true);
     std::vector<double> in = sine(48000, 0.01);
     const std::vector<double> out = run_stream(rs, in, 1024);
@@ -209,7 +209,7 @@ HRP_TEST(resampler_output_rate_matches_ratio) {
     HRP_CHECK_EQ(std::abs(rate1 - 2.0) < 0.01, true);
 
     // 非整数比也要对：44100 → 48000
-    hrp::dsp::Resampler rs2(make_config(44100.0, 48000.0, 128, 8));
+    hrp::dsp::Resampler rs2(make_config(44100.0, 48000.0, 128));
     HRP_CHECK_EQ(rs2.prepare(1, 1024), true);
     std::vector<double> in2 = sine(44100, 0.01);
     const std::vector<double> out2 = run_stream(rs2, in2, 1024);
@@ -221,7 +221,7 @@ HRP_TEST(resampler_output_rate_matches_ratio) {
 HRP_TEST(resampler_passband_amplitude_preserved) {
     // 通带内正弦：降采样 48k → 44.1k，f = 0.3（远低于输出奈奎斯特 0.5·44.1/48 = 0.459）
     // 幅度应基本不变（<1% 误差）。
-    hrp::dsp::Resampler rs(make_config(48000.0, 44100.0, 512, 24));
+    hrp::dsp::Resampler rs(make_config(48000.0, 44100.0, 512));
     HRP_CHECK_EQ(rs.prepare(1, 2048), true);
     std::vector<double> in = sine(48000, 0.3);
     const std::vector<double> out = run_stream(rs, in, 2048);
@@ -237,7 +237,7 @@ HRP_TEST(resampler_passband_amplitude_preserved) {
 HRP_TEST(resampler_rejects_aliasing_when_downsampling) {
     // 96k → 44.1k：输出奈奎斯特在输入域是 0.5·44.1/96 = 0.2296。
     // 输入 0.4（远超它）必须被强烈抑制，否则会折回到 0.4−0.2296 附近形成混叠。
-    hrp::dsp::Resampler rs(make_config(96000.0, 44100.0, 512, 32));
+    hrp::dsp::Resampler rs(make_config(96000.0, 44100.0, 512));
     HRP_CHECK_EQ(rs.prepare(1, 2048), true);
     std::vector<double> in = sine(96000, 0.4);
     const std::vector<double> out = run_stream(rs, in, 2048);
@@ -255,11 +255,10 @@ HRP_TEST(resampler_thread_count_independent) {
     const unsigned ch = 4;
     const std::size_t frames = 1024;
     const unsigned phases = 128;
-    const std::size_t tpp = 8;
-
+    
     auto run_with_pool = [&](unsigned pool_size) {
         hrp::ThreadPool pool(pool_size);
-        hrp::dsp::Resampler rs(make_config(44100.0, 48000.0, phases, tpp));
+        hrp::dsp::Resampler rs(make_config(44100.0, 48000.0, phases));
         if (pool_size > 1) {
             rs.set_thread_pool(&pool);
         }
@@ -308,7 +307,7 @@ HRP_TEST(resampler_capacity_contract_is_signalled) {
     // `pos_ = half_ + out_index_·r − in_total_` 逐步后退，最终读到窗口之前（越界读），
     // 而且结果随调用次数/块长漂移。旧注释把它记成"刻意行为"——那正是 D2。
     // 逐位级别的验证见 tests/test_resampler_contract.cpp。
-    hrp::dsp::Resampler rs(make_config(44100.0, 705600.0, 64, 8));
+    hrp::dsp::Resampler rs(make_config(44100.0, 705600.0, 64));
     HRP_CHECK_EQ(rs.prepare(1, 512), true);
     hrp::dsp::ChannelBuffer in_buf(1, 512);
     hrp::dsp::ChannelBuffer small(1, 4);  // 远小于 required_out_capacity(512) ≈ 8192
@@ -327,4 +326,88 @@ HRP_TEST(resampler_capacity_contract_is_signalled) {
     HRP_CHECK_EQ(rs.last_call_capacity_limited(), false);
     HRP_CHECK_EQ(big.frames() == got2, true);
     HRP_CHECK_EQ(rs.required_out_capacity(512) >= 8192, true);
+}
+
+// ---------------------------------------------------------------------------
+// S1：参数自洽（taps_per_phase × attenuation_db 必须能兑现）+ 设计指标自报
+// ---------------------------------------------------------------------------
+// 背景（计划 §2.1 / 设计记录 S1）：`taps_per_phase` 是**通带宽度 / 过渡带 / MAC 三者的唯一旋钮**，
+// 而相位只影响时间精度。原默认 32 抽头配 160 dB 是**不可能的组合** —— 折算到输入域，
+// 通带边缘只剩 ≈14.3 kHz（把 16–20 kHz 砍掉），而 `validate()` 当时只检查"抽头是 ≥4 的偶数"。
+// 现在：`prepare()` 必须**当场拒绝**，并把实测数字报出来（不变量 3：不许沉默）。
+
+HRP_TEST(resampler_accepts_recommended_taps_and_reports_metrics) {
+    hrp::dsp::Resampler rs(make_config(44100.0, 705600.0));  // 默认 = 160 抽头 / 160 dB
+    std::string err;
+    HRP_CHECK_EQ(rs.prepare(2, 1024, &err), true);
+    const hrp::dsp::DesignMetrics& m = rs.metrics();
+    HRP_CHECK_EQ(m.taps_per_phase, static_cast<std::size_t>(160));
+    HRP_CHECK_EQ(m.table_length, static_cast<std::size_t>(1024) * 160);
+    HRP_CHECK_EQ(m.mac_per_output, 160.0);
+    // 输入域通带边缘：160 抽头 + 160 dB ⇒ ≈20.2 kHz（计划 §2.1 的推荐档）
+    HRP_CHECK_EQ(m.pass_edge_hz >= 20000.0, true);
+    HRP_CHECK_EQ(m.pass_edge_hz <= 21000.0, true);
+    // 实测阻带必须达到请求的 160 dB
+    HRP_CHECK_EQ(m.achieved_stop_db <= -160.0, true);
+    // 过渡带也自报（折算到输入域 Hz）
+    HRP_CHECK_EQ(m.transition_hz > 0.0, true);
+}
+
+HRP_TEST(resampler_rejects_inconsistent_taps) {
+    // ★ 有牙 ★：32 抽头配 160 dB ⇒ 必须失败，且错误里要有**实测数字**（不是一句"参数非法"）
+    hrp::dsp::ResamplerConfig cfg = make_config(44100.0, 705600.0);
+    cfg.taps_per_phase = 32;
+    hrp::dsp::Resampler rs(cfg);
+    std::string err;
+    HRP_CHECK_EQ(rs.prepare(2, 1024, &err), false);
+    HRP_CHECK_EQ(err.empty(), false);
+    HRP_CHECK_EQ(err.find("不自洽") != std::string::npos, true);
+    // 通带边缘这一项必须被点到（14.3 kHz 这个数字就是"高频被砍"的证据）
+    HRP_CHECK_EQ(err.find("通带边缘") != std::string::npos, true);
+    // 指标在失败时**仍然可读** —— 便于上层报"差在哪"
+    HRP_CHECK_EQ(rs.metrics().pass_edge_hz < 15000.0, true);
+}
+
+HRP_TEST(resampler_gate_is_what_rejects_the_config) {
+    // 因果隔离：同一份配置（32 抽头 + 60 dB，阻带这一项能兑现），
+    // 只把通带门槛放松 ⇒ 必须**通过** ⇒ 证明"是通带门槛在拦"，而不是别的判据碰巧也失败。
+    hrp::dsp::ResamplerConfig cfg = make_config(44100.0, 705600.0);
+    cfg.taps_per_phase = 32;
+    cfg.attenuation_db = 60.0;
+    hrp::dsp::Resampler strict(cfg);
+    std::string err;
+    HRP_CHECK_EQ(strict.prepare(1, 1024, &err), false);
+    HRP_CHECK_EQ(err.find("通带边缘") != std::string::npos, true);
+    HRP_CHECK_EQ(err.find("阻带") == std::string::npos, true);  // 阻带这项没问题
+
+    hrp::dsp::ResamplerConfig loose_cfg = cfg;
+    loose_cfg.min_passband_ratio = 0.1;   // 显式放宽（0 = 关闭）
+    hrp::dsp::Resampler loose(loose_cfg);
+    HRP_CHECK_EQ(loose.prepare(1, 1024, &err), true);
+}
+
+HRP_TEST(metrics_are_independent_of_phase_count) {
+    // ★ 钉住 S1 自报口径的两条性质 ★（否则"标准原型 L=8"就是未经证明的选择）
+    //   ① **相位数无关**：通带边缘与过渡带只由 taps_per_phase 决定（设计记录 §7.2），
+    //      Kaiser 过渡带里的 L 折算到输入域后精确抵消；
+    //   ② **阻带保守**：更大的 L 只会让原型阻带更深 ⇒ 自报值不会把更好的配置说成不达标。
+    hrp::dsp::ResamplerConfig c8 = make_config(44100.0, 705600.0, 8);
+    hrp::dsp::ResamplerConfig c16 = make_config(44100.0, 705600.0, 16);
+    hrp::dsp::Resampler r8(c8);
+    hrp::dsp::Resampler r16(c16);
+    std::string err;
+    HRP_CHECK_EQ(r8.prepare(1, 1024, &err), true);
+    HRP_CHECK_EQ(r16.prepare(1, 1024, &err), true);
+    const hrp::dsp::DesignMetrics& m8 = r8.metrics();
+    const hrp::dsp::DesignMetrics& m16 = r16.metrics();
+    // ① 输入域口径下逐项相同
+    HRP_CHECK_EQ(std::abs(m8.pass_edge - m16.pass_edge) < 1e-9, true);
+    HRP_CHECK_EQ(std::abs(m8.transition_width - m16.transition_width) < 1e-9, true);
+    HRP_CHECK_EQ(m8.pass_edge_hz, m16.pass_edge_hz);
+    HRP_CHECK_EQ(m8.transition_hz, m16.transition_hz);
+    // ② 阻带：更大 L 不许更差
+    HRP_CHECK_EQ(m16.achieved_stop_db <= m8.achieved_stop_db + 1e-9, true);
+    // 表长当然随 phases 变（这条是"相位确实被用了"的反向确认）
+    HRP_CHECK_EQ(m8.table_length, static_cast<std::size_t>(8) * 160);
+    HRP_CHECK_EQ(m16.table_length, static_cast<std::size_t>(16) * 160);
 }
