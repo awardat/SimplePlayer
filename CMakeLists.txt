@@ -72,6 +72,7 @@ add_library(sp_core STATIC
     src/io/wav_reader.cc
     src/io/wasapi_pcm.cc
     src/io/asio_info.cc
+    src/io/src_target.cc
     src/io/asio_pcm.cc
     third_party/dr_flac_impl.cc
 )
@@ -149,6 +150,7 @@ add_executable(sp-tests
     tests/test_resampler_contract.cpp
     tests/test_md5.cpp
     tests/test_bounded_call.cpp
+    tests/test_src_target.cpp
     tests/test_flac_reader.cpp
     tests/test_asio_info.cpp
 )
@@ -164,7 +166,7 @@ target_compile_definitions(sp-tests PRIVATE SP_FIXTURE_DIR="${CMAKE_SOURCE_DIR}/
 # 就会失败 —— 那正是应该有人解释一下的时刻。
 #
 # 加/删用例后请同步这个数字（一次有意的改动，而不是无声的漂移）。
-set(SP_TEST_CASE_COUNT 104)
+set(SP_TEST_CASE_COUNT 111)
 add_test(NAME sp-tests COMMAND sp-tests)
 set_tests_properties(sp-tests PROPERTIES
     PASS_REGULAR_EXPRESSION "用例 ${SP_TEST_CASE_COUNT} 个，失败 0 个")
