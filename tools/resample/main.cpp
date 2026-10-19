@@ -30,6 +30,7 @@
 #include <string>
 #include <vector>
 
+#include <hrp/console.hpp>
 #include <hrp/channel_buffer.hpp>
 #include <hrp/flac_reader.hpp>
 #include <hrp/pcm_format.hpp>
@@ -155,6 +156,8 @@ class Report {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // 控制台按 UTF-8 输出（重定向时不动；析构恢复原 CP）
+    const hrp::core::ConsoleUtf8 console_utf8;
     Options opt;
     std::vector<std::string> positional;
     for (int i = 1; i < argc; ++i) {
