@@ -26,6 +26,13 @@ namespace {
 struct Options {
     std::size_t taps = 8192;
     double cutoff = 0.05;
+    // 通带波纹上限（dB）。★ B4 起 pass 判定**纳入**这一项 —— 见 filter_design.hpp 的 DesignReport。
+    double ripple_db = 0.1;
+    // ★ 判据钩子 ★（只服务"判据必须能失败"的验证，不进任何正常路径）：
+    // 故意把系数与一个 3 抽头凹陷卷积，在通带里造出指定深度的凹坑，用于验证
+    // "通带波纹超标 ⇒ 必须报未满足"。与 SP_BOUNDED_CALL_PROBE_MS 同类。
+    double inject_dip_db = 0.0;   // 0 = 不注入
+    double inject_dip_f = -1.0;   // <0 ⇒ 取 0.5*cutoff
     double atten = 120.0;
     std::size_t ratio_l = 0;  // >0 时改用 design_for_ratio
     std::size_t ratio_m = 1;
@@ -42,6 +49,8 @@ void usage() {
         "  --taps N            抽头数（默认 8192）\n"
         "  --cutoff F          归一化截止频率 0<F<0.5（默认 0.05）\n"
         "  --atten DB          目标阻带衰减（默认 120）\n"
+        "  --ripple-db DB      通带波纹上限（默认 0.1）—— pass 判定包含这一项\n"
+        "  --inject-dip DB [F] 判据钩子：在通带里注入凹坑（验证「通带超标必须报未满足」）\n"
         "  --ratio L/M         按重采样比设计原型（例如 8/1），需配合 --taps-per-phase\n"
         "  --taps-per-phase N  每相抽头数（默认 1024）\n"
         "  --polyphase N       按 N 相分解并报告各相直流增益\n"
@@ -100,6 +109,11 @@ int main(int argc, char** argv) {
             return 0;
         } else if (std::strcmp(a, "--taps") == 0 && next(v)) {
             if (!parse_size(v, opt.taps)) { return 2; }
+        } else if (std::strcmp(a, "--ripple-db") == 0 && next(v)) {
+            if (!parse_double(v, opt.ripple_db)) { return 2; }
+        } else if (std::strcmp(a, "--inject-dip") == 0 && next(v)) {
+            if (!parse_double(v, opt.inject_dip_db)) { return 2; }
+            if (next(v)) { if (!parse_double(v, opt.inject_dip_f)) { return 2; } }
         } else if (std::strcmp(a, "--cutoff") == 0 && next(v)) {
             if (!parse_double(v, opt.cutoff)) { return 2; }
         } else if (std::strcmp(a, "--atten") == 0 && next(v)) {
@@ -145,34 +159,26 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // ---- 实测 ----
-    double dc = 0.0;
-    for (const double x : h) { dc += x; }
-
-    // 通带波纹：0 .. 0.4*cutoff（远离过渡带）
-    double ripple = 0.0;
-    const double pass_edge = 0.4 * cutoff_used;
-    for (double f = 0.0; f <= pass_edge + 1e-12; f += pass_edge / 64.0 + 1e-9) {
-        const double db = hrp::dsp::response_db(h, f);
-        if (std::abs(db) > ripple) { ripple = std::abs(db); }
+    // ---- 判据钩子：故意在通带里注入凹坑（B4 的"有牙"验证）----
+    // 做法：把 h 与 3 抽头凹陷 g = [1, -2a·cos(2πf), a²] 卷积，再除以 sum(g) 把直流增益拉回 1。
+    // 结果：直流增益仍然通过，通带在 f 处出现凹坑，阻带被**加深**（两侧都利好判据的隔离）。
+    if (opt.inject_dip_db != 0.0) {
+        const double f = (opt.inject_dip_f >= 0.0) ? opt.inject_dip_f : (0.5 * cutoff_used);
+        if (f <= 0.0 || f >= 0.5) {
+            std::fprintf(stderr, "--inject-dip 的频率必须在 (0,0.5) 内\n");
+            return 2;
+        }
+        const std::size_t before = h.size();
+        h = hrp::dsp::inject_passband_dip(h, opt.inject_dip_db, f);
+        std::printf("  ★ 判据钩子  : 已在 %.4f 处注入凹坑 %.2f dB（系数 %zu → %zu）\n", f,
+                    opt.inject_dip_db, before, h.size());
     }
 
-    // 过渡带终点：从 cutoff 起扫到首次低于 -atten 的位置
-    double stop_start = 0.0;
-    bool found_stop = false;
-    const double step = 1.0 / (static_cast<double>(h.size()) * 4.0);
-    for (double f = cutoff_used; f < 0.5; f += step) {
-        if (hrp::dsp::response_db(h, f) <= -opt.atten) { stop_start = f; found_stop = true; break; }
-    }
-
-    // 阻带最差点：从过渡带终点（或 1.5*cutoff）到 0.5
-    const double scan_from = found_stop ? stop_start : (1.5 * cutoff_used);
-    double worst_stop = -1000.0;
-    double worst_at = 0.0;
-    for (double f = scan_from; f <= 0.5; f += (0.5 - scan_from) / 2000.0) {
-        const double db = hrp::dsp::response_db(h, f);
-        if (db > worst_stop) { worst_stop = db; worst_at = f; }
-    }
+    // ---- 设计验收（逻辑在库里：src/dsp/filter_design.cc 的 evaluate_design）----
+    // ★ B4 ★：通带验收上界**不再**写死 0.4*cutoff（那会把 20 kHz 附近的真实通带漏在扫描之外），
+    // 且 pass 判定**包含通带波纹**。两件缺陷都记在 计划.md §3 的 B4 行。
+    const hrp::dsp::DesignReport rep =
+        hrp::dsp::evaluate_design(h, cutoff_used, opt.atten, opt.ripple_db);
 
     std::printf("===== 设计报告 =====\n");
     if (opt.ratio_mode) {
@@ -184,18 +190,23 @@ int main(int argc, char** argv) {
     std::printf("  抽头数      : %zu\n", h.size());
     std::printf("  截止频率    : %.6f（归一化到采样率）\n", cutoff_used);
     std::printf("  目标衰减    : %.1f dB\n", opt.atten);
-    std::printf("  直流增益    : %.17g（应为 1）\n", dc);
-    std::printf("  通带波纹    : %.6f dB（0..%.4f）\n", ripple, pass_edge);
-    if (found_stop) {
-        std::printf("  过渡带宽度  : %.6f（到 -%.0f dB 处）\n", stop_start - cutoff_used, opt.atten);
+    std::printf("  直流增益    : %.17g（应为 1）\n", rep.dc);
+    std::printf("  通带验收上界: %.6f   ← ★ B4 修正（不再是 0.4*cutoff）\n", rep.pass_edge);
+    std::printf("  通带波纹    : %.6f dB（扫描 0..%.6f；上限 %.3f dB）\n", rep.passband_ripple_db,
+                rep.pass_edge, rep.passband_ripple_limit_db);
+    if (rep.stopband_reached) {
+        std::printf("  过渡带宽度  : %.6f（到 -%.0f dB 处）\n", rep.transition_width, opt.atten);
     } else {
         std::printf("  过渡带宽度  : 未在 0..0.5 内达到 -%.0f dB\n", opt.atten);
     }
-    std::printf("  阻带最差点  : %.2f dB @ %.4f\n", worst_stop, worst_at);
-    std::printf("  群延迟      : %.1f 采样（线性相位）\n",
-                static_cast<double>(h.size() - 1) / 2.0);
-    const bool pass = (std::abs(dc - 1.0) < 1e-9) && (worst_stop <= -opt.atten);
-    std::printf("  结论        : %s\n", pass ? "满足请求指标" : "未满足（见上）");
+    std::printf("  阻带最差点  : %.2f dB @ %.4f\n", rep.worst_stop_db, rep.worst_stop_at);
+    std::printf("  群延迟      : %.1f 采样（线性相位）\n", rep.group_delay);
+    if (rep.pass) {
+        std::printf("  结论        : 满足请求指标\n");
+    } else {
+        std::printf("  结论        : 未满足（%s）\n", rep.fail_reason.c_str());
+    }
+    const bool pass = rep.pass;
 
     if (opt.polyphase) {
         const hrp::dsp::PolyphaseFilter pf =

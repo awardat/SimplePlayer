@@ -17,6 +17,7 @@
 // 即 0.5 对应奈奎斯特频率。这是本模块唯一的频率单位，避免"Hz 还是归一化"的歧义。
 
 #include <cstddef>
+#include <string>
 #include <vector>
 
 namespace hrp::dsp {
@@ -103,5 +104,49 @@ class PolyphaseFilter {
     std::size_t prototype_length_ = 0;
     std::vector<double> data_;
 };
+
+
+// ---------------------------------------------------------------------------
+// 设计验收（B4）：把"验收逻辑"从工具搬进库，才能被单元判据覆盖
+// ---------------------------------------------------------------------------
+// 为什么必须搬进来：验收逻辑留在 tools/ 里时**没有单元判据**，于是"通带盲区"这种缺陷
+// 可以静默存在很久 —— 计划 §3 B4 记的就是它：`sp-design` 只扫 0..0.4·cutoff
+// （8× 下即 0–8.82 kHz），而真正的通带边缘在 ≈20.4 kHz；而且 `pass` 判定**完全不含通带项**，
+// 所以"通带在 15 kHz 掉了 3 dB"从来不会被发现。
+//
+// 现在的口径：
+//   · 通带验收上界 = `cutoff − Δ/2`（Δ 取 Kaiser 的理论过渡带宽度），并在实测到过渡带时
+//     用"对称假设"收紧；上界 ≤0 直接判不通过（说明过渡带宽到把通带吃掉了）；
+//   · `pass` 同时要求：直流增益、**通带波纹**、阻带到达、阻带最差点 四项全过；
+//   · 未通过时 `fail_reason` 逐项说明是哪一条（不是一句"未满足"）。
+struct DesignReport {
+    double dc = 0.0;                  // 直流增益（应为 1）
+    double pass_edge = 0.0;           // ★ 通带验收上界（归一化）—— 不再是 0.4*cutoff
+    double passband_ripple_db = 0.0;  // [0, pass_edge] 内 |dB| 的最大值
+    double passband_ripple_limit_db = 0.0;
+    double stop_start = 0.0;          // 首次降到 -atten 的频率
+    bool stopband_reached = false;    // 是否在 0..0.5 内达到 -atten
+    double transition_width = 0.0;    // = stop_start - cutoff（未达到时为 0）
+    double worst_stop_db = -1000.0;   // 阻带最差点
+    double worst_stop_at = 0.0;
+    double group_delay = 0.0;         // (taps-1)/2，线性相位
+    bool pass = false;
+    std::string fail_reason;          // 通过时为空；否则逐项列出未满足的判据
+};
+
+// 对**已设计好的系数**做端到端验收。coeffs 为空 ⇒ 直接不通过。
+[[nodiscard]] DesignReport evaluate_design(const std::vector<double>& coeffs, double cutoff,
+                                           double attenuation_db,
+                                           double passband_ripple_limit_db = 0.1);
+
+
+// ★ 判据钩子（只服务"判据必须能失败"的验证，不进任何正常路径）★
+// 在通带频率 f 处注入指定深度的凹坑：把 h 与 3 抽头凹陷 g = [1, -2a·cos(2πf), a²] 卷积，
+// 再除以 sum(g) 把直流增益拉回 1。a 用二分法求解，使"凹坑相对直流"恰好等于 depth_db。
+// 用途：证明 `evaluate_design` 的**通带波纹**项真的会失败 —— 这正是 B4 修掉的那个盲区
+// （旧口径只扫 0..0.4·cutoff，且 pass 判定完全不含通带项）。
+// depth_db < 0；freq_normalized ∈ (0, 0.5)。参数非法时返回原系数。
+[[nodiscard]] std::vector<double> inject_passband_dip(const std::vector<double>& coeffs,
+                                                      double depth_db, double freq_normalized);
 
 }  // namespace hrp::dsp

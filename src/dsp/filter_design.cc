@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <string>
 
 namespace hrp::dsp {
 
@@ -153,6 +155,139 @@ std::vector<double> PolyphaseFilter::to_prototype() const {
             out[k * phases_ + p] = data_[p * taps_per_phase_ + k];
         }
     }
+    return out;
+}
+
+
+// ---------------------------------------------------------------------------
+// 设计验收（B4）
+// ---------------------------------------------------------------------------
+namespace {
+// 把 double 拼成"未满足"原因里的可读项
+void append_reason(std::string* out, const std::string& item) {
+    if (!out->empty()) { *out += "；"; }
+    *out += item;
+}
+
+std::string fmt_db(double v) {
+    char buf[64] = {};
+    std::snprintf(buf, sizeof(buf), "%.2f dB", v);
+    return buf;
+}
+}  // namespace
+
+DesignReport evaluate_design(const std::vector<double>& coeffs, double cutoff,
+                             double attenuation_db, double passband_ripple_limit_db) {
+    DesignReport r;
+    r.passband_ripple_limit_db = passband_ripple_limit_db;
+    if (coeffs.empty() || cutoff <= 0.0 || cutoff >= 0.5) {
+        r.fail_reason = "系数为空或 cutoff 非法";
+        return r;
+    }
+    const std::size_t n = coeffs.size();
+
+    // 直流增益
+    for (const double x : coeffs) { r.dc += x; }
+
+    // 过渡带终点：从 cutoff 起扫到首次低于 -atten
+    const double step = 1.0 / (static_cast<double>(n) * 4.0);
+    for (double f = cutoff; f < 0.5; f += step) {
+        if (response_db(coeffs, f) <= -attenuation_db) {
+            r.stop_start = f;
+            r.stopband_reached = true;
+            break;
+        }
+    }
+    if (r.stopband_reached) { r.transition_width = r.stop_start - cutoff; }
+
+    // ★ 通带验收上界（B4 的核心修正）★
+    // Kaiser：Δf ≈ (A − 8) / (2.285 · 2π · N)，cutoff 是过渡带**中心** ⇒ 上界 = cutoff − Δf/2。
+    const double d_theory = (attenuation_db - 8.0) / (2.285 * 2.0 * kPi * static_cast<double>(n));
+    double pass_edge = cutoff - d_theory / 2.0;
+    // 实测到过渡带时用"对称假设"收紧（实测总是比理论可信）
+    if (r.stopband_reached) {
+        const double symmetric = 2.0 * cutoff - r.stop_start;
+        if (symmetric < pass_edge) { pass_edge = symmetric; }
+    }
+    r.pass_edge = pass_edge;
+
+    // 通带波纹：扫到 pass_edge（**不再是 0.4*cutoff**）
+    if (pass_edge > 0.0) {
+        const int kSteps = 512;
+        for (int i = 0; i <= kSteps; ++i) {
+            const double f = pass_edge * static_cast<double>(i) / static_cast<double>(kSteps);
+            const double db = response_db(coeffs, f);
+            if (std::abs(db) > r.passband_ripple_db) { r.passband_ripple_db = std::abs(db); }
+        }
+    }
+
+    // 阻带最差点
+    const double scan_from = r.stopband_reached ? r.stop_start : (1.5 * cutoff);
+    if (scan_from < 0.5) {
+        for (double f = scan_from; f <= 0.5; f += (0.5 - scan_from) / 2000.0) {
+            const double db = response_db(coeffs, f);
+            if (db > r.worst_stop_db) { r.worst_stop_db = db; r.worst_stop_at = f; }
+        }
+    }
+
+    r.group_delay = static_cast<double>(n - 1) / 2.0;
+
+    // ---- 判定：四项全过才算通过，未过则逐项说明 ----
+    std::string why;
+    if (std::abs(r.dc - 1.0) >= 1e-9) { append_reason(&why, "直流增益 ≠ 1（" + fmt_db(20.0 * std::log10(std::abs(r.dc))) + "）"); }
+    if (pass_edge <= 0.0) {
+        append_reason(&why, "过渡带宽度覆盖了整个通带（pass_edge ≤ 0）⇒ 该参数组合无可用通带");
+    } else if (r.passband_ripple_db > passband_ripple_limit_db) {
+        append_reason(&why, "通带波纹 " + fmt_db(r.passband_ripple_db) + " 超过上限 " +
+                                fmt_db(passband_ripple_limit_db) + "（扫描 0.." + [&] {
+                                    char b[64] = {};
+                                    std::snprintf(b, sizeof(b), "%.4f", pass_edge);
+                                    return std::string(b);
+                                }() + "）");
+    }
+    if (!r.stopband_reached) {
+        append_reason(&why, "阻带在 0..0.5 内未达到 " + fmt_db(-attenuation_db));
+    } else if (r.worst_stop_db > -attenuation_db) {
+        append_reason(&why, "阻带最差 " + fmt_db(r.worst_stop_db) + " 高于目标 " + fmt_db(-attenuation_db));
+    }
+    r.pass = why.empty();
+    r.fail_reason = why;
+    return r;
+}
+
+
+std::vector<double> inject_passband_dip(const std::vector<double>& coeffs, double depth_db,
+                                        double freq_normalized) {
+    if (coeffs.empty() || depth_db >= 0.0 || freq_normalized <= 0.0 || freq_normalized >= 0.5) {
+        return coeffs;
+    }
+    const double theta = 2.0 * kPi * freq_normalized;
+    const auto depth_of = [theta](double a) {
+        const double re = (1.0 - a) * (1.0 - a) * std::cos(theta);
+        const double im = (1.0 - a * a) * std::sin(theta);
+        const double mag = std::sqrt(re * re + im * im);
+        const double dc_gain = 1.0 - 2.0 * a * std::cos(theta) + a * a;
+        return 20.0 * std::log10(mag / std::abs(dc_gain));
+    };
+    double lo = 0.0;
+    double hi = 0.999;
+    for (int i = 0; i < 60; ++i) {
+        const double mid = 0.5 * (lo + hi);
+        if (depth_of(mid) > depth_db) { lo = mid; } else { hi = mid; }
+    }
+    const double a = 0.5 * (lo + hi);
+    const double g1 = -2.0 * a * std::cos(theta);
+    const double g2 = a * a;
+    std::vector<double> out(coeffs.size() + 2, 0.0);
+    for (std::size_t i = 0; i < coeffs.size(); ++i) {
+        out[i] += coeffs[i];
+        out[i + 1] += coeffs[i] * g1;
+        out[i + 2] += coeffs[i] * g2;
+    }
+    double s = 0.0;
+    for (const double x : out) { s += x; }
+    if (s == 0.0) { return coeffs; }
+    for (double& x : out) { x /= s; }
     return out;
 }
 
