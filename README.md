@@ -98,7 +98,7 @@
 | 类别 | 具体 |
 |---|---|
 | **滤波器这条线的主体** | `filter_design`、`filter_policy`、`fir_stage`、`resampler`、`resampler_stage`、标量内核 `fir_kernel_fallback`、`fft`、`channel_buffer`、链路骨架（`dsp_graph`/`dsp_state`） |
-| **判据与工具** | `sp-null`（位精确/失真对照）、`sp-design`（滤波器设计与测量）、**76 个自包含用例**、`test_framework.hpp` |
+| **判据与工具** | `sp-null`（位精确/失真对照）、`sp-design`（滤波器设计与测量）、**`sp-resample`（离线重采样：输入文件 + 目标率/位深 → 输出 WAV）**、**126 个自包含用例**、`test_framework.hpp` |
 | **读取与量化规则** | `wav_reader`、`flac_reader`（dr_flac）、`pcm_format`（"32 位容器 + 24 位有效必须左对齐"那条判据的实现） |
 | **工具头** | `utf8_path`（非 ASCII 路径）、`console`（UTF-8 控制台） |
 | **方法（比代码更重要）** | 位精确是可判据的 / 必须自报 / 判据要有牙 / 注释里不许有猜的数 / 一次一件 / 零警告 + 全绿 |
@@ -250,7 +250,7 @@ FLAC（`dr_flac`）+ ASIO（**只做 PCM**）。判据同 M1，两条路径各�
 |---|---|
 | 构建 | MinGW g++ **16.2.0** + CMake 4.4.4 + Ninja 1.13.2，`RelWithDebInfo` |
 | 警告 | **零警告**（`-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion` 全开） |
-| 判据 | `sp-tests`：**用例 90 个，失败 0 个，断言失败 0 处**；`ctest` 1/1 通过 |
+| 判据 | `sp-tests`：**用例 126 个，失败 0 个，断言失败 0 处**；`ctest` 1/1 通过 |
 | 可重现性 | 从**已提交的干净克隆**重新配置 / 编译 / 跑判据：**零警告、90/90**（证明提交的树是自足的，没有漏文件） |
 | 已做 | **M1**（WASAPI 独占 + 播放器）、**M2**（FLAC + ASIO 两条路径都有位精确判据） |
 | 未做 | **M3**（SRC 升频）；软件音量（队列）；GUI（M4） |

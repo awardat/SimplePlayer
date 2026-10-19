@@ -74,6 +74,7 @@ add_library(sp_core STATIC
     src/io/wasapi_pcm.cc
     src/io/asio_info.cc
     src/io/src_target.cc
+    src/io/wav_writer.cc
     src/io/asio_pcm.cc
     third_party/dr_flac_impl.cc
 )
@@ -125,7 +126,10 @@ target_link_libraries(sp-null PRIVATE sp_core)
 
 # 滤波器设计/测量（旧仓库的 hrp-design 原样搬来）：设计好的滤波器要有实测指标
 add_executable(sp-design tools/design/main.cpp)
+# 离线重采样器（M3 的判据素材来源；只用库里的读侧 + SRC + 量化，不碰播放路径）
+add_executable(sp-resample tools/resample/main.cpp)
 target_link_libraries(sp-design PRIVATE sp_core)
+target_link_libraries(sp-resample PRIVATE sp_core)
 
 # 播放器（M1）：WAV 读取 → WASAPI 独占协商 → 直推（不做升频）
 add_executable(simpleplayer tools/player/main.cpp)
@@ -153,6 +157,7 @@ add_executable(sp-tests
     tests/test_bounded_call.cpp
     tests/test_src_target.cpp
     tests/test_src_stream.cpp
+    tests/test_wav_writer.cpp
     tests/test_flac_reader.cpp
     tests/test_asio_info.cpp
 )
@@ -168,7 +173,7 @@ target_compile_definitions(sp-tests PRIVATE SP_FIXTURE_DIR="${CMAKE_SOURCE_DIR}/
 # 就会失败 —— 那正是应该有人解释一下的时刻。
 #
 # 加/删用例后请同步这个数字（一次有意的改动，而不是无声的漂移）。
-set(SP_TEST_CASE_COUNT 119)
+set(SP_TEST_CASE_COUNT 126)
 add_test(NAME sp-tests COMMAND sp-tests)
 set_tests_properties(sp-tests PROPERTIES
     PASS_REGULAR_EXPRESSION "用例 ${SP_TEST_CASE_COUNT} 个，失败 0 个")

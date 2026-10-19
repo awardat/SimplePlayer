@@ -81,7 +81,7 @@
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build
 ctest --test-dir build --output-on-failure
-.\build\bin\sp-tests.exe        # 90 个用例；期望 "失败 0 个"
+.\build\bin\sp-tests.exe        # 126 个用例；期望 "失败 0 个"
 ```
 
 改动前的基线（2026-10-18 实测）：**零警告、用例 90 个 / 失败 0 个、ctest 1/1**。破了它就说明改动有问题。
