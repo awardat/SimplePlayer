@@ -660,6 +660,9 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
 
 }  // namespace
 
+// SRC 的每相抽头数（M3 的推荐档，见 计划 §2.1）。**一处定义**，缓冲检查与 SRC 配置共用。
+constexpr std::size_t kSrcTaps = 160;
+
 int main(int argc, char** argv) {
     // ★ stdout 关缓冲 ★：管道/重定向下默认是块缓冲，进程被中断会把输出整段丢掉
     // （实测教训：一次 163 秒的 ASIO 播放被中断后，控制台上只剩一行"=== 播放（ASIO）==="）。
@@ -872,6 +875,31 @@ int main(int argc, char** argv) {
         }
     }
 
+    // ---- ③-a-2 缓冲检查（以实时性换精度）----
+    // ★ 用户口径（2026-10-19）★：SRC 是"先处理再推流"，而**播放对实时性的要求远低于录音**
+    // ⇒ 采取**以实时性换精度**的方向：宁可加缓冲，也不为了压低延迟去牺牲精确多相
+    //（"整数起算点"那条约束冲突的取舍就在这里）。
+    // SRC 需要先攒够 `taps_per_phase` 个**输入**样本才能产出第一个输出（线性相位 FIR 的前瞻）。
+    // 请求的缓冲（0 = 默认 40 ms）不足以覆盖"前瞻 ×2 + 10 ms 余量"时，**自动增大并自报**。
+    unsigned buffer_ms = opt.buffer_ms;
+    if (src_active) {
+        const double lookahead_ms = static_cast<double>(kSrcTaps) /
+                                    static_cast<double>(src.rate()) * 1000.0;
+        const double need_ms = lookahead_ms * 2.0 + 10.0;
+        const double have_ms = (buffer_ms == 0) ? 40.0 : static_cast<double>(buffer_ms);
+        if (have_ms < need_ms) {
+            buffer_ms = static_cast<unsigned>(need_ms + 0.5);
+            std::printf("缓冲自动增大: %.1f ms → %u ms（SRC 前瞻 %.2f ms 需要覆盖；"
+                        "宁可加缓冲也不牺牲精确多相）\n", have_ms, buffer_ms, lookahead_ms);
+        } else {
+            std::printf("缓冲检查  : SRC 前瞻 %.2f ms ≪ 缓冲 %.1f ms ⇒ 不需要增大\n",
+                        lookahead_ms, have_ms);
+        }
+        rep.put("src_lookahead_ms", std::to_string(lookahead_ms));
+        // 实际生效的缓冲（0 表示用默认 40 ms）—— 放在检查**之后**报，否则会写成 0
+        rep.put("src_buffer_ms", std::to_string(buffer_ms == 0 ? 40u : buffer_ms));
+    }
+
     // ---- ③ WASAPI 独占：协商 ----
     hrp::io::OutputConfig want;
     want.device_id = opt.device_id;
@@ -880,7 +908,7 @@ int main(int argc, char** argv) {
     want.bits = src_active ? target.bits : src.bits();
     want.valid_bits = src_active ? target.valid_bits : 0;
     want.is_float = false;
-    want.buffer_ms = opt.buffer_ms;
+    want.buffer_ms = buffer_ms;
 
     // ★ 请求格式一确定就写进报告 ★：任何失败路径（含 --strict-format 的预检失败）都应能读到它 ——
     // 这条是被判据逼出来的：预检失败早于原先写报告的位置，判据就读不到 requested_bits 了。
@@ -947,7 +975,7 @@ int main(int argc, char** argv) {
         hrp::dsp::ResamplerConfig scfg;
         scfg.in_rate = static_cast<double>(src.rate());
         scfg.out_rate = static_cast<double>(chosen.sample_rate);
-        scfg.taps_per_phase = 160;
+        scfg.taps_per_phase = kSrcTaps;
         scfg.attenuation_db = 160.0;
         scfg.phases = 0;   // 自动：按最简有理比取 L（S2）
         std::string serr;
@@ -975,10 +1003,15 @@ int main(int argc, char** argv) {
         rep.put_b("src_exact_phases", m.exact_phases);
         rep.put_u("src_table_length", m.table_length);
         rep.put_u("src_taps_per_phase", m.taps_per_phase);
-        rep.put("src_pass_edge_hz", std::to_string(static_cast<long long>(m.pass_edge_hz)));
-        rep.put("src_transition_hz", std::to_string(static_cast<long long>(m.transition_hz)));
+        rep.put("src_pass_edge_hz",
+                std::to_string(static_cast<long long>(m.pass_edge_hz + 0.5)));
+        rep.put("src_transition_hz",
+                std::to_string(static_cast<long long>(m.transition_hz + 0.5)));
         rep.put("src_stop_db", std::to_string(m.achieved_stop_db));
         rep.put("src_latency_fraction_us", std::to_string(m.latency_fraction_us));
+        if (const hrp::dsp::Resampler* rs = sstream.resampler()) {
+            rep.put_u("src_lookahead_frames", rs->lookahead_frames());
+        }
     }
 
     const bool bypass = (chosen.sample_rate == src.rate()) && (chosen.channels == src.channels()) &&

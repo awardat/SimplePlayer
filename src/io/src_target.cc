@@ -1,4 +1,4 @@
-// SRC 档位与目标格式选择（见头文件的口径说明）
+// SRC 档位与目标格式选择（规则见头文件；2026-10-19 按用户口径改过一版）
 
 #include <hrp/src_target.hpp>
 
@@ -15,7 +15,7 @@ const char* src_tier_name(SrcTier t) noexcept {
         case SrcTier::X2: return "2×";
         case SrcTier::X4: return "4×";
         case SrcTier::X8: return "8×";
-        case SrcTier::Auto: return "自动（32/384 内取最高）";
+        case SrcTier::Auto: return "自动（整数倍优先；容器可降级）";
     }
     return "未知";
 }
@@ -23,7 +23,9 @@ const char* src_tier_name(SrcTier t) noexcept {
 bool parse_src_tier(const std::string& text, SrcTier* out) noexcept {
     std::string s;
     s.reserve(text.size());
-    for (const char c : text) { s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c)))); }
+    for (const char c : text) {
+        s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
     if (s == "off" || s == "none") { *out = SrcTier::Off; return true; }
     if (s == "2x") { *out = SrcTier::X2; return true; }
     if (s == "4x") { *out = SrcTier::X4; return true; }
@@ -34,34 +36,48 @@ bool parse_src_tier(const std::string& text, SrcTier* out) noexcept {
 
 namespace {
 
-// 容器是不是 32 位（"32 位容器"是 auto 的硬要求）
-[[nodiscard]] bool is_32_container(const ExclusiveFormat& f) noexcept {
-    return !f.is_float && f.bits == 32;
-}
-
-// 有效位：0 与 bits 相同 ⇒ 归一化成 bits
 [[nodiscard]] unsigned effective_valid(const ExclusiveFormat& f) noexcept {
     return f.valid_bits == 0 ? f.bits : f.valid_bits;
 }
 
-// 同率下 32 位容器的偏好：先"32 位有效"，再"32 容器 + 24 有效"
-[[nodiscard]] bool better_32(const ExclusiveFormat& a, const ExclusiveFormat& b) noexcept {
-    return effective_valid(a) > effective_valid(b);
+// ---- 容器阶梯（越靠前越好）----
+// ★ 2026-10-19 用户口径：**为较老的设备兼容 24 位** ⇒ 阶梯必须包含 24 位容器与 16 位。
+// 每一级的"损失"写进 note（不变量 3：降级必须自报）。
+struct Rung {
+    unsigned bits;
+    unsigned valid;
+    const char* label;
+};
+constexpr Rung kLadder[] = {
+    {32, 32, "32 位容器 + 32 位有效"},
+    {32, 24, "32 位容器 + 24 位有效（低 8 位恒 0）"},
+    {24, 24, "24 位容器（老设备）"},
+    {16, 16, "16 位容器（兼容性最优先）"},
+};
+
+// 在给定采样率上按阶梯取最好的容器。返回命中的阶梯下标，-1 = 该率上没有任何可用容器。
+[[nodiscard]] int pick_rung_at(const std::vector<ExclusiveFormat>& v, unsigned rate,
+                               unsigned* bits, unsigned* valid) noexcept {
+    for (std::size_t i = 0; i < sizeof(kLadder) / sizeof(kLadder[0]); ++i) {
+        const Rung& r = kLadder[i];
+        for (const ExclusiveFormat& f : v) {
+            if (f.rate != rate || f.channels != 2 || f.is_float) { continue; }
+            if (f.bits != r.bits || effective_valid(f) != r.valid) { continue; }
+            *bits = f.bits;
+            *valid = effective_valid(f);
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
 }
 
-// 在能力表里找 (rate, 32 位容器) 的最佳项；找不到返回 nullptr
-[[nodiscard]] const ExclusiveFormat* best_32_at(const std::vector<ExclusiveFormat>& v,
-                                                unsigned rate) noexcept {
-    const ExclusiveFormat* best = nullptr;
-    for (const ExclusiveFormat& f : v) {
-        if (f.rate != rate || f.channels != 2 || !is_32_container(f)) { continue; }
-        if (best == nullptr || better_32(f, *best)) { best = &f; }
-    }
-    return best;
+// 设备在该率上是否有任何可用容器（用 0 号阶梯探测，仅判断"有没有"）
+[[nodiscard]] bool rate_usable(const std::vector<ExclusiveFormat>& v, unsigned rate) noexcept {
+    unsigned b = 0, vb = 0;
+    return pick_rung_at(v, rate, &b, &vb) >= 0;
 }
 
 [[nodiscard]] std::string describe_available(const std::vector<ExclusiveFormat>& v) {
-    // 只列 2 声道的最高几项，避免刷屏；重点是让用户知道"设备到底支持什么"
     std::vector<unsigned> rates;
     for (const ExclusiveFormat& f : v) {
         if (f.channels == 2 && std::find(rates.begin(), rates.end(), f.rate) == rates.end()) {
@@ -78,11 +94,22 @@ namespace {
     return out.empty() ? "（无 2 声道独占格式）" : out;
 }
 
-// 约分 source:target = L:M
 void reduce_ratio(unsigned target, unsigned source, unsigned* l, unsigned* m) noexcept {
     const unsigned g = std::gcd(target, source);
     *l = target / g;
     *m = source / g;
+}
+
+// 降级说明（阶梯 > 0 时必须有；这是"显示降级后的状态"的落地）
+[[nodiscard]] std::string degrade_note(int rung, unsigned bits, unsigned valid) {
+    if (rung <= 0) { return {}; }
+    char buf[256] = {};
+    std::snprintf(buf, sizeof(buf),
+                  "容器降级：该采样率上设备不接受 32 位有效，已取「%s」——"
+                  "实际可用动态范围由**有效位 %u** 决定（不再是 32 位）",
+                  kLadder[rung].label, valid);
+    (void)bits;
+    return buf;
 }
 
 }  // namespace
@@ -96,73 +123,111 @@ SrcTarget choose_src_target(const std::vector<ExclusiveFormat>& supported, unsig
         return r;
     }
     if (tier == SrcTier::Off) {
-        // 直通：目标 = 源率。这里只做自报（真正的容器由既有协商决定）
         r.ok = true;
         r.rate = source_rate;
         r.ratio_l = 1;
         r.ratio_m = 1;
         return r;
     }
+
+    unsigned rate = 0;
     if (tier == SrcTier::Auto) {
-        unsigned best_rate = 0;
-        const ExclusiveFormat* best = nullptr;
-        for (const ExclusiveFormat& f : supported) {
-            if (f.channels != 2 || !is_32_container(f) || f.rate == 0 || f.rate > max_rate) { continue; }
-            if (f.rate > best_rate || (f.rate == best_rate && best != nullptr && better_32(f, *best))) {
-                best_rate = f.rate;
-                best = &f;
+        // ① 整数倍优先（用户口径 2026-10-19）：取**最大的** k，使 源率×k ≤ max_rate 且设备可用
+        for (unsigned k = 32; k >= 2; k /= 2) {
+            const unsigned cand = source_rate * k;
+            if (cand > max_rate) { continue; }
+            if (rate_usable(supported, cand)) {
+                rate = cand;
+                r.integer_multiple = true;
+                break;
             }
         }
-        if (best == nullptr) {
-            char buf[256] = {};
+        if (rate == 0) {
+            // ② 没有整数倍 ⇒ 取设备支持的、≤max_rate 且 **≥ 源率** 的最高率（不静默降采样）
+            for (const ExclusiveFormat& f : supported) {
+                if (f.channels != 2 || f.rate > max_rate || f.rate < source_rate) { continue; }
+                if (!rate_usable(supported, f.rate)) { continue; }
+                if (f.rate > rate) { rate = f.rate; }
+            }
+            if (rate != 0) {
+                r.degraded = true;
+                char buf[256] = {};
+                std::snprintf(buf, sizeof(buf),
+                              "没有可用的整数倍（源率 %u 的 2/4/8/16/32 倍都不在设备支持内）⇒ "
+                              "取 ≤%u 且不低于源率的最高可用率 %u（非整数比会让 phases 变大、系数变多）",
+                              source_rate, max_rate, rate);
+                r.note = buf;
+            }
+        }
+        if (rate == 0) {
+            // ③ 设备支持的率全都低于源率 ⇒ 不做升频：目标 = 源率（真旁通），并说明
+            if (rate_usable(supported, source_rate)) {
+                r.ok = true;
+                r.rate = source_rate;
+                r.ratio_l = 1;
+                r.ratio_m = 1;
+                r.degraded = true;
+                char buf[256] = {};
+                std::snprintf(buf, sizeof(buf),
+                              "设备在独占模式下没有任何高于源率（%u Hz）的可用格式 ⇒ "
+                              "auto 解析为**源率**，即**真旁通**（不建滤波器、不卷积、不引入延迟）",
+                              source_rate);
+                r.note = buf;
+                return r;
+            }
+            char buf[320] = {};
             std::snprintf(buf, sizeof(buf),
-                          "auto 要求「32 位容器 + ≤%u Hz」，但该端点在独占模式下没有这样的格式。"
-                          "设备实际支持 2 声道格式的采样率：%s。"
-                          "（本项目**不静默降级**：请显式指定档位，或换一个支持 32 位容器的端点）",
-                          max_rate, describe_available(supported).c_str());
+                          "auto 找不到可用目标：设备支持的 2 声道采样率是 %s，"
+                          "而源率 %u Hz 本身也不在其中。请改档位或换端点",
+                          describe_available(supported).c_str(), source_rate);
             r.error = buf;
             return r;
         }
-        r.ok = true;
-        r.rate = best->rate;
-        r.bits = best->bits;
-        r.valid_bits = effective_valid(*best);
-        r.is_float = best->is_float;
-        reduce_ratio(r.rate, source_rate, &r.ratio_l, &r.ratio_m);
-        // 代价说明：auto 取"最高"，但那不一定是"最省"的路
-        char buf[256] = {};
-        std::snprintf(buf, sizeof(buf),
-                      "auto 取设备接受的最高规格：%u Hz（32 位容器 + %u 位有效）⇒ 比值 %u/%u。"
-                      "注意这是**代价最高**的一条路（系数 = phases × taps，非整数比时 phases 会很大）；"
-                      "若设备也支持整数倍档（如 44.1k→352.8k 的 8×），那条路的系数少得多",
-                      r.rate, r.valid_bits, r.ratio_l, r.ratio_m);
-        r.note = buf;
-        return r;
+    } else {
+        // 显式档：**采样率**必须被支持（不悄悄换档）；**容器**可降级（并自报）
+        const unsigned mult = (tier == SrcTier::X2) ? 2u : (tier == SrcTier::X4 ? 4u : 8u);
+        rate = source_rate * mult;
+        if (!rate_usable(supported, rate)) {
+            char buf[320] = {};
+            std::snprintf(buf, sizeof(buf),
+                          "%u× 档要求 %u Hz，但该端点在独占模式下不接受它（或该率上没有任何 2 声道 "
+                          "PCM 容器）。设备支持的 2 声道采样率：%s。（**不悄悄换档**：请改档位或换端点）",
+                          mult, rate, describe_available(supported).c_str());
+            r.error = buf;
+            return r;
+        }
+        r.integer_multiple = true;
     }
-    // X2 / X4 / X8
-    const unsigned mult = (tier == SrcTier::X2) ? 2u : (tier == SrcTier::X4 ? 4u : 8u);
-    const unsigned want = source_rate * mult;
-    const ExclusiveFormat* best = best_32_at(supported, want);
-    if (best == nullptr) {
-        char buf[256] = {};
-        std::snprintf(buf, sizeof(buf),
-                      "%u× 档要求 %u Hz 的 32 位容器，但该端点在独占模式下不接受它。"
-                      "设备实际支持 2 声道格式的采样率：%s。（**不悄悄换档**：请改档位或换端点）",
-                      mult, want, describe_available(supported).c_str());
+
+    unsigned bits = 0, valid = 0;
+    const int rung = pick_rung_at(supported, rate, &bits, &valid);
+    if (rung < 0) {
+        char buf[320] = {};
+        std::snprintf(buf, sizeof(buf), "目标率 %u Hz 上没有可用的 2 声道 PCM 容器（设备支持：%s）",
+                      rate, describe_available(supported).c_str());
         r.error = buf;
         return r;
     }
     r.ok = true;
-    r.rate = best->rate;
-    r.bits = best->bits;
-    r.valid_bits = effective_valid(*best);
-    r.is_float = best->is_float;
-    reduce_ratio(r.rate, source_rate, &r.ratio_l, &r.ratio_m);
-    if (r.valid_bits != r.bits) {
-        char buf[128] = {};
-        std::snprintf(buf, sizeof(buf), "容器 %u 位但**有效位只有 %u**（低 %u 位恒 0）—— 与 32 位有效相比会损失动态范围",
-                      r.bits, r.valid_bits, r.bits - r.valid_bits);
-        r.note = buf;
+    r.rate = rate;
+    r.bits = bits;
+    r.valid_bits = valid;
+    r.is_float = false;
+    reduce_ratio(rate, source_rate, &r.ratio_l, &r.ratio_m);
+
+    const std::string dn = degrade_note(rung, bits, valid);
+    if (!dn.empty()) {
+        r.degraded = true;
+        r.note = r.note.empty() ? dn : (r.note + "；" + dn);
+    }
+    // auto 且走了整数倍：把"为什么这条更省"说清楚（用户口径：优先整数倍）
+    if (tier == SrcTier::Auto && r.integer_multiple && r.ratio_m == 1 && r.ratio_l >= 2) {
+        char buf[256] = {};
+        std::snprintf(buf, sizeof(buf),
+                      "auto 选了整数倍 %u×（%u Hz）⇒ phases = L = %u，精确多相、系数最少；"
+                      "若改取上限 %u Hz 会变成非整数比（phases 大得多、系数成倍增加）",
+                      r.ratio_l, r.rate, r.ratio_l, max_rate);
+        r.note = r.note.empty() ? buf : (r.note + "；" + buf);
     }
     return r;
 }
