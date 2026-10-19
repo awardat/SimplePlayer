@@ -839,6 +839,7 @@ int main(int argc, char** argv) {
     // 探测是自包含的 COM 调用 ⇒ 用 bounded_call 设上限（见 README §6 的设备卡死一条）。
     hrp::io::SrcTarget target;
     const bool src_on = (opt.src_tier != hrp::io::SrcTier::Off);
+    bool src_active = false;   // 档位启用**且**目标率 != 源率（否则是真旁通）
     if (src_on) {
         hrp::io::EndpointCapabilities caps;
         if (!hrp::core::bounded_call(opt.device_timeout_ms, [&]() {
@@ -855,21 +856,29 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "  SRC 目标选择失败：%s\n", target.error.c_str());
             return finish(1, target.error);
         }
+        // ★ 真旁通 ★：档位选了，但目标率 == 源率 ⇒ **不进入 SRC 级**（不建滤波器、不卷积、不延迟）。
+        // 规范见 README §0「关闭 = 真旁通」；`SrcStream` 也会在 ratio == 1 时自行旁通，
+        // 这里是**上层**的同一判断（自报里必须能看出"档位选了但实际是旁通"）。
+        src_active = (target.rate != src.rate());
         std::printf("SRC 档位  : %s\n", hrp::io::src_tier_name(opt.src_tier));
         std::printf("SRC 目标  : %u Hz / %u 位容器 / %u 位有效（比值 %u/%u）\n", target.rate,
                     target.bits, target.valid_bits, target.ratio_l, target.ratio_m);
         if (!target.note.empty()) {
             std::printf("SRC 说明  : %s\n", target.note.c_str());
         }
+        if (!src_active) {
+            std::printf("SRC 旁通  : 目标率 == 源率（%u Hz）⇒ **真旁通**：不建滤波器、不卷积、不引入延迟\n",
+                        src.rate());
+        }
     }
 
     // ---- ③ WASAPI 独占：协商 ----
     hrp::io::OutputConfig want;
     want.device_id = opt.device_id;
-    want.sample_rate = src_on ? target.rate : src.rate();
+    want.sample_rate = src_active ? target.rate : src.rate();
     want.channels = src.channels();
-    want.bits = src_on ? target.bits : src.bits();
-    want.valid_bits = src_on ? target.valid_bits : 0;
+    want.bits = src_active ? target.bits : src.bits();
+    want.valid_bits = src_active ? target.valid_bits : 0;
     want.is_float = false;
     want.buffer_ms = opt.buffer_ms;
 
@@ -877,7 +886,11 @@ int main(int argc, char** argv) {
     // 这条是被判据逼出来的：预检失败早于原先写报告的位置，判据就读不到 requested_bits 了。
     // ★ SRC 自报（不变量 3）★ 档位 / 目标率 / 比值 / 代价说明
     rep.put("src_tier", hrp::io::src_tier_name(opt.src_tier));
-    rep.put_b("src_enabled", src_on);
+    rep.put_b("src_enabled", src_active);
+    rep.put_b("src_bypass", src_on && !src_active);
+    if (src_on && !src_active) {
+        rep.put("src_note", "档位已选但目标率 == 源率 ⇒ 真旁通（不进入 SRC 级）");
+    }
     if (src_on) {
         rep.put_u("src_target_rate", target.rate);
         rep.put("src_ratio", std::to_string(target.ratio_l) + "/" + std::to_string(target.ratio_m));
@@ -930,7 +943,7 @@ int main(int argc, char** argv) {
     // ---- ③-b SRC 级准备（用**协商后**的实际输出率）----
     // 协商可能退让；退让了就必须按实际率配 SRC，否则比值与设备不符。
     hrp::dsp::SrcStream sstream;
-    if (src_on) {
+    if (src_active) {
         hrp::dsp::ResamplerConfig scfg;
         scfg.in_rate = static_cast<double>(src.rate());
         scfg.out_rate = static_cast<double>(chosen.sample_rate);
@@ -956,7 +969,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (src_on) {
+    if (src_active) {
         const hrp::dsp::DesignMetrics& m = sstream.metrics();
         rep.put_u("src_phases", m.phases);
         rep.put_b("src_exact_phases", m.exact_phases);
@@ -1015,12 +1028,12 @@ int main(int argc, char** argv) {
     //     的那个率（`chosen.sample_rate`）—— 否则 SRC 的比值与设备不符。
     //   通道数在两种情况下都必须一致：本播放器**不做通道映射**。
     const bool rate_ok =
-        src_on ? (neg.sample_rate == chosen.sample_rate) : (neg.sample_rate == src.rate());
+        src_active ? (neg.sample_rate == chosen.sample_rate) : (neg.sample_rate == src.rate());
     if (!rate_ok || neg.channels != src.channels()) {
         std::fprintf(stderr,
                      "  ✗ 设备实际格式与预期不一致（源 %u Hz/%u ch，设备 %u Hz/%u ch；%s）\n",
                      src.rate(), src.channels(), neg.sample_rate, neg.channels,
-                     src_on ? "已开 SRC：设备率应等于 SRC 目标率" : "未开 SRC：设备率应等于源率");
+                     src_active ? "已开 SRC：设备率应等于 SRC 目标率" : "未开 SRC：设备率应等于源率");
         rep.put("negotiated_rate", std::to_string(neg.sample_rate));
         rep.put("negotiated_channels", std::to_string(neg.channels));
         rep.put("negotiated_bits", std::to_string(neg.bits));
@@ -1061,7 +1074,7 @@ int main(int argc, char** argv) {
     // ★ M1-f：fill **只做内存拷贝**；文件 I/O 在 tick（submit 之后）★
     // SRC 开启时 fill 变成"取输入 → 重采样 → 交出"：取输入仍**只做内存拷贝**
     // （契约见 src_stream.hpp；I/O 由 tick 里的 top_up 完成）。
-    const auto fill = [&src, &trace, &padded, source_limit, &sstream, src_on,
+    const auto fill = [&src, &trace, &padded, source_limit, &sstream, src_active,
                        channels = src.channels()](hrp::dsp::ChannelBuffer& dst,
                                                   std::size_t frames) -> std::size_t {
         // pull：**只做内存拷贝**。返回 0 只表示"暂时没有"（饿死），不代表源结束。
@@ -1088,7 +1101,7 @@ int main(int argc, char** argv) {
             return got;
         };
         std::size_t got = 0;
-        if (src_on) {
+        if (src_active) {
             // 源真的取尽了才允许排空尾巴（饿死不算 —— 见 src_stream.hpp 的契约）
             if (src.at_end() || (source_limit != 0 && src.produced() >= source_limit)) {
                 sstream.mark_input_end();

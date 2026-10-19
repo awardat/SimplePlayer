@@ -44,6 +44,11 @@ class SrcStream {
     std::size_t fill(const PullFn& pull, ChannelBuffer& dst, std::size_t frames);
 
     [[nodiscard]] bool prepared() const noexcept { return prepared_; }
+    // ★ 真旁通 ★（2026-10-19）：源率 == 目标率时**不建 Resampler、不卷积、不引入延迟**，
+    // `fill()` 直接从 pull 拷到 dst。规范见 README §0「关闭 = 真旁通」。
+    // **为什么必须单独判**：位精确分不出"没做"与"×1.0"，而 `Resampler` 在 ratio == 1 时
+    // 仍是一个低通滤波器（不是恒等）—— 它会把信号带限到 0.49·fs。所以这里必须显式旁通。
+    [[nodiscard]] bool is_bypass() const noexcept { return bypass_; }
     // 调用方声明"源已经取尽"⇒ 下一次 fill 会用一块零排空滤波器尾巴，然后结束
     void mark_input_end() noexcept { input_end_ = true; }
     [[nodiscard]] bool input_end() const noexcept { return input_end_; }
@@ -68,6 +73,7 @@ class SrcStream {
     std::size_t pending_ = 0;      // out_buf_ 里已产出但还没交出的帧数
     std::size_t pending_pos_ = 0;  // 已交出的位置
     bool prepared_ = false;
+    bool bypass_ = false;   // 源率 == 目标率 ⇒ 真旁通（不建 Resampler）
     bool input_end_ = false;    // 调用方已声明"源取尽"（不是"暂时饿死"）
     bool drain_fed_ = false;    // 已经喂过排空用的零块
     bool finished_ = false;     // 排空也做完了

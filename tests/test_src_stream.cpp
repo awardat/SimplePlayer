@@ -120,3 +120,49 @@ HRP_TEST(src_stream_reports_metrics_and_zero_latency) {
     HRP_CHECK_EQ(bad.prepare(make_cfg(), 0, 1024, &err), false);
     HRP_CHECK_EQ(bad.prepare(make_cfg(), 1, 0, &err), false);
 }
+
+HRP_TEST(src_stream_ratio_one_is_true_bypass) {
+    // ★ "关闭 = 真旁通"的第二件判据（单元级"该级未被进入"）★
+    // 位精确**分不出**"没做"与"×1.0"，而 `Resampler` 在 ratio == 1 时仍是个低通滤波器
+    // （会把信号带限到 0.49·fs）⇒ 必须显式旁通，且可查询。
+    ResamplerConfig cfg;
+    cfg.in_rate = 48000.0;
+    cfg.out_rate = 48000.0;   // 源率 == 目标率
+    SrcStream s;
+    std::string err;
+    HRP_CHECK_EQ(s.prepare(cfg, 1, 1024, &err), true);
+    HRP_CHECK_EQ(s.is_bypass(), true);            // ① 该级**未被进入**（可查询）
+    HRP_CHECK_EQ(s.latency_frames(), static_cast<std::size_t>(0));
+
+    // ② 逐位精确：输出与输入**逐字节相同**，长度也完全相同（没有前瞻、没有尾巴）
+    std::vector<double> in(3000);
+    for (std::size_t i = 0; i < in.size(); ++i) {
+        in[i] = 0.5 * std::sin(2.0 * kPi * 1000.0 * static_cast<double>(i) / 48000.0);
+    }
+    std::size_t pos = 0;
+    const auto pull = [&in, &pos](ChannelBuffer& dst, std::size_t frames) -> std::size_t {
+        const std::size_t n = std::min(frames, in.size() - pos);
+        for (std::size_t i = 0; i < n; ++i) { dst.channel(0)[i] = in[pos + i]; }
+        pos += n;
+        return n;
+    };
+    std::vector<double> out;
+    ChannelBuffer dst(1, 512);
+    for (;;) {
+        if (pos >= in.size()) { s.mark_input_end(); }
+        const std::size_t got = s.fill(pull, dst, 512);
+        if (got == 0) { break; }
+        for (std::size_t i = 0; i < got; ++i) { out.push_back(dst.channel(0)[i]); }
+    }
+    HRP_CHECK_EQ(out.size(), in.size());          // 长度完全相同（无延迟、无排空尾巴）
+    bool identical = true;
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        if (out[i] != in[i]) { identical = false; break; }
+    }
+    HRP_CHECK_EQ(identical, true);                // 逐位相同
+
+    // ③ 反向：变率配置**不许**被标成旁通（否则这个标志就是恒真的假判据）
+    SrcStream r;
+    HRP_CHECK_EQ(r.prepare(make_cfg(), 1, 1024, &err), true);   // 44100 → 352800
+    HRP_CHECK_EQ(r.is_bypass(), false);
+}

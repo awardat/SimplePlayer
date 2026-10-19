@@ -19,6 +19,18 @@ bool SrcStream::prepare(const ResamplerConfig& config, unsigned channels,
         if (error != nullptr) { *error = "max_in_per_pull 必须为正"; }
         return false;
     }
+    // ★ 源率 == 目标率 ⇒ 真旁通（不建 Resampler）★
+    // 容差口径与 dsp_graph 的 rate_changing() 一致（相对 1e-12）。
+    bypass_ = std::abs(config.in_rate / config.out_rate - 1.0) <= 1e-12;
+    if (bypass_) {
+        in_buf_ = ChannelBuffer(channels, max_in_per_pull);
+        channels_ = channels;
+        metrics_ = DesignMetrics{};   // 无滤波器 ⇒ 无设计指标
+        ratio_ = 1.0;
+        reset();
+        prepared_ = true;
+        return true;
+    }
     rs_.emplace(config);
     if (!rs_->prepare(channels, max_in_per_pull, error)) {
         return false;
@@ -37,6 +49,7 @@ bool SrcStream::prepare(const ResamplerConfig& config, unsigned channels,
 
 void SrcStream::reset() {
     if (rs_) { rs_->reset(); }
+    // 旁通时无状态可复位（只清计数器）
     pending_ = 0;
     pending_pos_ = 0;
     input_end_ = false;
@@ -49,6 +62,21 @@ std::size_t SrcStream::fill(const PullFn& pull, ChannelBuffer& dst, std::size_t 
         return 0;
     }
     std::size_t written = 0;
+    if (bypass_) {
+        // ★ 真旁通：直接从 pull 拷到 dst（**不进入 SRC 级**：无卷积、无延迟、无状态）★
+        while (written < frames && !input_end_) {
+            const std::size_t need = std::min(in_buf_.capacity(), frames - written);
+            const std::size_t got = pull(in_buf_, need);
+            if (got == 0) {
+                return written;   // 暂时饿死（不是结束）
+            }
+            for (unsigned ch = 0; ch < channels_; ++ch) {
+                std::memcpy(dst.channel(ch) + written, in_buf_.channel(ch), got * sizeof(double));
+            }
+            written += got;
+        }
+        return written;
+    }
     while (written < frames) {
         // 1) 先把上一轮产出但还没交出的余量搬走（**只做内存拷贝**）
         if (pending_pos_ < pending_) {
