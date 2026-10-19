@@ -66,6 +66,7 @@ add_library(sp_core STATIC
     src/dsp/fir_stage.cc
     src/dsp/fir_kernel_fallback.cc   # 标量内核；启用 Highway 时改编译 fir_kernel.cc
     src/dsp/resampler.cc
+    src/dsp/src_stream.cc
     src/dsp/resampler_stage.cc
     src/dsp/fft.cc
     # io：读取器（WAV 自建、FLAC 走 dr_flac）+ 输出（WASAPI 独占）
@@ -151,6 +152,7 @@ add_executable(sp-tests
     tests/test_md5.cpp
     tests/test_bounded_call.cpp
     tests/test_src_target.cpp
+    tests/test_src_stream.cpp
     tests/test_flac_reader.cpp
     tests/test_asio_info.cpp
 )
@@ -166,7 +168,7 @@ target_compile_definitions(sp-tests PRIVATE SP_FIXTURE_DIR="${CMAKE_SOURCE_DIR}/
 # 就会失败 —— 那正是应该有人解释一下的时刻。
 #
 # 加/删用例后请同步这个数字（一次有意的改动，而不是无声的漂移）。
-set(SP_TEST_CASE_COUNT 111)
+set(SP_TEST_CASE_COUNT 114)
 add_test(NAME sp-tests COMMAND sp-tests)
 set_tests_properties(sp-tests PROPERTIES
     PASS_REGULAR_EXPRESSION "用例 ${SP_TEST_CASE_COUNT} 个，失败 0 个")

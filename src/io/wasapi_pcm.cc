@@ -466,8 +466,14 @@ ChosenOutput choose_output_format(const OutputConfig& preferred) {
         unsigned bits;
         unsigned valid_bits;
     };
+    // ★ 归一化"有效位"的拼写（2026-10-19 实测发现）★
+    // 本项目与探测都用 `valid_bits = 0` 表示"与容器相同"；调用方却可能写 `valid_bits = bits`
+    // （**语义相同、拼写不同**）。不归一化就会被判"不支持"，然后**悄悄降到 24 位有效** ——
+    // 实测后果：24 位有效的量化底 ≈ −144 dB，会把 160 dB 的 SRC 结果卡在 24 位上。
+    const unsigned want_valid =
+        (preferred.valid_bits == preferred.bits) ? 0u : preferred.valid_bits;
     const Cand ladder[] = {
-        {preferred.bits, preferred.valid_bits},
+        {preferred.bits, want_valid},
         {32, 24},  // 32 位容器 + 24 位有效
         {32, 0},
         {24, 0},
@@ -484,7 +490,7 @@ ChosenOutput choose_output_format(const OutputConfig& preferred) {
                                         preferred.channels, c.bits, false, c.valid_bits)) {
             continue;
         }
-        if (c.bits != preferred.bits || c.valid_bits != preferred.valid_bits) {
+        if (c.bits != preferred.bits || c.valid_bits != want_valid) {
             char buf[256];
             if (c.valid_bits != 0) {
                 std::snprintf(buf, sizeof(buf),
