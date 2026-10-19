@@ -63,6 +63,11 @@ res/**/*.7z
 res/**/*.rar
 res/libsamplerate-master/
 res/waves/
+# 示波器导出的 .bin/.png 测试记录（同样是本地素材，不入库；实测 16 个 bin 共 24 MB）
+res/waves_test/
+res/**/*.bin
+__pycache__/
+*.pyc
 
 # 音频素材（本地验证用，**不入库**）：判据不依赖它们（见 依赖与实现来源.md §5）。
 # 实测体积：24/96 那个 386 MB、两个 16/44.1 各 15–29 MB —— 入库不可逆，故排除。
