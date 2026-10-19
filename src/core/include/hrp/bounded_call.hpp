@@ -20,14 +20,29 @@
 // 唯一可靠的做法是**尽快结束进程**（进程一死，端点即释放）。
 // 本工具只负责"按时放弃并交出控制权"，退不退、怎么报由调用方决定。
 //
+// ★★ 2026-10-19 修掉一个真缺陷：worker 曾经引用调用方的栈 ★★
+//   旧实现：`std::thread worker([&fn, &done, probe_ms]{ … done.store(true); })`
+//   —— worker 捕获的是**调用方栈上的可调用对象**与**本帧里的局部 `atomic`**。
+//   超时后 `detach()` 并返回 ⇒ 那个 worker 仍然会去写**已经销毁的栈帧**
+//   （`done.store`）并调用**已经销毁的可调用对象** ⇒ **use-after-scope / use-after-free**。
+//   **实测**（2026-10-19）：把判据里被 detach 的 worker 时长从 300 ms 拉到 3 s 之后，
+//   在 4 个满核忙循环的负载下 `sp-tests` **6 次里崩 3 次**（退出码 `0xC0000005` 访问违例，
+//   输出停在任意一条用例上）；而在同一负载下、worker 只睡 300 ms 时 5/5 全绿
+//   —— 短睡眠只是让它**多数时候**落在还没被复用的栈上，缺陷一直在。
+//   **修法**：worker **按值拥有**它需要的一切（可调用对象 + 完成标志都放进 `shared_ptr`），
+//   于是 detach 之后它不碰调用方栈上的任何东西。
+//
 // ★ 使用纪律 ★
-//   返回 false（超时）之后，调用方**不得再访问** fn 捕获的任何对象 ——
-//   那个工作线程还在里面（已 detach），继续碰就是数据竞争。
+//   返回 false（超时）之后，**不要依赖 fn 的任何副作用**：那个工作线程还在里面（已 detach）。
+//   本实现已把你的可调用对象**按值**复制进共享状态，所以你自己的局部变量可以先销毁；
+//   但若你的 lambda 捕获了**引用**，超时后被引用的对象仍可能已销毁 —— 别这么做。
 //   正道是：打印一句能说明问题的自报，然后立刻退出进程。
 
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <functional>
+#include <memory>
 #include <thread>
 #include <utility>
 
@@ -51,19 +66,26 @@ template <typename Fn>
     if (const char* env = std::getenv("SP_BOUNDED_CALL_PROBE_MS")) {
         probe_ms = static_cast<unsigned>(std::strtoul(env, nullptr, 10));
     }
-    std::atomic<bool> done{false};
-    std::thread worker([&fn, &done, probe_ms]() {
+    // ★ worker 拥有它需要的一切（不引用调用方栈）★
+    struct State {
+        std::function<void()> fn;
+        std::atomic<bool> done{false};
+    };
+    auto state = std::make_shared<State>();
+    state->fn = std::forward<Fn>(fn);
+    std::thread worker([state, probe_ms]() {
         if (probe_ms != 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(probe_ms));
         }
-        fn();
-        done.store(true, std::memory_order_release);
+        state->fn();
+        state->done.store(true, std::memory_order_release);
     });
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (!done.load(std::memory_order_acquire)) {
+    while (!state->done.load(std::memory_order_acquire)) {
         if (std::chrono::steady_clock::now() >= deadline) {
             // 绝不 join：它可能永远不返回。交给进程退出去回收。
+            // worker 持有自己的 shared_ptr ⇒ detach 之后不会碰本帧的任何东西。
             worker.detach();
             return false;
         }
