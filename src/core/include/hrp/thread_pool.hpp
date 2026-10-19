@@ -42,7 +42,7 @@ const char* to_string(CoreSet set);
 struct ThreadPoolConfig {
     // 总并行度上限（含调用者线程）；0 = 自动
     unsigned max_threads = 0;
-    // 默认使用**全部核心**。实测（225H，见 reports/HRPlayer-实机标定记录-225H-20261013.md）：
+    // 默认使用**全部核心**。实测（225H，见 docs/HRPlayer-实机标定记录-225H-20261013.md（已搬入））：
     // 限制到 P 核既不改善最坏块时间（反而更差：中位 3.19ms vs 2.75ms，且出现 8.8ms 尖峰），
     // 又把吞吐砍到 71 G（全核 8 线程 131 G）。原因是"把线程钉在 4 个核上"同时
     // 剥夺了调度器躲避争用的自由 —— 亲和性只有在你能独占那些核时才有益。
