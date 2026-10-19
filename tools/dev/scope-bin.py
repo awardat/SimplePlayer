@@ -75,6 +75,7 @@ def read_bin(path):
         "bits_field": struct.unpack_from("<I", raw, 32)[0],
         "timebase_field": struct.unpack_from("<d", raw, 412)[0],
         "sample_rate_field": struct.unpack_from("<d", raw, 496)[0],
+        "fs": struct.unpack_from("<d", raw, 496)[0],   # ★ 头里的采样率（权威值，实测 2e9 / 1e8）
         "file_bytes": len(raw),
     }
     return x, meta
@@ -108,6 +109,8 @@ def schmitt_edges(x, thr_ratio=0.3, rising=True):
 
 def jitter_report(path, f0=None, thr=0.3, fs=None):
     x, meta = read_bin(path)
+    if fs is None:
+        fs = meta.get("fs") or None          # ★ 优先用头里的采样率（不再靠自标定猜）
     edges = schmitt_edges(x, thr, rising=True)
     r = {"file": os.path.basename(path), "points": meta["points"],
          "min": int(x.min()), "max": int(x.max()), "mean": float(x.mean()), "std": float(x.std())}
@@ -142,6 +145,13 @@ def jitter_report(path, f0=None, thr=0.3, fs=None):
         if len(tops) > 3:
             r["plateau_std_lsb"] = float(np.std(tops))
             r["plateau_pp_lsb"] = float(np.max(tops) - np.min(tops))
+    if "tie_std_ns" in r and len(edges) >= 16:
+        ideal = edges[0] + np.arange(len(edges)) * per.mean()
+        tie = (edges - ideal) / fs
+        sp = np.abs(np.fft.rfft(tie * np.hanning(len(tie))))
+        k = int(np.argmax(sp[1:]) + 1)
+        r["tie_peak_hz"] = float(k * fs / len(tie))
+        r["tie_peak_ratio"] = float(sp[k] / np.sqrt(np.sum(sp ** 2)))
     r["edges"] = len(edges)
     return r
 
@@ -256,6 +266,8 @@ def main(argv):
                      f"  TIEstd {r['tie_std_ns']:>8.1f} ns")
         if "plateau_std_lsb" in r:
             line += f"  平台std {r['plateau_std_lsb']:>7.2f} LSB"
+        if "tie_peak_hz" in r:
+            line += f"  TIE峰 {r['tie_peak_hz']:>8.1f} Hz(占{r['tie_peak_ratio']*100:.0f}%)"
         print(line)
     return 0
 
