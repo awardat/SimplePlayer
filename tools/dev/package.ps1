@@ -72,10 +72,17 @@ if ([string]::IsNullOrWhiteSpace($Tag)) {
 }
 $rel = Join-Path $repo ("release\" + $Tag)
 
+# ★ 完整性检查按"**包自己的清单**"来，不按"当前仓库有什么" ★
+# 教训（2026-10-19）：把 sp-resample.exe / check-resample.ps1 直接塞进 $required 之后，
+# **所有旧包**都变成 INCOMPLETE —— 旧包当然没有后来才有的东西。
+# 现在的规矩：
+#   · $required = 每个包都必须有的**核心件**（3 份文档 + SHA256SUMS + 判据脚本）；
+#   · 每个**二进制**由 SHA256SUMS.txt 定义（那份清单是随包生成的）⇒ 逐条校验存在与哈希；
+#   · **条件件**：包里若有 sp-resample.exe（见 sums），就必须同时有 判据\check-resample.ps1。
 $required = @(
-    'simpleplayer.exe', 'sp-null.exe', 'sp-tests.exe', 'sp-resample.exe', 'SHA256SUMS.txt',
+    'SHA256SUMS.txt',
     '发布说明.md', '更新内容.md', '人力测试用例.md',
-    '判据\check-m1.ps1', '判据\check-m2.ps1', '判据\check-resample.ps1', '判据\check-doc-links.ps1'
+    '判据\check-m1.ps1', '判据\check-m2.ps1', '判据\check-doc-links.ps1'
 )
 
 # NOTE ON STYLE (a bug we already hit, 2026-10-18):
@@ -94,6 +101,18 @@ function Update-MissingFiles([string]$dir) {
     $script:missingFiles = @()
     foreach ($r in $required) {
         if (-not (Test-Path -LiteralPath (Join-Path $dir $r))) { $script:missingFiles += $r }
+    }
+    # 条件件：二进制清单（随包生成的 SHA256SUMS.txt）里出现的工具，其配套判据脚本也必须在。
+    # 这样"新工具"的要求只作用于**确实包含它的包**，旧包不受影响。
+    $sumsPath = Join-Path $dir 'SHA256SUMS.txt'
+    if (Test-Path -LiteralPath $sumsPath) {
+        $sumsText = Get-Content -LiteralPath $sumsPath -Raw
+        if ($sumsText -match 'sp-resample\.exe') {
+            $companion = '判据\check-resample.ps1'
+            if (-not (Test-Path -LiteralPath (Join-Path $dir $companion))) {
+                $script:missingFiles += $companion
+            }
+        }
     }
 }
 
