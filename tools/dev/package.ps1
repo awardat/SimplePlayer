@@ -73,9 +73,9 @@ if ([string]::IsNullOrWhiteSpace($Tag)) {
 $rel = Join-Path $repo ("release\" + $Tag)
 
 $required = @(
-    'simpleplayer.exe', 'sp-null.exe', 'sp-tests.exe', 'SHA256SUMS.txt',
+    'simpleplayer.exe', 'sp-null.exe', 'sp-tests.exe', 'sp-resample.exe', 'SHA256SUMS.txt',
     '发布说明.md', '更新内容.md', '人力测试用例.md',
-    '判据\check-m1.ps1', '判据\check-m2.ps1', '判据\check-doc-links.ps1'
+    '判据\check-m1.ps1', '判据\check-m2.ps1', '判据\check-resample.ps1', '判据\check-doc-links.ps1'
 )
 
 # NOTE ON STYLE (a bug we already hit, 2026-10-18):
@@ -177,7 +177,7 @@ if (-not $SkipBuild) {
 # ---- 2. copy executables ----
 Say "[2/6] copy executables"
 New-Item -ItemType Directory -Force -Path (Join-Path $rel '判据') | Out-Null
-$exes = @('simpleplayer.exe', 'sp-null.exe', 'sp-tests.exe')
+$exes = @('simpleplayer.exe', 'sp-null.exe', 'sp-tests.exe', 'sp-resample.exe')
 foreach ($e in $exes) {
     $src = Join-Path $repo ("build\bin\" + $e)
     if (-not (Test-Path -LiteralPath $src)) { Die "missing build output: $src" }
@@ -200,7 +200,7 @@ if ($NoStrip) {
         Say ("      {0,-18} {1,12:N0} -> {2,10:N0} bytes  ({3:P1} smaller)" -f $e, $before, $after, (1 - ($after / $before)))
     }
     # smoke test: the stripped binaries must still run
-    foreach ($e in @('simpleplayer.exe', 'sp-null.exe')) {
+    foreach ($e in @('simpleplayer.exe', 'sp-null.exe', 'sp-resample.exe')) {
         $null = & (Join-Path $rel $e) --help 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0) { Die "stripped $e does not run (--help exit $LASTEXITCODE)" }
         Say ("      smoke test {0}: exit 0" -f $e)
@@ -215,6 +215,7 @@ Say "[4/6] copy judgement scripts"
 $scripts = @(
     @{ from = 'tools\dev\check-m1.ps1';     to = '判据\check-m1.ps1' },
     @{ from = 'tools\dev\check-m2.ps1';     to = '判据\check-m2.ps1' },
+    @{ from = 'tools\dev\check-resample.ps1'; to = '判据\check-resample.ps1' },
     @{ from = 'tools\check-doc-links.ps1';  to = '判据\check-doc-links.ps1' },
     @{ from = 'tools\dev\ctrl_c_probe.cpp'; to = '判据\ctrl_c_probe.cpp' }
 )
