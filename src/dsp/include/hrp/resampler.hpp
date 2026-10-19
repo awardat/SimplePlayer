@@ -73,15 +73,35 @@ struct DesignMetrics {
     double passband_ripple_db = 0.0;
     double group_delay_input = 0.0;     // 输入样本数
     double mac_per_output = 0.0;        // 每个输出样本的乘加次数 = taps_per_phase
+    // ★ 残余分数延迟（2026-10-19 实测）★ 原型的线性相位中心在 (P·taps − 1)/2，
+    // 而"零延迟"要求读位置补偿它；起算点却必须是**整数**（否则 φ 不落在 {m/L} 栅格上、
+    // 精确多相退化为插值）。⇒ 取最近的整数起算点，留下 `1/(2P)` 输入样本的常数延迟。
+    // 它是延迟不是失真，但按不变量 3 必须自报。
+    double latency_fraction_input = 0.0;  // 输入样本
+    double latency_fraction_us = 0.0;     // 微秒
+    // ★ 是否"精确多相"（无相位插值误差）★：`phases % L == 0`（L 为最简有理比的分母）时为真。
+    // 为假 ⇒ 输出走了相位间线性插值，存在相位量化误差（量级见 S3 的实测）。
+    bool exact_phases = false;
+    std::size_t ratio_l = 0;             // 最简有理比的分母 L（0 = 未能有理化）
+    std::size_t ratio_m = 0;             // 分子 M
 };
 
 struct ResamplerConfig {
     double in_rate = 44100.0;
     double out_rate = 705600.0;
-    // 相位表解析度，必须是 2 的幂且 >= 2。取 2 的幂有两个理由：
-    //   · 2 的幂比值（16×、8×…）下 φ·L 恰好是整数 → 精确多相，无插值误差；
-    //   · 索引乘法可以退化成移位。
-    unsigned phases = 1024;
+    // 相位表解析度。★ **0 = 自动**（2026-10-19，S2；默认值）★
+    // 自动的规则：把 in/out 化成最简有理比 `M/L`（两者都近似整数时用 gcd 精确求），
+    //   相位只取 `{m/L}` 这 L 个值 ⇒ **`phases = L` 即精确多相、无插值误差**；
+    //   若 L 超过 `phases_cap`，退回 `phases_cap` + 相位间线性插值，并**自报相位误差**
+    //   （`DesignMetrics::exact_phases == false`）。
+    // ★ 为什么不再要求"2 的幂" ★：那条限制来自"索引乘法可退化为移位"的微优化，
+    //   而 S2 要求 `phases = L` —— L 常常不是 2 的幂（44.1k→48k 的 L = **160**）。
+    //   实测（本机 2026-10-19，8× 整数比、taps=160）：`phases=8` 与 `phases=1024` 的
+    //   **镜像抑制几乎相同**（−167.7 vs −168.0 dBc）⇒ 多出来的相位是**纯浪费**
+    //   （表长与设计时间差 128 倍），而频率指标只由 `taps_per_phase` 决定。
+    unsigned phases = 0;
+    // 自动模式下的相位数上限（防止 L 过大导致表长爆炸）。
+    unsigned phases_cap = 4096;
     // 每相抽头数（偶数）。总表长 = phases × taps_per_phase。
     // ★ 默认 160（2026-10-19，S1）：`taps_per_phase` 是**通带宽度 / 过渡带 / MAC 三者的唯一旋钮**
     // ——它越大，通带越宽、过渡带越窄、MAC 越大。原默认 32 与 160 dB 是**不可能的组合**：
@@ -149,8 +169,11 @@ class Resampler {
     unsigned channels_ = 0;
     std::size_t max_in_frames_ = 0;
     std::size_t taps_ = 0;   // = taps_per_phase
-    std::size_t half_ = 0;   // = taps_/2
+    std::size_t half_ = 0;   // = taps_/2（同时是**整数起算点**：见 latency 说明）
     std::size_t phases_ = 0;
+    bool exact_phases_ = false;   // phases_ 是否覆盖了整个相位栅格（L | phases_）
+    std::size_t ratio_l_ = 0;     // 最简有理比的分母（0 = 未能有理化）
+    std::size_t ratio_m_ = 0;     // 分子
     std::vector<double> prototype_;
     std::vector<double> rev_;
     DesignMetrics metrics_{};

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <hrp/channel_buffer.hpp>
+#include <hrp/analysis.hpp>
 #include <hrp/filter_design.hpp>
 #include <hrp/resampler.hpp>
 #include <hrp/thread_pool.hpp>
@@ -80,11 +81,16 @@ HRP_TEST(resampler_config_validation) {
     HRP_CHECK_EQ(make_config(44100.0, 705600.0).validate(&err), true);
 
     hrp::dsp::ResamplerConfig bad = make_config(44100.0, 705600.0);
-    bad.phases = 3;  // 非 2 的幂
-    HRP_CHECK_EQ(bad.validate(), false);
+      // ★ 有意更新的旧判据（S2，2026-10-19）★ 原要求"phases 必须是 >=2 的 2 的幂"；
+      // 那条限制来自"索引乘法可退化为移位"的微优化，而 S2 要求 phases = L ——
+      // L 常常不是 2 的幂（44.1k→48k 的 L = 160）。⇒ 非 2 的幂合法；0 = 自动；只有 1 非法。
+      HRP_CHECK_EQ(bad.validate(), true);   // 非 2 的幂：合法（S2 放宽）
     bad = make_config(44100.0, 705600.0);
     bad.phases = 0;
-    HRP_CHECK_EQ(bad.validate(), false);
+      HRP_CHECK_EQ(bad.validate(), true);   // 0 = 自动：合法
+      bad = make_config(44100.0, 705600.0);
+      bad.phases = 1;   // 太小：非法
+      HRP_CHECK_EQ(bad.validate(), false);
     bad = make_config(44100.0, 705600.0);
     bad.taps_per_phase = 15;  // 奇数
     HRP_CHECK_EQ(bad.validate(), false);
@@ -150,11 +156,16 @@ HRP_TEST(resampler_integer_ratio_matches_direct_polyphase) {
     HRP_CHECK_EQ(out.size() > 100, true);
 
     const std::vector<double>& proto = rs.prototype();
-    const std::size_t half = rs.config().taps_per_phase / 2;
     // 独立公式：y(p) = Σ_q c_k[q]·x[i−q]，c_k[q] = proto[q·L + k]
     double worst = 0.0;
     for (std::size_t n = 0; n < out.size(); ++n) {
-        const double p = static_cast<double>(half) + static_cast<double>(n) / 16.0;
+        // ★ 起算点必须是**整数** taps/2 ★（2026-10-19 实测）：
+      // 只有整数起算点才能让 φ 落在 {m/L} 栅格上 ⇒ 精确多相（a == 0）。
+      // 用 (taps − 1/P)/2 精确补偿原型中心虽然让冲激峰值精确落在理想位置，
+      // 但起算点非整数 ⇒ φ 不在栅格上 ⇒ 退化到插值路径。取舍见头文件的 latency 说明，
+      // 残余的 1/(2P) 输入样本延迟由 metrics().latency_fraction_input 自报。
+      const double p = static_cast<double>(rs.config().taps_per_phase / 2) +
+                       static_cast<double>(n) / 16.0;
         const double ip = std::floor(p);
         const double q = (p - ip) * static_cast<double>(phases);
         const auto k = static_cast<std::size_t>(q + 0.5);  // 应为整数
@@ -410,4 +421,151 @@ HRP_TEST(metrics_are_independent_of_phase_count) {
     // 表长当然随 phases 变（这条是"相位确实被用了"的反向确认）
     HRP_CHECK_EQ(m8.table_length, static_cast<std::size_t>(8) * 160);
     HRP_CHECK_EQ(m16.table_length, static_cast<std::size_t>(16) * 160);
+}
+
+// ---------------------------------------------------------------------------
+// S2 / S3 / D-5：相位数按比值取（精确多相）、相位插值误差必须可测
+// ---------------------------------------------------------------------------
+// 背景（设计记录 §3 S2/S3、计划 §2.6 D-5）：
+//   · `phases` 只决定**相位（时间）精度**，不改善频率指标；对整数比它更是纯浪费；
+//   · 非整数比下低相位数会走"相位间线性插值"，其误差**从未被实测过**（本轮补上）。
+
+HRP_TEST(auto_phases_resolves_to_l) {
+    // 自动（phases = 0）：取最简有理比的分母 L ⇒ 精确多相
+    {
+        hrp::dsp::ResamplerConfig c = make_config(44100.0, 705600.0);
+        c.phases = 0;
+        hrp::dsp::Resampler rs(c);
+        std::string err;
+        HRP_CHECK_EQ(rs.prepare(1, 1024, &err), true);
+        HRP_CHECK_EQ(rs.metrics().phases, static_cast<std::size_t>(16));   // 16× ⇒ L = 16
+        HRP_CHECK_EQ(rs.metrics().ratio_l, static_cast<std::size_t>(16));
+        HRP_CHECK_EQ(rs.metrics().ratio_m, static_cast<std::size_t>(1));
+        HRP_CHECK_EQ(rs.metrics().exact_phases, true);
+        // 表长从写死的 1024×160 = 163,840 降到 16×160 = 2,560（省 64 倍）
+        HRP_CHECK_EQ(rs.metrics().table_length, static_cast<std::size_t>(16) * 160);
+    }
+    {
+        // 非整数比 44.1k→48k：L = 160（**不是** 2 的幂 —— 这正是要拆掉那条限制的原因）
+        hrp::dsp::ResamplerConfig c = make_config(44100.0, 48000.0);
+        c.phases = 0;
+        hrp::dsp::Resampler rs(c);
+        std::string err;
+        HRP_CHECK_EQ(rs.prepare(1, 1024, &err), true);
+        HRP_CHECK_EQ(rs.metrics().phases, static_cast<std::size_t>(160));
+        HRP_CHECK_EQ(rs.metrics().ratio_l, static_cast<std::size_t>(160));
+        HRP_CHECK_EQ(rs.metrics().ratio_m, static_cast<std::size_t>(147));
+        HRP_CHECK_EQ(rs.metrics().exact_phases, true);
+    }
+    {
+        // 显式给 8（L=160 的约数 ⇒ 覆盖不了栅格）⇒ 必须自报"不精确"
+        hrp::dsp::ResamplerConfig c = make_config(44100.0, 48000.0);
+        c.phases = 8;
+        hrp::dsp::Resampler rs(c);
+        std::string err;
+        HRP_CHECK_EQ(rs.prepare(1, 1024, &err), true);
+        HRP_CHECK_EQ(rs.metrics().exact_phases, false);
+    }
+}
+
+HRP_TEST(auto_phases_keeps_metrics_and_shrinks_table) {
+    // S2 的判据：整数比下 `phases = L` 相对写死的 1024 **不许更差**，且表长显著更小。
+    hrp::dsp::ResamplerConfig auto_cfg = make_config(44100.0, 352800.0);
+    auto_cfg.phases = 0;
+    hrp::dsp::ResamplerConfig big_cfg = make_config(44100.0, 352800.0);
+    big_cfg.phases = 1024;
+    hrp::dsp::Resampler a(auto_cfg);
+    hrp::dsp::Resampler b(big_cfg);
+    std::string err;
+    HRP_CHECK_EQ(a.prepare(1, 1024, &err), true);
+    HRP_CHECK_EQ(b.prepare(1, 1024, &err), true);
+    const hrp::dsp::DesignMetrics& ma = a.metrics();
+    const hrp::dsp::DesignMetrics& mb = b.metrics();
+    // 输入域指标逐项相同（只由 taps 决定）
+    HRP_CHECK_EQ(std::abs(ma.pass_edge_hz - mb.pass_edge_hz) < 1e-9, true);
+    HRP_CHECK_EQ(std::abs(ma.transition_hz - mb.transition_hz) < 1e-9, true);
+    HRP_CHECK_EQ(std::abs(ma.achieved_stop_db - mb.achieved_stop_db) < 1e-9, true);
+    // 表长：128 倍
+    HRP_CHECK_EQ(ma.table_length * 128, mb.table_length);
+    // 两者都精确
+    HRP_CHECK_EQ(ma.exact_phases, true);
+    HRP_CHECK_EQ(mb.exact_phases, true);
+}
+
+HRP_TEST(phase_interpolation_error_is_large_for_noninteger_ratio) {
+    // ★ D-5 的"有牙"判据 ★（实测 2026-10-19）
+    // 非整数比 44100→48000：精确相位（phases = L = 160）与插值相位（phases = 8）的输出
+    // **必须显著不同** —— 实测 null 深度只有 **41.45 dB**（残余峰值 4.2e-3 / 幅度 0.5）。
+    // 也就是说：低相位数在非整数比下会把 SRC 的误差底钉在 **−41 dB** 量级，
+    // 远差于 16 位分辨率 ⇒ "非整数比必须走高相数或分级路线"这条结论是可测的。
+    const double in_rate = 44100.0, out_rate = 48000.0;
+    const std::size_t n_in = 44100;
+    std::vector<double> in(n_in);
+    for (std::size_t i = 0; i < n_in; ++i) {
+        in[i] = 0.5 * std::sin(2.0 * kPi * 1000.0 * static_cast<double>(i) / in_rate);
+    }
+    auto run = [&](unsigned phases) {
+        hrp::dsp::ResamplerConfig c = make_config(in_rate, out_rate);
+        c.phases = phases;
+        hrp::dsp::Resampler rs(c);
+        std::string err;
+        if (!rs.prepare(1, n_in, &err)) { return std::vector<double>{}; }
+        hrp::dsp::ChannelBuffer ib(1, n_in), ob(1, rs.required_out_capacity(n_in));
+        for (std::size_t i = 0; i < n_in; ++i) { ib.channel(0)[i] = in[i]; }
+        const std::size_t got = rs.process(ib, n_in, ob, ob.capacity());
+        std::vector<double> out(got);
+        for (std::size_t i = 0; i < got; ++i) { out[i] = ob.channel(0)[i]; }
+        return out;
+    };
+    const std::vector<double> exact = run(160);   // = L ⇒ 精确
+    const std::vector<double> coarse = run(8);    // 走插值
+    HRP_CHECK_EQ(exact.empty(), false);
+    HRP_CHECK_EQ(coarse.empty(), false);
+    const std::size_t skip = 2000;
+    const std::size_t n = std::min(exact.size(), coarse.size()) - skip;
+    const hrp::dsp::Residual r = hrp::dsp::compare(exact.data() + skip, coarse.data() + skip, n);
+    // 误差必须"显著"：null 深度远差于 100 dB（实测 41.45 dB）
+    HRP_CHECK_EQ(r.null_depth_db() < 100.0, true);
+    HRP_CHECK_EQ(r.max_abs > 1e-3, true);
+}
+
+HRP_TEST(resampler_reports_fractional_latency) {
+    // ★ 对齐契约的判据（2026-10-19 实测）★
+    // 起算点必须是**整数**（否则破坏精确多相），于是留下 1/(2P) 输入样本的常数分数延迟。
+    // 这条判据同时钉住"自报值与真实冲激响应一致"。
+    for (unsigned phases : {8u, 16u, 1024u}) {
+        hrp::dsp::ResamplerConfig c = make_config(44100.0, 352800.0);
+        c.phases = phases;
+        hrp::dsp::Resampler rs(c);
+        std::string err;
+        const std::size_t n_in = 2000;
+        HRP_CHECK_EQ(rs.prepare(1, n_in, &err), true);
+        std::vector<double> in(n_in, 0.0);
+        const std::size_t imp_at = 100;
+        in[imp_at] = 1.0;
+        hrp::dsp::ChannelBuffer ib(1, n_in), ob(1, rs.required_out_capacity(n_in));
+        for (std::size_t i = 0; i < n_in; ++i) { ib.channel(0)[i] = in[i]; }
+        const std::size_t got = rs.process(ib, n_in, ob, ob.capacity());
+        std::vector<double> out(got);
+        for (std::size_t i = 0; i < got; ++i) { out[i] = ob.channel(0)[i]; }
+        // 抛物线插值求分数峰值位置
+        std::size_t pk = 0;
+        double pv = 0.0;
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            if (std::abs(out[i]) > std::abs(pv)) { pv = out[i]; pk = i; }
+        }
+        HRP_CHECK_EQ(pk >= 1 && pk + 1 < out.size(), true);
+        const double y0 = out[pk - 1], y1 = out[pk], y2 = out[pk + 1];
+        const double denom = (y0 - 2.0 * y1 + y2);
+        const double frac = (std::abs(denom) > 1e-18) ? (0.5 * (y0 - y2) / denom) : 0.0;
+        const double peak_pos = static_cast<double>(pk) + frac;
+        const double ideal = static_cast<double>(imp_at) * 8.0;
+        // ① 峰值必须落在理想位置的 ±0.5 输出样本内（这是我们能给的保证）
+        HRP_CHECK_EQ(std::abs(peak_pos - ideal) <= 0.5 + 1e-6, true);
+        // ② 实测偏移（换算成输入样本）必须与自报的分数延迟一致
+        const double measured_input = (ideal - peak_pos) / 8.0;
+        const double reported = rs.metrics().latency_fraction_input;
+        HRP_CHECK_EQ(std::abs(measured_input - reported) < 0.02, true);
+        HRP_CHECK_EQ(std::abs(reported - 0.5 / static_cast<double>(phases)) < 1e-12, true);
+    }
 }

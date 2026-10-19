@@ -1,6 +1,8 @@
 #include <hrp/resampler.hpp>
 #include <string>
 #include <cstdio>
+#include <cstdint>
+#include <numeric>
 
 #include <algorithm>
 #include <cmath>
@@ -10,6 +12,27 @@
 #include <hrp/thread_pool.hpp>
 
 namespace hrp::dsp {
+
+namespace {
+// 把 in/out 化成最简有理比 M/L（要求两者都近似整数）。失败返回 false。
+// 为什么要它：多相插值的相位只取 `{m/L}` 这 L 个值 ⇒ `phases = L` 即**精确多相**。
+bool rational_ratio(double in_rate, double out_rate, std::uint64_t* m, std::uint64_t* l) {
+    if (!(in_rate > 0.0) || !(out_rate > 0.0)) { return false; }
+    const double ri = std::round(in_rate);
+    const double ro = std::round(out_rate);
+    if (std::abs(ri - in_rate) > 1e-6 * in_rate || std::abs(ro - out_rate) > 1e-6 * out_rate) {
+        return false;
+    }
+    const auto a = static_cast<std::uint64_t>(ri);
+    const auto b = static_cast<std::uint64_t>(ro);
+    if (a == 0 || b == 0) { return false; }
+    const std::uint64_t g = std::gcd(a, b);
+    // r = in/out = a/b = M/L（约分后）：L = b/g、M = a/g
+    *m = a / g;
+    *l = b / g;
+    return true;
+}
+}  // namespace
 
 bool ResamplerConfig::validate(std::string* error) const {
     auto fail = [error](const char* msg) {
@@ -21,8 +44,11 @@ bool ResamplerConfig::validate(std::string* error) const {
     if (!(in_rate > 0.0) || !(out_rate > 0.0)) {
         return fail("采样率必须为正");
     }
-    if (phases < 2 || (phases & (phases - 1)) != 0) {
-        return fail("phases 必须是 >=2 的 2 的幂");
+    if (phases != 0 && phases < 2) {
+        return fail("phases 必须为 0（自动）或 >= 2");
+    }
+    if (phases_cap < 2) {
+        return fail("phases_cap 必须 >= 2");
     }
     if (taps_per_phase < 4 || taps_per_phase % 2 != 0) {
         return fail("taps_per_phase 必须是 >=4 的偶数");
@@ -44,9 +70,30 @@ Resampler::Resampler(ResamplerConfig config) : config_(config) {
         // 非法配置：留成"空"对象，prepare 会明确失败，而不是带着坏系数跑
         return;
     }
-    phases_ = config_.phases;
+    // ---- S2：解析相位数（0 = 自动，按最简有理比取 L）----
+    {
+        std::uint64_t rm = 0, rl = 0;
+        if (rational_ratio(config_.in_rate, config_.out_rate, &rm, &rl)) {
+            ratio_m_ = static_cast<std::size_t>(rm);
+            ratio_l_ = static_cast<std::size_t>(rl);
+        }
+        if (config_.phases == 0) {
+            // 自动：L 能装下就用 L（精确多相）；装不下退回 cap + 插值
+            phases_ = (ratio_l_ != 0 && ratio_l_ <= config_.phases_cap)
+                          ? static_cast<unsigned>(ratio_l_)
+                          : config_.phases_cap;
+        } else {
+            phases_ = config_.phases;
+        }
+        // 精确多相 ⟺ 相位栅格能覆盖全部输出位置 ⟺ L | phases
+        exact_phases_ = (ratio_l_ != 0) && (phases_ % ratio_l_ == 0);
+    }
     taps_ = config_.taps_per_phase;
     half_ = taps_ / 2;
+    // 起算点必须是**整数** `taps_/2`：只有整数起算点才能让 φ 落在 {m/L} 栅格上 ⇒ 精确多相。
+    // （试过用 (taps − 1/P)/2 去精确补偿原型中心：冲激峰值确实精确落在理想位置，
+    //  但起算点变成非整数 ⇒ φ 不再落在栅格上 ⇒ **精确多相被破坏**、退化到插值路径。
+    //  两者的冲突与取舍见头文件的 latency 说明；残余的分数延迟改为**如实自报**。）
 
     // 原型低通的截止要按**较窄的那一侧**取：
     //   · 升采样：输入奈奎斯特（0.5，输入域）
@@ -110,6 +157,17 @@ Resampler::Resampler(ResamplerConfig config) : config_(config) {
         metrics_.pass_edge_hz = metrics_.pass_edge * config_.in_rate;  // ★ 人看的那个数
         metrics_.group_delay_input = static_cast<double>(half_);
         metrics_.mac_per_output = static_cast<double>(taps_);
+        // ★ 残余分数延迟（如实自报）★
+        // 原型的线性相位中心在 (P·taps − 1)/2，折算到相位 q 域是 (taps − 1/P)/2 − p/P；
+        // 而"零延迟"要求读位置补偿它，起算点却必须是整数 ⇒ 只能取最近的整数 `taps/2`，
+        // 于是留下 **1/(2P) 输入样本**的分数延迟（P=8 时 = 0.0625 样本 = 1.4 µs @44.1k）。
+        // 它是**常数延迟**（不是失真），但按不变量 3 必须报出来。
+        metrics_.latency_fraction_input = 0.5 / static_cast<double>(phases_);
+        metrics_.latency_fraction_us =
+            metrics_.latency_fraction_input / config_.in_rate * 1e6;
+        metrics_.exact_phases = exact_phases_;
+        metrics_.ratio_l = ratio_l_;
+        metrics_.ratio_m = ratio_m_;
     }
 }
 
