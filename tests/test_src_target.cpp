@@ -55,6 +55,8 @@ HRP_TEST(src_tier_parsing) {
     HRP_CHECK_EQ(t == SrcTier::X2, true);
     HRP_CHECK_EQ(hrp::io::parse_src_tier("8x", &t), true);
     HRP_CHECK_EQ(t == SrcTier::X8, true);
+    HRP_CHECK_EQ(hrp::io::parse_src_tier("16x", &t), true);   // 16×（本版放出来的开关）
+    HRP_CHECK_EQ(t == SrcTier::X16, true);
     HRP_CHECK_EQ(hrp::io::parse_src_tier("Auto", &t), true);
     HRP_CHECK_EQ(t == SrcTier::Auto, true);
     HRP_CHECK_EQ(hrp::io::parse_src_tier("bogus", &t), false);   // 非法值必须被拒
@@ -181,4 +183,23 @@ HRP_TEST(src_explicit_tier_notes_reduced_valid_bits) {
     HRP_CHECK_EQ(t24.ok, true);
     HRP_CHECK_EQ(t24.bits, 24u);
     HRP_CHECK_EQ(t24.degraded, true);
+}
+
+HRP_TEST(src_explicit_16x_tier) {
+    // ★ 16× 档（2026-10-19 放出来的开关）★ 计划 §2.1 的档位表本来就有这一行
+    // （705.6k / 768k、phases = 16、系数 2,560），当初标"默认不提供"；
+    // 现在把开关放出来：**设备支持就升，不支持就按显式档的规矩明确失败**（不悄悄换档）。
+    std::vector<ExclusiveFormat> caps{fmt(705600, 32, 0), fmt(44100, 32, 0)};
+    const SrcTarget t16 = hrp::io::choose_src_target(caps, 44100, SrcTier::X16);
+    HRP_CHECK_EQ(t16.ok, true);
+    HRP_CHECK_EQ(t16.rate, 705600u);          // 44.1k × 16
+    HRP_CHECK_EQ(t16.ratio_l, 16u);
+    HRP_CHECK_EQ(t16.ratio_m, 1u);
+    HRP_CHECK_EQ(t16.integer_multiple, true);
+    HRP_CHECK_EQ(t16.valid_bits, 32u);
+    // 本机设备上限是 384k ⇒ 16× 的目标率不被支持 ⇒ **明确失败**（这正是"不悄悄换档"）
+    const SrcTarget bad = hrp::io::choose_src_target(measured_device(), 44100, SrcTier::X16);
+    HRP_CHECK_EQ(bad.ok, false);
+    HRP_CHECK_EQ(bad.error.find("705600") != std::string::npos, true);
+    HRP_CHECK_EQ(bad.error.find("不悄悄换档") != std::string::npos, true);
 }

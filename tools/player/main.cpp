@@ -63,6 +63,11 @@ BOOL WINAPI console_ctrl_handler(DWORD type) {
     return FALSE;
 }
 
+// SRC 的每相抽头数默认值（M3 的推荐档，见 计划 §2.1）。**一处定义**：
+// `--taps-per-phase` 的默认值、缓冲检查、SRC 配置都从它取。
+// 它是"通带宽度 / 过渡带 / MAC"三者的**唯一**旋钮；`prepare()` 会按 S1 校验并自报实测指标。
+constexpr std::size_t kSrcTaps = 160;
+
 struct Options {
     std::string path;
     std::string device_id;    // WASAPI 端点
@@ -85,6 +90,9 @@ struct Options {
     // 不变量 1 是"零处理…除用户选择的升频"，用户口径是"关闭即旁通、不指定即旁通"。
     // `auto` = 在「32 位容器 / ≤384 kHz」内取设备接受的最高规格（显式选择）。
     hrp::io::SrcTier src_tier = hrp::io::SrcTier::Off;
+    // ★ SRC 每相抽头数（2026-10-19 用户口径：文档里有这个参数，实际还没做 ⇒ 现在做出来）★
+    // 它是"通带宽度 / 过渡带 / MAC"三者的**唯一**旋钮（计划 §2.1）。范围 128–512 的偶数。
+    unsigned taps_per_phase = static_cast<unsigned>(kSrcTaps);
 };
 
 // 提交轨迹（诊断用）：固定数组，实时路径里不分配。
@@ -113,7 +121,9 @@ void usage() {
         "  --report <路径>      写一份 **ASCII 键值** 的机器可读报告（判据脚本用）\n"
         "                       （播放进度**不打印**：库里保留 on_progress 钩子，留给 GUI 订阅）\n"
         "  --stall-ms <n>       看门狗：多久没有进展就判定卡住（默认 5000；0 = 关闭）\n"
-        "  --src <档>            SRC 升频档位：off（默认，= 直通/真旁通）| 2x | 4x | 8x | auto\n"
+        "  --src <档>            SRC 升频档位：off（默认，= 直通/真旁通）| 2x | 4x | 8x | 16x | auto\n"
+        "  --taps-per-phase <n>  SRC 每相抽头数（默认 160；范围 128-512 的偶数）——\n"
+        "                        它是「通带宽度 / 过渡带 / MAC」三者的**唯一**旋钮\n"
         "                       auto = 在「32 位容器 / ≤384 kHz」内取设备接受的最高规格\n"
         "  --device-timeout-ms <n>  碰设备的操作（枚举/探测/协商/打开/ASIO 初始化）上限\n"
         "                       默认 5000；超时即明确失败并立刻退出（释放独占端点）；0 = 不设上限\n"
@@ -660,9 +670,6 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
 
 }  // namespace
 
-// SRC 的每相抽头数（M3 的推荐档，见 计划 §2.1）。**一处定义**，缓冲检查与 SRC 配置共用。
-constexpr std::size_t kSrcTaps = 160;
-
 int main(int argc, char** argv) {
     // ★ stdout 关缓冲 ★：管道/重定向下默认是块缓冲，进程被中断会把输出整段丢掉
     // （实测教训：一次 163 秒的 ASIO 播放被中断后，控制台上只剩一行"=== 播放（ASIO）==="）。
@@ -733,10 +740,21 @@ int main(int argc, char** argv) {
         } else if (a == "--stall-ms") {
             opt.stall_ms =
                 static_cast<unsigned>(std::strtoul(next(i, "--stall-ms").c_str(), nullptr, 10));
+        } else if (a == "--taps-per-phase") {
+            const std::string v = next(i, "--taps-per-phase");
+            const unsigned n = static_cast<unsigned>(std::strtoul(v.c_str(), nullptr, 10));
+            if (n < 128 || n > 512 || (n % 2) != 0) {
+                std::fprintf(stderr,
+                             "  --taps-per-phase 只接受 128..512 的偶数（收到：%s）——\n"
+                             "  它是通带宽度/过渡带/MAC 的唯一旋钮；太小会让通带被砍（S1 会拒绝）\n",
+                             v.c_str());
+                return 2;
+            }
+            opt.taps_per_phase = n;
         } else if (a == "--src") {
             const std::string v = next(i, "--src");
             if (!hrp::io::parse_src_tier(v, &opt.src_tier)) {
-                std::fprintf(stderr, "  --src 只接受 off|2x|4x|8x|auto（收到：%s）\n", v.c_str());
+                std::fprintf(stderr, "  --src 只接受 off|2x|4x|8x|16x|auto（收到：%s）\n", v.c_str());
                 return 2;
             }
         } else if (a == "--device-timeout-ms") {
@@ -883,7 +901,7 @@ int main(int argc, char** argv) {
     // 请求的缓冲（0 = 默认 40 ms）不足以覆盖"前瞻 ×2 + 10 ms 余量"时，**自动增大并自报**。
     unsigned buffer_ms = opt.buffer_ms;
     if (src_active) {
-        const double lookahead_ms = static_cast<double>(kSrcTaps) /
+        const double lookahead_ms = static_cast<double>(opt.taps_per_phase) /
                                     static_cast<double>(src.rate()) * 1000.0;
         const double need_ms = lookahead_ms * 2.0 + 10.0;
         const double have_ms = (buffer_ms == 0) ? 40.0 : static_cast<double>(buffer_ms);
@@ -975,7 +993,7 @@ int main(int argc, char** argv) {
         hrp::dsp::ResamplerConfig scfg;
         scfg.in_rate = static_cast<double>(src.rate());
         scfg.out_rate = static_cast<double>(chosen.sample_rate);
-        scfg.taps_per_phase = kSrcTaps;
+        scfg.taps_per_phase = opt.taps_per_phase;
         scfg.attenuation_db = 160.0;
         scfg.phases = 0;   // 自动：按最简有理比取 L（S2）
         std::string serr;

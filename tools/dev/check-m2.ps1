@@ -113,19 +113,73 @@ function ExpectNonEmpty([hashtable]$rep, [string]$key) {
 }
 function Wav-Data([string]$path) {
     $raw = [System.IO.File]::ReadAllBytes($path)
-    $pos = 12; $data = $null; $bits = 0
+    $pos = 12; $data = $null; $bits = 0; $channels = 0
     while ($pos + 8 -le $raw.Length) {
         $cid = [System.Text.Encoding]::ASCII.GetString($raw, $pos, 4)
         $ln = [BitConverter]::ToUInt32($raw, $pos + 4)
-        if ($cid -eq 'fmt ') { $bits = [BitConverter]::ToUInt16($raw, $pos + 8 + 14) }
+        if ($cid -eq 'fmt ') {
+            $channels = [BitConverter]::ToUInt16($raw, $pos + 8 + 2)
+            $bits = [BitConverter]::ToUInt16($raw, $pos + 8 + 14)
+        }
         elseif ($cid -eq 'data') { $data = New-Object byte[] $ln; [Array]::Copy($raw, $pos + 8, $data, 0, $ln) }
         $pos += 8 + $ln + ($ln -band 1)
     }
-    return @{ Data = $data; Bits = $bits }
+    return @{ Data = $data; Bits = $bits; Channels = $channels }
+}
+
+# 把源 PCM 按"**左对齐进容器**"映射成期望的设备字节流（本项目 pcm_format 的规则：
+# 有效位 < 容器位宽时左对齐、低位恒 0）。小端 ⇒ 低字节在前，所以左对齐 = 样本字节整体后移。
+# 返回 $null 表示该组合本脚本不建模（调用方必须**跳过并说明**，不能直接判 FAIL）。
+function Expand-ToContainer([byte[]]$src, [int]$srcBits, [int]$contBits, [int]$channels,
+                            [int]$maxFrames) {
+    if ($srcBits -le 0 -or $contBits -le 0 -or $channels -le 0) { return $null }
+    $srcBytes = [int]($srcBits / 8); $contBytes = [int]($contBits / 8)
+    if ($contBits -lt $srcBits) { return $null }     # 降位深：脚本不建模
+    $frameBytes = $srcBytes * $channels
+    if ($frameBytes -le 0) { return $null }
+    $frames = [int]($src.Length / $frameBytes)
+    # 源通常是整曲，而播放被 --seconds 限时 ⇒ 只展开实际播过的那一段
+    if ($maxFrames -gt 0 -and $maxFrames -lt $frames) { $frames = $maxFrames }
+    $out = New-Object byte[] ($frames * $contBytes * $channels)
+    $shift = $contBytes - $srcBytes
+    for ($f = 0; $f -lt $frames; $f++) {
+        for ($c = 0; $c -lt $channels; $c++) {
+            $si = ($f * $channels + $c) * $srcBytes
+            $di = ($f * $channels + $c) * $contBytes
+            for ($b = 0; $b -lt $srcBytes; $b++) { $out[$di + $shift + $b] = $src[$si + $b] }
+        }
+    }
+    return ,$out
+}
+
+# 比较转储与"按容器展开后的源"：全同且长度一致 ⇒ PASS；否则报首个差异或长度不符。
+# 严格比较：expected 只包含"实际播过的那些帧"（调用方已按 source_produced 截断），
+# 所以这里要求 dump 的**前 expected.Length 字节逐字节相同**；dump 多出来的部分是最后一块
+# 用静音补齐到设备缓冲（**必须说明**，不是静默）。
+function Compare-Dump([byte[]]$dump, [byte[]]$expected, [string]$label, [int]$frameBytes) {
+    if ($null -eq $expected) {
+        Say ("       note: $label => this script does not model this width combination; byte comparison skipped")
+        return
+    }
+    if ($dump.Length -lt $expected.Length) {
+        Fail ("{0}: dump is shorter than expected ({1:N0} < {2:N0} bytes)" -f $label, $dump.Length, $expected.Length)
+        return
+    }
+    $bad = -1
+    for ($i = 0; $i -lt $expected.Length; $i++) {
+        if ($dump[$i] -ne $expected[$i]) { $bad = $i; break }
+    }
+    if ($bad -ge 0) { Fail ("first difference at byte offset {0} ({1})" -f $bad, $label); return }
+    $frames = 0
+    if ($frameBytes -gt 0) { $frames = [int]($expected.Length / $frameBytes) }
+    if ($dump.Length -gt $expected.Length -and $frameBytes -gt 0) {
+        Say ("       note: dump has {0:N0} extra frame(s) of silence padding (device-buffer alignment)" -f (($dump.Length - $expected.Length) / $frameBytes))
+    }
+    Pass ("{0}: first {1:N0} frames ({2:N0} bytes) identical" -f $label, $frames, $expected.Length)
 }
 
 # decode the source once (for the byte comparisons)
-$srcData = $null; $srcBits = 0
+$srcData = $null; $srcBits = 0; $srcCh = 0
 if ($byteCompare) {
     $wav = Join-Path $workAbs "source_decoded.wav"
     Remove-Item -LiteralPath $wav -ErrorAction SilentlyContinue
@@ -135,8 +189,8 @@ if ($byteCompare) {
         exit 2
     }
     $w = Wav-Data $wav
-    $srcData = $w.Data; $srcBits = $w.Bits
-    Say ("decoded: {0} bits, data {1:N0} bytes" -f $srcBits, $srcData.Length)
+    $srcData = $w.Data; $srcBits = $w.Bits; $srcCh = $w.Channels
+    Say ("decoded: {0} bits, {1} ch, data {2:N0} bytes" -f $srcBits, $srcCh, $srcData.Length)
 }
 
 function Invoke-Play([string]$extra, [string]$tag) {
@@ -172,11 +226,18 @@ if (Test-Path -LiteralPath $r1.Dump) {
     $d1 = [System.IO.File]::ReadAllBytes($r1.Dump)
     Say ("       dump {0:N0} bytes" -f $d1.Length)
     if ($byteCompare) {
-        $n = [Math]::Min($d1.Length, $srcData.Length)
-        $bad = -1
-        for ($i = 0; $i -lt $n; $i++) { if ($d1[$i] -ne $srcData[$i]) { $bad = $i; break } }
-        if ($bad -lt 0) { Pass ("dump == decoded source PCM, first {0:N0} bytes identical" -f $n) }
-        else { Fail "first difference at byte offset $bad" }
+        # ★ 用"左对齐进容器"的通用模型 ★ 原来这里是**逐字节直比**，只对"源位宽 == 容器位宽"成立：
+        # 实测（2026-10-19）真 96/24 素材在这一步报 "first difference at byte offset 420"，
+        # 而独立比对 1,536,000 字节**全同** ⇒ 那是**脚本建模的错**，不是产品的错。
+        $contBits = 0
+        if ($r1.Report.ContainsKey('negotiated_bits')) { $contBits = [int]$r1.Report['negotiated_bits'] }
+        $contBytes1 = [int]($contBits / 8)
+        $frameBytes1 = $contBytes1 * $srcCh
+        # 实际播过的帧数：报告里的 source_produced（本脚本用于 M2 路径，无 SRC ⇒ 输出帧数 == 源帧数）
+        $wantFrames1 = 0
+        if ($r1.Report.ContainsKey('source_produced')) { $wantFrames1 = [int]$r1.Report['source_produced'] }
+        $exp1 = Expand-ToContainer $srcData $srcBits $contBits $srcCh $wantFrames1
+        Compare-Dump $d1 $exp1 ("source {0} bits -> container {1} bits" -f $srcBits, $contBits) $frameBytes1
     }
 } else { Fail "no dump produced" }
 
@@ -227,25 +288,15 @@ if (Test-Path -LiteralPath $r2.Dump) {
         if ($r2.Report.ContainsKey('channels')) { $ch = [int]$r2.Report['channels'] }
         if ($bytesPer -eq 0) {
             Say ("       note: sample_type $stype not modelled here => byte comparison skipped")
-        } elseif ($srcBits -ne 16 -or $bytesPer -ne 4) {
-            Say "       note: source $srcBits bits, device $bytesPer bytes/sample => this script only models 16-bit source -> 32-bit container; skipped"
         } else {
-            # 16-bit source left-aligned into a 32-bit container: expect v16 * 65536.
-            # NOTE: do NOT use PowerShell's -shl here -- its shift width follows the
-            # operand type: [int16](-1) -shl 16 == 0, not -65536 (measured 2026-10-18),
-            # which produced a false failure at frame 2956.
-            $frames = [Math]::Min([int]($srcData.Length / (2 * $ch)), [int]($d2.Length / (4 * $ch)))
-            $bad = -1
-            for ($f = 0; $f -lt $frames -and $bad -lt 0; $f++) {
-                for ($c = 0; $c -lt $ch; $c++) {
-                    $v16 = [BitConverter]::ToInt16($srcData, ($f * $ch + $c) * 2)
-                    $got = [BitConverter]::ToInt32($d2, ($f * $ch + $c) * 4)
-                    $want = [int32]([int64]$v16 * 65536)
-                    if ($got -ne $want) { $bad = $f; break }
-                }
-            }
-            if ($bad -lt 0) { Pass ("dump matches source for the first {0:N0} frames (v16 << 16)" -f $frames) }
-            else { Fail "first mismatch at frame $bad" }
+            # ★ 与 check 1 同一个通用模型 ★（原来"只建模 16 位源 → 32 位容器，其他一律跳过"
+            #   ⇒ 24/96 素材在 ASIO 侧**根本没有字节判据**。现在 16→16/24/32、24→24/32、32→32 都真比。）
+            $contBits = $bytesPer * 8
+            $frameBytes2 = $bytesPer * $ch
+            $wantFrames2 = 0
+            if ($r2.Report.ContainsKey('frames_from_source')) { $wantFrames2 = [int]$r2.Report['frames_from_source'] }
+            $exp2 = Expand-ToContainer $srcData $srcBits $contBits $ch $wantFrames2
+            Compare-Dump $d2 $exp2 ("ASIO: source {0} bits -> sample_type {1} ({2} bytes/sample)" -f $srcBits, $stype, $bytesPer) $frameBytes2
         }
     }
 } else { Fail "no dump produced" }

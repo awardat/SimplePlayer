@@ -38,11 +38,16 @@ enum class SrcTier {
     X2,    // 2×
     X4,    // 4×
     X8,    // 8×
+    // ★ 16×（2026-10-19 用户口径："技术上做了就放出来"）★
+    // 计划 §2.1 的档位表本来就有这一行（705.6k / 768k，`phases = 16`，系数 2,560），
+    // 当初标"默认不提供"是因为它超出"最高 384k"的目标；现在**把开关放出来**：
+    // 设备支持就升，不支持就按显式档的规矩**明确失败**（不悄悄换档）。
+    X16,   // 16×
     Auto,  // 整数倍优先 → 否则最高可用率；容器自动降级（都自报）
 };
 
 [[nodiscard]] const char* src_tier_name(SrcTier t) noexcept;
-// 接受 "off"/"none"、"2x"、"4x"、"8x"、"auto"。大小写不敏感。失败返回 false（调用方报用法错误）。
+// 接受 "off"/"none"、"2x"、"4x"、"8x"、"16x"、"auto"。大小写不敏感。失败返回 false（调用方报用法错误）。
 [[nodiscard]] bool parse_src_tier(const std::string& text, SrcTier* out) noexcept;
 
 // ---- 选择结果 ----

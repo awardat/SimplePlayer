@@ -15,6 +15,7 @@ const char* src_tier_name(SrcTier t) noexcept {
         case SrcTier::X2: return "2×";
         case SrcTier::X4: return "4×";
         case SrcTier::X8: return "8×";
+        case SrcTier::X16: return "16×";
         case SrcTier::Auto: return "自动（整数倍优先；容器可降级）";
     }
     return "未知";
@@ -30,6 +31,7 @@ bool parse_src_tier(const std::string& text, SrcTier* out) noexcept {
     if (s == "2x") { *out = SrcTier::X2; return true; }
     if (s == "4x") { *out = SrcTier::X4; return true; }
     if (s == "8x") { *out = SrcTier::X8; return true; }
+    if (s == "16x") { *out = SrcTier::X16; return true; }
     if (s == "auto") { *out = SrcTier::Auto; return true; }
     return false;
 }
@@ -185,7 +187,10 @@ SrcTarget choose_src_target(const std::vector<ExclusiveFormat>& supported, unsig
         }
     } else {
         // 显式档：**采样率**必须被支持（不悄悄换档）；**容器**可降级（并自报）
-        const unsigned mult = (tier == SrcTier::X2) ? 2u : (tier == SrcTier::X4 ? 4u : 8u);
+        const unsigned mult = (tier == SrcTier::X2)   ? 2u
+                              : (tier == SrcTier::X4) ? 4u
+                              : (tier == SrcTier::X8) ? 8u
+                                                      : 16u;
         rate = source_rate * mult;
         if (!rate_usable(supported, rate)) {
             char buf[320] = {};
