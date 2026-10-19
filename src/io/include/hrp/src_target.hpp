@@ -74,4 +74,17 @@ struct SrcTarget {
                                          unsigned source_rate, SrcTier tier,
                                          unsigned max_rate = 384000);
 
+// ★ ASIO 路径：**只支持显式档**（2026-10-19 用户口径）★
+//   "之前提到的 ASIO 无法实现 src auto，作为功能保留；ASIO 只用手动，不为这个功能扩大开发。"
+// ⇒ 本函数把这条策略收在**一处**（可判据）：
+//   · 显式档（2×/4×/8×/16×）：目标率 = 源率 × 倍数，**直接交给驱动**；
+//     驱动不接受就在 `start()` 之后**读回**时明确失败（ASIO 没有 WASAPI 那种能力枚举，
+//     所以"能不能升"只能在设置之后才知道 —— 这不是我们扩大开发的理由）。
+//   · `Off`：返回 false（调用方按"不升频"处理）。
+//   · `Auto`：**返回 false** —— ASIO 不支持 auto，**作为保留项**，调用方据此明确失败
+//     （绝不静默退化成某个显式档）。
+// 溢出（源率 × 倍数超过 unsigned）同样返回 false。
+[[nodiscard]] bool src_manual_target_rate(unsigned source_rate, SrcTier tier,
+                                          unsigned* out_rate) noexcept;
+
 }  // namespace hrp::io

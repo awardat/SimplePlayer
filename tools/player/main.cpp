@@ -505,29 +505,113 @@ int do_list(const Options& opt) {
 // ASIO 播放
 // ---------------------------------------------------------------------------
 int run_asio(StagedSource& src, const Options& opt, Report& rep) {
-    // ★ SRC 在 ASIO 侧尚未接线 ★ —— 明确失败，**不留静默空转**（"已启用但没生效"是缺陷）。
-    // 原因：ASIO 的目标率要问驱动（canSampleRate/getSampleRate），与 WASAPI 的能力探测不是一条路。
-    if (opt.src_tier != hrp::io::SrcTier::Off) {
-        const char* msg =
-            "ASIO 路径的 --src 尚未接线（WASAPI 已可用）。"
-            "为避免\"已启用但没生效\"，这里明确失败而不是忽略该开关。";
-        std::fprintf(stderr, "  %s\n", msg);
-        rep.put("error", msg);
-        return 1;
-    }
     const unsigned channels = src.channels();
     const unsigned rate = src.rate();
+
+    // ---- SRC（ASIO 路径：**只支持显式档**）----
+    // ★ 用户口径（2026-10-19）★："之前提到的 ASIO 无法实现 src auto，作为功能保留；
+    //   ASIO 只用手动，不为这个功能扩大开发。"
+    // ⇒ 显式档（2×/4×/8×/16×）在这里接起来：目标率 = 源率 × 倍数，直接交给驱动；
+    //   驱动不接受就在 `start()` 之后**读回**时明确失败（ASIO 没有 WASAPI 那种能力枚举，
+    //   所以"能不能升"只能在设置之后才知道 —— 这不是扩大开发的理由）。
+    // ⇒ `auto` 在 ASIO 上**明确失败**（绝不静默退化成某个显式档）。
+    const bool src_auto = (opt.src_tier == hrp::io::SrcTier::Auto);
+    unsigned src_target_rate = 0;
+    const bool src_on = hrp::io::src_manual_target_rate(rate, opt.src_tier, &src_target_rate);
+    if (src_auto) {
+        const char* msg =
+            "ASIO 路径不支持 --src auto（驱动支持的采样率不可枚举，与 WASAPI 的能力探测不是一条路）。"
+            "auto 在 ASIO 上**作为保留项**，不为它扩大开发 ⇒ 这里明确失败。"
+            "请用显式档：--src 2x / 4x / 8x / 16x。";
+        std::fprintf(stderr, "  %s\n", msg);
+        rep.put("error", msg);
+        rep.put("src_tier", hrp::io::src_tier_name(opt.src_tier));
+        rep.put_b("src_enabled", false);
+        return 1;
+    }
+    hrp::dsp::SrcStream sstream;
+    if (src_on) {
+        hrp::dsp::ResamplerConfig scfg;
+        scfg.in_rate = static_cast<double>(rate);
+        scfg.out_rate = static_cast<double>(src_target_rate);
+        scfg.taps_per_phase = opt.taps_per_phase;
+        scfg.attenuation_db = 160.0;
+        scfg.phases = 0;   // 自动：按最简有理比取 L（S2）
+        std::string serr;
+        if (!sstream.prepare(scfg, channels, 8192, &serr)) {
+            std::fprintf(stderr, "  SRC 准备失败：%s\n", serr.c_str());
+            rep.put("error", serr);
+            return 1;
+        }
+        const hrp::dsp::DesignMetrics& m = sstream.metrics();
+        std::printf("SRC 档位  : %s（ASIO 路径**只用手动档**）\n",
+                    hrp::io::src_tier_name(opt.src_tier));
+        std::printf("SRC 目标  : %u Hz（比值 %zu/%zu）\n", src_target_rate, m.ratio_l, m.ratio_m);
+        std::printf("SRC 设计  : %zu 相 × %zu 抽头（表长 %zu）%s\n", m.phases, m.taps_per_phase,
+                    m.table_length,
+                    m.exact_phases ? "，精确多相（无插值误差）" : "，**相位插值**（有量化误差）");
+        std::printf("SRC 指标  : 通带 %.0f Hz / 过渡带 %.0f Hz / 阻带 %.2f dB（请求 %.0f）\n",
+                    m.pass_edge_hz, m.transition_hz, m.achieved_stop_db, m.attenuation_db);
+        rep.put_b("src_enabled", true);
+        rep.put("src_tier", hrp::io::src_tier_name(opt.src_tier));
+        rep.put_u("src_target_rate", src_target_rate);
+        rep.put("src_ratio", std::to_string(m.ratio_l) + "/" + std::to_string(m.ratio_m));
+        rep.put_u("src_phases", m.phases);
+        rep.put_b("src_exact_phases", m.exact_phases);
+        rep.put_u("src_table_length", m.table_length);
+        rep.put_u("src_taps_per_phase", m.taps_per_phase);
+        rep.put("src_pass_edge_hz", std::to_string(static_cast<long long>(m.pass_edge_hz + 0.5)));
+        rep.put("src_transition_hz", std::to_string(static_cast<long long>(m.transition_hz + 0.5)));
+        rep.put("src_stop_db", std::to_string(m.achieved_stop_db));
+        rep.put("src_latency_fraction_us", std::to_string(m.latency_fraction_us));
+        if (const hrp::dsp::Resampler* rs = sstream.resampler()) {
+            rep.put_u("src_lookahead_frames", rs->lookahead_frames());
+        }
+    } else {
+        rep.put_b("src_enabled", false);
+        rep.put("src_tier", hrp::io::src_tier_name(opt.src_tier));
+    }
+    // ASIO 的 `max_frames` 是**输出**帧数 ⇒ 开了 SRC 要按比值放大
+    const unsigned out_rate = src_on ? src_target_rate : rate;
     const std::uint64_t source_limit =
         (opt.seconds > 0.0) ? static_cast<std::uint64_t>(opt.seconds * static_cast<double>(rate))
                             : 0;
+
+    const std::uint64_t out_limit =
+        (src_on && source_limit != 0)
+            ? static_cast<std::uint64_t>(static_cast<double>(source_limit) *
+                                         static_cast<double>(out_rate) / static_cast<double>(rate))
+            : source_limit;
 
     constexpr std::size_t kBlock = 8192;
     src.set_block_frames(kBlock);
     src.prefetch();
     hrp::dsp::ChannelBuffer planar(channels, kBlock);
-    const auto fill = [&src, &planar, channels](double* dst, std::size_t frames) -> std::size_t {
+    const auto fill = [&src, &planar, &sstream, channels, src_on,
+                       source_limit](double* dst, std::size_t frames) -> std::size_t {
         src.top_up();  // I/O 在这里做（ASIO 的生产侧不是实时线程）
-        const std::size_t got = src.take(planar, frames);
+        // pull：只做内存拷贝；返回 0 只表示"暂时饿死"，不代表结束
+        const auto pull = [&src, source_limit](hrp::dsp::ChannelBuffer& d,
+                                               std::size_t need) -> std::size_t {
+            std::size_t take_want = need;
+            if (source_limit != 0) {
+                if (src.produced() >= source_limit) {
+                    return 0;
+                }
+                take_want = static_cast<std::size_t>(
+                    std::min<std::uint64_t>(take_want, source_limit - src.produced()));
+            }
+            return src.take(d, take_want);
+        };
+        std::size_t got = 0;
+        if (src_on) {
+            if (src.at_end() || (source_limit != 0 && src.produced() >= source_limit)) {
+                sstream.mark_input_end();
+            }
+            got = sstream.fill(pull, planar, frames);
+        } else {
+            got = pull(planar, frames);
+        }
         if (got == 0) {
             return 0;
         }
@@ -541,9 +625,9 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
 
     hrp::io::asio::PcmPlaybackOptions popt;
     popt.driver = opt.asio_driver;
-    popt.rate = static_cast<double>(rate);
+    popt.rate = static_cast<double>(out_rate);   // 开了 SRC ⇒ 请求**目标**率
     popt.channels = static_cast<long>(channels);
-    popt.max_frames = source_limit;
+    popt.max_frames = out_limit;
     popt.stall_ms = opt.stall_ms;
     popt.should_stop = []() { return g_interrupted.load(); };
     popt.on_step = [](const std::string& s) {

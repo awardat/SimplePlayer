@@ -59,6 +59,13 @@ $repo = (Get-Location).Path
 if (-not (Test-Path -LiteralPath (Join-Path $repo 'CMakeLists.txt'))) {
     Die "run this from the repository root (CMakeLists.txt not found in $repo)"
 }
+# ★ 版本号只用两段（vX.Y）；同一版本的不同发布**靠时间戳区分**（用户口径 2026-10-19）★
+# 为什么做成硬检查：写成 v0.3.1 会让"同版本靠时间戳"这条约定失效，
+# 而发布物的命名一旦不统一，回溯"哪个包对哪次改动"就要靠猜。
+if ($Version -match '^v\d+\.\d+\.\d+') {
+    Die ("版本号不要第三段（收到 " + $Version + "）：同一版本靠时间戳区分，例如 -Version v0.3")
+}
+
 if ([string]::IsNullOrWhiteSpace($Tag)) {
     if ($VerifyOnly) { Die "-VerifyOnly needs an explicit -Tag (there is no default package to verify)" }
     $Tag = "{0}-{1}" -f $Version, (Get-Date).ToString('yyyyMMdd-HHmm')

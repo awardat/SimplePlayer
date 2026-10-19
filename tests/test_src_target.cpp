@@ -203,3 +203,25 @@ HRP_TEST(src_explicit_16x_tier) {
     HRP_CHECK_EQ(bad.error.find("705600") != std::string::npos, true);
     HRP_CHECK_EQ(bad.error.find("不悄悄换档") != std::string::npos, true);
 }
+
+HRP_TEST(src_manual_target_rate_for_asio) {
+    // ★ ASIO 只用手动档（2026-10-19 用户口径）★
+    // "ASIO 无法实现 src auto，作为功能保留；ASIO 只用手动，不为这个功能扩大开发。"
+    unsigned r = 0;
+    // 显式档：目标率 = 源率 × 倍数
+    HRP_CHECK_EQ(hrp::io::src_manual_target_rate(44100, SrcTier::X2, &r), true);
+    HRP_CHECK_EQ(r, 88200u);
+    HRP_CHECK_EQ(hrp::io::src_manual_target_rate(48000, SrcTier::X4, &r), true);
+    HRP_CHECK_EQ(r, 192000u);
+    HRP_CHECK_EQ(hrp::io::src_manual_target_rate(48000, SrcTier::X8, &r), true);
+    HRP_CHECK_EQ(r, 384000u);
+    HRP_CHECK_EQ(hrp::io::src_manual_target_rate(44100, SrcTier::X16, &r), true);
+    HRP_CHECK_EQ(r, 705600u);
+    // Off = 不升频；**Auto = ASIO 不支持**（保留项）⇒ 两者都返回 false，调用方据此明确失败
+    HRP_CHECK_EQ(hrp::io::src_manual_target_rate(44100, SrcTier::Off, &r), false);
+    HRP_CHECK_EQ(hrp::io::src_manual_target_rate(44100, SrcTier::Auto, &r), false);
+    // 参数防御：源率为 0 / 空指针 / 溢出
+    HRP_CHECK_EQ(hrp::io::src_manual_target_rate(0, SrcTier::X2, &r), false);
+    HRP_CHECK_EQ(hrp::io::src_manual_target_rate(44100, SrcTier::X2, nullptr), false);
+    HRP_CHECK_EQ(hrp::io::src_manual_target_rate(400000000u, SrcTier::X16, &r), false);  // 溢出
+}

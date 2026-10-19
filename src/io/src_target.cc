@@ -237,4 +237,27 @@ SrcTarget choose_src_target(const std::vector<ExclusiveFormat>& supported, unsig
     return r;
 }
 
+bool src_manual_target_rate(unsigned source_rate, SrcTier tier, unsigned* out_rate) noexcept {
+    if (out_rate == nullptr || source_rate == 0) {
+        return false;
+    }
+    unsigned mult = 0;
+    switch (tier) {
+        case SrcTier::X2: mult = 2; break;
+        case SrcTier::X4: mult = 4; break;
+        case SrcTier::X8: mult = 8; break;
+        case SrcTier::X16: mult = 16; break;
+        // Off = 不升频；Auto = **ASIO 不支持**（保留项，不为它扩大开发）⇒ 都返回 false
+        case SrcTier::Off:
+        case SrcTier::Auto: return false;
+    }
+    const unsigned long long want =
+        static_cast<unsigned long long>(source_rate) * static_cast<unsigned long long>(mult);
+    if (want > 0xFFFFFFFFull) {
+        return false;
+    }
+    *out_rate = static_cast<unsigned>(want);
+    return true;
+}
+
 }  // namespace hrp::io

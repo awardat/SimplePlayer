@@ -632,7 +632,15 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     // ★ 生产块大小与 ASIO 缓冲无关 ★：ASIO 缓冲可能只有 256 帧（5.8 ms @44.1k），
     // 每轮只生产 256 帧会让主线程跟不上（Windows 的 sleep_for(1ms) 实际可能睡 15.6 ms
     // ⇒ 生产 16k 帧/秒 < 44.1k 需求）⇒ 实测 582 次欠载。改成每轮尽量填满环形。
-    constexpr std::size_t kProduceFrames = 4096;
+    // ★ 单轮产出的帧数（2026-10-19 修高码率欠载）★
+    // 原来 4096 帧：在 384 kHz 下只有 **10.7 ms** 的音频，而下面那个 `sleep_for(1 ms)`
+    // 在 Windows 上**实际睡 ~15.6 ms**（默认计时器粒度，实测）⇒ 一轮只能供 4096 帧，
+    // 吞吐 = 4096 / 15.6 ms = **262 帧/ms**，而 384 kHz 的消耗是 **384 帧/ms**
+    // ⇒ 环形缓冲永远填不满 ⇒ 边缘欠载（实测 8× 时 103 次）。
+    // 96 kHz 时消耗只有 96 帧/ms < 262，所以低码率看不出来。
+    // 现在 8192 帧：一轮最多 21.3 ms 的音频 @384k，且**环有空位时不再睡**（见循环尾）⇒
+    // 吞吐由"生产速度"而不是"计时器粒度"决定。
+    constexpr std::size_t kProduceFrames = 8192;
     std::vector<double> block(kProduceFrames * static_cast<std::size_t>(options.channels));
     std::vector<std::uint8_t> packed(kProduceFrames * static_cast<std::size_t>(options.channels) *
                                      (type_info.container_bits / 8u));
@@ -759,7 +767,15 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
                 }
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        // ★ 只有"环满、确实无事可做"时才让出 CPU（2026-10-19 修）★
+        // 原来无条件 `sleep_for(1 ms)`：在 Windows 上它是 **~15.6 ms**（默认计时器粒度），
+        // 于是生产者被计时器粒度限速 ⇒ 高输出码率（384k）供不上。
+        // 环里有空位时应该**连续生产**（这是经典的生产者写法），把缓冲尽快填满。
+        if (want == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } else {
+            std::this_thread::yield();
+        }
     }
     const auto t1 = std::chrono::steady_clock::now();
 
