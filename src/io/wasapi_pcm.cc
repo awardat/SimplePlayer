@@ -437,6 +437,30 @@ std::vector<ExclusiveFormat> candidate_pcm_formats() {
     return v;
 }
 
+DsdCarrierSupport evaluate_dsd_carriers(const EndpointCapabilities& caps) {
+    DsdCarrierSupport out;
+    auto usable_24 = [](const ExclusiveFormat& f) {
+        const unsigned valid = (f.valid_bits == 0) ? f.bits : f.valid_bits;
+        return f.channels >= 2 && !f.is_float && f.bits >= 24 && valid >= 24;
+    };
+    for (const ExclusiveFormat& f : caps.exclusive_supported) {
+        if (!usable_24(f)) { continue; }
+        if (f.rate == 176400) { out.dop64 = true; }
+        if (f.rate == 352800) { out.dop128 = true; }
+    }
+    out.native = false;   // WASAPI 无标准 DSD 容器（D-4①，未实测）⇒ 不猜"支持"
+    if (!caps.probed) {
+        out.note = "端点能力探测失败，DSD 载体未知";
+    } else if (out.dop64) {
+        out.note = std::string("DoP64 可用（176.4k/24 载体）") +
+                   (out.dop128 ? "；DoP128 可用（352.8k/24）" : "；DoP128 不可用（缺 352.8k/24）") +
+                   "；native DSD 在 WASAPI 上无标准容器 ⇒ 只能走 ASIO";
+    } else {
+        out.note = "DoP 不可用（缺 176.4k/24 载体）；native DSD 在 WASAPI 上无标准容器 ⇒ 只能走 ASIO";
+    }
+    return out;
+}
+
 std::string format_exclusive_caps(const std::vector<ExclusiveFormat>& v) {
     std::string s;
     char buf[64];

@@ -84,6 +84,21 @@ struct EndpointCapabilities {
 //     另一个报 16 项，用户看到的就是"两个程序说法不同"。
 [[nodiscard]] EndpointCapabilities probe_endpoint_capabilities(const std::string& device_id);
 
+// ---- DSD 载体可用性（Q-1 的一部分：把"能不能放 DSD"变成可判据的事实）----
+//
+// 判据口径（2026-10-20，写死在这里，避免每个调用方各写一套）：
+//   · **DoP** 走现有 PCM 通路（计划 §8.3 D-4②）⇒ DoP64 可用 ⇔ 端点接受 **176.4k、≥24 有效位、≥2 声道**；
+//     DoP128 同理 ⇔ 352.8k。**与位宽容器无关**（24 位容器或 32 容器/24 有效都算 ✓）。
+//   · **native DSD** 在 WASAPI 上没有标准容器（D-4①，从未实测）⇒ 这里**恒为 false**，
+//     并在 note 里说明"只能走 ASIO"。—— 这是**声明"不知道/不支持"**，不是猜。
+struct DsdCarrierSupport {
+    bool dop64 = false;
+    bool dop128 = false;
+    bool native = false;      // WASAPI：恒 false（ASIO 侧另行探测）
+    std::string note;          // 一句话说明（给 --list 与报告用）
+};
+[[nodiscard]] DsdCarrierSupport evaluate_dsd_carriers(const EndpointCapabilities& caps);
+
 // 候选 PCM 格式清单（唯一一份，供 --list 与协商共用）
 [[nodiscard]] std::vector<ExclusiveFormat> candidate_pcm_formats();
 // 文本化（唯一一份 ⇒ 同一端点两次调用输出逐字节相同）
