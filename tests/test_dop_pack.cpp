@@ -1,0 +1,105 @@
+// DoP 打包的判据（M4-U4，Q-4 的"逐位还原"）
+//
+// 这一层的价值：**它是 M4 里罕见的真位精确环节** —— 不需要设备、不需要听感，
+// "打包 → 解包 → 逐字节比对"就能下结论。Q-4 的原文判据正是这一条。
+//
+// 牙（每条都验过）：
+//   · 标记必须**逐帧交替** 0x05/0xFA：篡改一帧的标记 ⇒ 解包必须失败
+//   · 位序（D-1）：DSF 的 LSB-first → DoP 的 MSB-first 必须**逐字节反转**；
+//     反转两次必须回到原样；**金标准**再钉一个具体字节（0x01 ↔ 0x80）
+//   · 帧容量：请求超过输入能给的帧数 ⇒ 返回实际能打的，而不是越界读
+
+#include "test_framework.hpp"
+
+#include <cstdint>
+#include <vector>
+
+#include <hrp/dop.hpp>
+
+namespace {
+constexpr unsigned kCh = 2;
+}  // namespace
+
+HRP_TEST(dop_roundtrip_is_bit_exact) {
+    // ★ Q-4：打包 → 解包 ⇒ 必须逐字节等于原始 1 位流 ★
+    const std::size_t frames = 64;
+    const std::size_t bytes = frames * 2;   // 每帧 2 字节/通道
+    std::vector<std::uint8_t> in0(bytes), in1(bytes);
+    for (std::size_t i = 0; i < bytes; ++i) {
+        in0[i] = static_cast<std::uint8_t>((i * 37u + 11u) & 0xFFu);
+        in1[i] = static_cast<std::uint8_t>((i * 91u + 5u) & 0xFFu);
+    }
+    const std::uint8_t* in[kCh] = {in0.data(), in1.data()};
+    std::vector<std::uint8_t> w0(frames * 3), w1(frames * 3);
+    std::uint8_t* wo[kCh] = {w0.data(), w1.data()};
+    HRP_CHECK_EQ(hrp::io::dop_pack(in, bytes, frames, kCh, wo), frames);
+
+    std::vector<std::uint8_t> out0(bytes), out1(bytes);
+    std::uint8_t* oo[kCh] = {out0.data(), out1.data()};
+    HRP_CHECK_EQ(hrp::io::dop_unpack(wo, frames, kCh, oo, bytes), true);
+    HRP_CHECK_EQ(out0 == in0, true);
+    HRP_CHECK_EQ(out1 == in1, true);
+}
+
+HRP_TEST(dop_markers_alternate) {
+    const std::size_t frames = 8;
+    std::vector<std::uint8_t> in0(frames * 2, 0x00), in1(frames * 2, 0x00);
+    const std::uint8_t* in[kCh] = {in0.data(), in1.data()};
+    std::vector<std::uint8_t> w0(frames * 3), w1(frames * 3);
+    std::uint8_t* wo[kCh] = {w0.data(), w1.data()};
+    HRP_CHECK_EQ(hrp::io::dop_pack(in, frames * 2, frames, kCh, wo), frames);
+    for (std::size_t f = 0; f < frames; ++f) {
+        const std::uint8_t want = (f % 2u == 0u) ? hrp::io::kDopMarkerA : hrp::io::kDopMarkerB;
+        HRP_CHECK_EQ(w0[f * 3], want);
+        HRP_CHECK_EQ(w1[f * 3], want);
+    }
+}
+
+HRP_TEST(dop_rejects_broken_marker) {
+    // ★ 牙：把第 2 帧的标记改成和前帧一样（交替断掉）⇒ 解包必须失败 ★
+    const std::size_t frames = 4;
+    std::vector<std::uint8_t> in0(frames * 2, 0x5A), in1(frames * 2, 0xA5);
+    const std::uint8_t* in[kCh] = {in0.data(), in1.data()};
+    std::vector<std::uint8_t> w0(frames * 3), w1(frames * 3);
+    std::uint8_t* wo[kCh] = {w0.data(), w1.data()};
+    HRP_CHECK_EQ(hrp::io::dop_pack(in, frames * 2, frames, kCh, wo), frames);
+    w0[1 * 3] = hrp::io::kDopMarkerA;   // 第 1 帧本来是 0xFA，改成 0x05 ⇒ 交替断掉
+    std::vector<std::uint8_t> out0(frames * 2), out1(frames * 2);
+    std::uint8_t* oo[kCh] = {out0.data(), out1.data()};
+    HRP_CHECK_EQ(hrp::io::dop_unpack(wo, frames, kCh, oo, frames * 2), false);
+}
+
+HRP_TEST(dop_bit_order_reversal_golden) {
+    // ★ D-1 的现场：DSF 是 LSB-first、DoP 载荷是 MSB-first ★
+    std::uint8_t b = 0x01;   // 只有 bit0 置位（DSF 里 = 时间上最早的样本为 1）
+    hrp::io::dsf_reverse_bits(&b, 1);
+    HRP_CHECK_EQ(b, static_cast<std::uint8_t>(0x80));   // 反转后变成 MSB ⇒ 时间顺序正确 ✓
+    std::uint8_t c = 0x80;
+    hrp::io::dsf_reverse_bits(&c, 1);
+    HRP_CHECK_EQ(c, static_cast<std::uint8_t>(0x01));
+    std::uint8_t d = 0xB4;   // 反转两次回到原样
+    hrp::io::dsf_reverse_bits(&d, 1);
+    hrp::io::dsf_reverse_bits(&d, 1);
+    HRP_CHECK_EQ(d, static_cast<std::uint8_t>(0xB4));
+
+    // 金标准：输入 {0xAB, 0xCD} ⇒ 24 位字（小端）= [marker, 0xCD, 0xAB]
+    std::vector<std::uint8_t> in0(2), in1(2);
+    in0[0] = 0xAB; in0[1] = 0xCD;
+    in1[0] = 0x00; in1[1] = 0x00;
+    const std::uint8_t* in[kCh] = {in0.data(), in1.data()};
+    std::vector<std::uint8_t> w0(3), w1(3);
+    std::uint8_t* wo[kCh] = {w0.data(), w1.data()};
+    HRP_CHECK_EQ(hrp::io::dop_pack(in, 2, 1, kCh, wo), static_cast<std::size_t>(1));
+    HRP_CHECK_EQ(w0[0], hrp::io::kDopMarkerA);          // 标记
+    HRP_CHECK_EQ(w0[1], static_cast<std::uint8_t>(0xCD));   // 中间字节 = 时间上较晚的 8 个样本
+    HRP_CHECK_EQ(w0[2], static_cast<std::uint8_t>(0xAB));   // 高字节 = 较早的 8 个（bit7 最早）
+}
+
+HRP_TEST(dop_pack_clamps_to_available_bytes) {
+    // 请求 100 帧、但只有 10 帧的输入 ⇒ 返回 10（不越界读）
+    std::vector<std::uint8_t> in0(20, 0x11), in1(20, 0x22);
+    const std::uint8_t* in[kCh] = {in0.data(), in1.data()};
+    std::vector<std::uint8_t> w0(100 * 3), w1(100 * 3);
+    std::uint8_t* wo[kCh] = {w0.data(), w1.data()};
+    HRP_CHECK_EQ(hrp::io::dop_pack(in, 20, 100, kCh, wo), static_cast<std::size_t>(10));
+}
