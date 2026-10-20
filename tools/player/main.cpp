@@ -25,6 +25,9 @@
 //
 // 退出码：0 = 播放完成；1 = 失败；2 = 用法错误。
 
+#include <hrp/dop.hpp>
+#include <hrp/dop_stream.hpp>
+#include <hrp/dsf_reader.hpp>
 #include <hrp/asio_pcm.hpp>
 #include <hrp/bounded_call.hpp>
 #include <hrp/src_stream.hpp>
@@ -74,6 +77,10 @@ struct Options {
     std::string asio_driver;  // ASIO 注册表名/CLSID（空 = 第一个）
     std::string report_path;  // ASCII 机器可读报告（判据脚本用它，避免控制台编码问题）
     bool list = false;
+    // M4：DSF 干跑与 DoP 数字域转储（不需要设备）
+    std::string dsf_info;              // --dsf-info <file>：只解析并自报，不播放
+    std::string dump_dop;              // --dump-dop <path>：把 DoP 流写出来（数字域判据）
+    std::uint64_t dump_frames = 0;     // --dump-frames <n>：只转储前 n 帧（0 = 全部）
     bool json = false;
     bool asio = false;
     bool dry_run = false;
@@ -110,6 +117,9 @@ void usage() {
         "  simpleplayer <文件> --asio [选项]       走 ASIO PCM\n"
         "  simpleplayer --list                    列出 WASAPI 渲染端点**与各自的独占格式**\n"
         "  simpleplayer --list --json             同上，机器可读（给 GUI / 脚本）\n"
+        "  simpleplayer --dsf-info <file>       解析 .dsf 并自报（不播放、不需要设备）\n"
+        "  simpleplayer --dsf-info <file> --dump-dop <out> [--dump-frames N]\n"
+                                          "把 DoP 流写出来（数字域判据，不需设备）\n"
         "\n"
         "选项：\n"
         "  --asio               用 ASIO 输出（而不是 WASAPI 独占）\n"
@@ -388,6 +398,84 @@ void print_json_string(const std::string& s) {
     }
     std::putchar('"');
 }
+
+// M4：DSF 干跑（--dsf-info）与 DoP 数字域转储（--dump-dop）。**不需要设备**。
+// 这是计划 §8.4-补 ① 的数字域判据：转储出的 DoP 流可以再用 dop_unpack 逐位还原。
+int do_dsf_info(const Options& opt) {
+    hrp::io::DsfReader reader;
+    std::string err;
+    if (!reader.open(opt.dsf_info, &err)) {
+        std::fprintf(stderr, "  DSF 解析失败：%s\n", err.c_str());
+        return 1;
+    }
+    const hrp::io::DsfFormat& f = reader.format();
+    std::printf("=== DSF 干跑（不播放）===\n");
+    std::printf("文件      : %s\n", opt.dsf_info.c_str());
+    std::printf("DSD 率    : %u Hz（DSD%u，44.1k 族）\n", f.dsd_rate, f.dsd_multiple_of_44k1());
+    std::printf("声道      : %u\n", f.channels);
+    std::printf("每通道样本: %llu（1 位）\n", static_cast<unsigned long long>(f.sample_count));
+    std::printf("数据支撑  : %llu 样本%s\n", static_cast<unsigned long long>(f.data_samples),
+                f.sample_count_matches ? "（与头一致 ✓）" : "（★ 与头不一致 ⇒ 以数据为准）");
+    std::printf("时长      : %.3f 秒\n", f.seconds());
+    std::printf("块        : %u 字节/通道；块数 %llu（末块 %llu 字节）\n", f.block_size,
+                static_cast<unsigned long long>(f.blocks),
+                static_cast<unsigned long long>(f.partial_bytes));
+    std::printf("data 载荷 : %llu 字节；多余尾巴 %llu 字节（跳过）\n",
+                static_cast<unsigned long long>(f.data_bytes),
+                static_cast<unsigned long long>(f.leftover_bytes));
+    if (f.metadata_offset != 0) {
+        std::printf("元数据    : 有（偏移 %llu，已按指针止于 data 块）\n",
+                    static_cast<unsigned long long>(f.metadata_offset));
+    }
+    hrp::io::DsfDopStream stream;
+    std::string derr;
+    const bool dop_ok = stream.open(opt.dsf_info, &derr);
+    std::printf("DoP 载体  : %s\n", dop_ok ? stream.note().c_str() : ("不可用 —— " + derr).c_str());
+    if (!opt.dump_dop.empty()) {
+        if (!dop_ok) {
+            std::fprintf(stderr, "  不能转储：DoP 不可用\n");
+            return 1;
+        }
+        std::FILE* out = std::fopen(opt.dump_dop.c_str(), "wb");
+        if (out == nullptr) {
+            std::fprintf(stderr, "  打不开输出文件：%s\n", opt.dump_dop.c_str());
+            return 1;
+        }
+        const std::size_t chunk = 8192;
+        std::vector<std::uint8_t> buf(chunk * f.channels * 3u, 0);
+        std::uint64_t frames_written = 0;
+        std::uint64_t marker_bad = 0;
+        const std::uint64_t limit = (opt.dump_frames == 0) ? stream.total_frames() : opt.dump_frames;
+        while (frames_written < limit) {
+            const std::size_t want = static_cast<std::size_t>(
+                ((limit - frames_written) < chunk) ? (limit - frames_written) : chunk);
+            const std::size_t got = stream.read(buf.data(), want);
+            if (got == 0) { break; }
+            // 标记自检（每帧每通道的第 0 字节）
+            for (std::size_t k = 0; k < got; ++k) {
+                const std::uint8_t expect = hrp::io::dop_marker_for(
+                    static_cast<std::size_t>(frames_written + k));
+                for (unsigned c = 0; c < f.channels; ++c) {
+                    if (buf[(k * f.channels + c) * 3u] != expect) { ++marker_bad; }
+                }
+            }
+            std::fwrite(buf.data(), 1, got * f.channels * 3u, out);
+            frames_written += got;
+        }
+        std::fclose(out);
+        std::printf("\n=== DoP 转储 ===\n");
+        std::printf("输出      : %s\n", opt.dump_dop.c_str());
+        std::printf("帧数      : %llu（%llu 字节，%u 字节/帧）\n",
+                    static_cast<unsigned long long>(frames_written),
+                    static_cast<unsigned long long>(frames_written * f.channels * 3u),
+                    f.channels * 3u);
+        std::printf("标记自检  : %s\n", marker_bad == 0 ? "全部交替正确 ✓" : "★ 有错 ✗");
+        std::printf("判定      : %s\n", (marker_bad == 0 && frames_written > 0) ? "PASS" : "FAIL");
+        return (marker_bad == 0 && frames_written > 0) ? 0 : 1;
+    }
+    return 0;
+}
+
 
 int do_list(const Options& opt) {
     std::string err;
@@ -800,6 +888,12 @@ int main(int argc, char** argv) {
             return 0;
         } else if (a == "--list") {
             opt.list = true;
+} else if (a == "--dsf-info" && i + 1 < argc) {
+            opt.dsf_info = argv[++i];
+        } else if (a == "--dump-dop" && i + 1 < argc) {
+            opt.dump_dop = argv[++i];
+        } else if (a == "--dump-frames" && i + 1 < argc) {
+            opt.dump_frames = std::strtoull(argv[++i], nullptr, 10);
         } else if (a == "--json") {
             opt.json = true;
         } else if (a == "--asio") {
@@ -853,6 +947,9 @@ int main(int argc, char** argv) {
         } else {
             positional.push_back(a);
         }
+    }
+    if (!opt.dsf_info.empty()) {
+        return do_dsf_info(opt);
     }
     if (opt.list) {
         return do_list(opt);
