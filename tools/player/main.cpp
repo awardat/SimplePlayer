@@ -802,6 +802,15 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
             std::fprintf(stderr, "  DSF 打开失败：%s\n", derr.c_str());
             return 1;
         }
+        // ★ 数字域判据（§8.4-补 ①）：SP_DUMP_DSD=<路径> 转储**真正交给驱动的字节** ★
+        std::FILE* dsd_dump = nullptr;
+        if (const char* dp = std::getenv("SP_DUMP_DSD"); dp != nullptr && dp[0] != '\0') {
+            dsd_dump = std::fopen(dp, "wb");
+            if (dsd_dump != nullptr) {
+                std::printf("  内容转储  : %s（仅通道 0，便于逐字节比对）\n", dp);
+            }
+        }
+
         const unsigned ch = dsf.format().channels;
         hrp::io::asio::DsdNativeOptions dopts;
         dopts.driver = opt.asio_driver;
@@ -816,11 +825,15 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
             for (unsigned c = 0; c < ch; ++c) {
                 std::memcpy(dst[c], raw.data() + static_cast<std::size_t>(c) * frames, got);
                 hrp::io::dsf_reverse_bits(dst[c], got);              // LSB-first → MSB-first（类型 33）
+                if (dsd_dump != nullptr && c == 0) {   // 只转通道 0（与参考实现一致，便于逐字节比对）
+                    std::fwrite(dst[c], 1, got, dsd_dump);
+                }
             }
             return got;
         };
         dopts.on_step = [](const std::string& s) { std::printf("  [步骤] %s\n", s.c_str()); };
         const hrp::io::asio::DsdNativeResult res = hrp::io::asio::play_dsd_native(dopts);
+        if (dsd_dump != nullptr) { std::fclose(dsd_dump); }   // ★ 必须在 play 之后 ★
         std::printf("\n=== 结果（ASIO native DSD）===\n");
         std::printf("驱动        : %s\n", res.driver_name.c_str());
         std::printf("DSD 率      : %.0f Hz（请求 2822400 = 载体率 176400 × 16）\n", res.actual_rate);
