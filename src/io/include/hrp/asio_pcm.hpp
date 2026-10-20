@@ -79,9 +79,16 @@ struct DsdNativeOptions {
     std::uint64_t max_frames = 0;    // 每通道的字节数上限；0 = 由 pull 决定
     unsigned timeout_ms = 5000;
     unsigned ring_ms = 500;          // 每通道字节环形缓冲的时长
+    // ★ 收尾要把采样率恢复到哪（2026-10-20 补）★ 0 = 用"切换之前驱动报的值"。
+    //   为什么要单独给：如果**上一次**会话把驱动留在 2.8244 MHz（旧版本不恢复），
+    //   那么"切前的值"本身就是错的 ⇒ 必须由调用方给一个**实测过的**系统默认值（默认端点的混音率）。
+    double restore_rate = 0.0;
     // 生产者（**在安全点/主线程调用**，可以做文件 I/O）：把至多 frames 字节/通道写进 dst[ch]
     std::function<std::size_t(std::uint8_t* const* dst, std::size_t frames)> pull;
     std::function<void(const std::string&)> on_step;
+    // ★ 中断钩子（2026-10-20 补）★ native 路径原来**没有**它 ⇒ Ctrl+C 被吞掉，只能等整首放完。
+    //   返回 true ⇒ 生产者优雅收尾（排空设备缓冲后停止），结果里 interrupted = true（用户中断不算失败）。
+    std::function<bool()> should_stop;
 };
 struct DsdNativeResult {
     bool ok = false;
@@ -96,8 +103,20 @@ struct DsdNativeResult {
     std::uint64_t frames_written = 0;
     std::uint64_t callbacks = 0;
     std::uint64_t driver_samples = 0;
-    double driver_vs_written = 0.0;  // ★ D-2：≈1 说明单位一致；≈8 说明少写 8 倍 ★
+    double driver_vs_written = 0.0;  // ★ D-2：驱动样本 ÷ 每通道写入字节（≈1 = 一字节一样本）★
     std::string io_format_name;
+    // ★ 收尾见证（2026-10-20 补）★ 原来收尾**从不切回 PCM**，也不恢复采样率
+    //   ⇒ 驱动停在 DSD、系统回不到默认 PCM（用户实测：面板一直显示 2.824M DSD）。
+    bool interrupted = false;        // 用户中断（Ctrl+C）—— 不算失败
+    double rate_before = 0.0;        // 切 DSD 之前驱动报的采样率
+    double restore_target = 0.0;     // 收尾实际恢复到的目标（options.restore_rate 或 rate_before）
+    double rate_after = 0.0;         // 收尾回读的采样率（应 == restore_target）
+    std::string io_format_name_after;  // 收尾回读的 IO 格式（应 == PCM）
+    bool restored = false;           // 回读= PCM 且采样率已恢复
+    // ★ D-2 实测（2026-10-21 补）★ 驱动自己的样本时钟 —— 唯一能回答"我们到底喂了几倍的量"的数：
+    //   驱动样本率 × 8 位 = 实际码率。DSD64 应为 352,800 样本/秒（= 2.8224 Mbit/s）。
+    double driver_rate = 0.0;        // 播放期间驱动样本/墙钟秒
+    double our_rate = 0.0;           // 我们每秒送出的**位**数（每通道字节 × 8 / 墙钟）
 };
 
 struct PcmPlaybackResult {

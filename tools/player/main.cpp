@@ -43,6 +43,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -84,6 +85,11 @@ struct Options {
     std::uint64_t dump_frames = 0;     // --dump-frames <n>：只转储前 n 帧（0 = 全部）
     bool json = false;
     bool asio = false;
+    // ★ 2026-10-20：`.dsf` 的**默认**改成 native（ASIO），DoP 必须显式 `--dop` ★
+    //   实测：同款卡（MUSILAND Monitor 06 PLUS）不识别 DoP 标记 ⇒ 当普通 PCM 解 ⇒ **满幅噪声**；
+    //   旧仓库在同款卡上也记录了同一现象（docs/HRPlayer-DSD输出-DoP与ASIO.md）。
+    //   把"会出满幅噪声"的路径设成默认，等于违反不变量 2（要么等于源格式，要么明确失败）。
+    bool dop = false;
     bool dry_run = false;
     bool yes = false;
     bool strict_format = false;
@@ -115,6 +121,8 @@ void usage() {
     std::printf(
         "用法：\n"
         "  simpleplayer <文件.wav|.flac> [选项]    播放（默认 WASAPI 独占）\n"
+        "  simpleplayer <文件.dsf>             播放 DSD：**默认 native（ASIO）**\n"
+        "  simpleplayer <文件.dsf> --dop       DoP（装进 176.4k/24 载体）——需设备真的认 DoP 标记\n"
         "  simpleplayer <文件> --asio [选项]       走 ASIO PCM\n"
         "  simpleplayer --list                    列出 WASAPI 渲染端点**与各自的独占格式**\n"
         "  simpleplayer --list --json             同上，机器可读（给 GUI / 脚本）\n"
@@ -124,6 +132,8 @@ void usage() {
         "\n"
         "选项：\n"
         "  --asio               用 ASIO 输出（而不是 WASAPI 独占）\n"
+        "  --dop                对 .dsf 用 DoP（WASAPI）。**默认是 native（ASIO）**；\n"
+        "                       本机实测 DoP 不被识别 ⇒ 会出满幅噪声（旧仓库同款卡结论一致）\n"
         "  --driver <名>        ASIO 驱动（注册表键名或 CLSID；默认第一个）\n"
         "  --device <id>        WASAPI 端点（默认系统默认）\n"
         "  --buffer-ms <n>      WASAPI 独占缓冲时长（默认 40 ms）\n"
@@ -816,8 +826,11 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
         dopts.driver = opt.asio_driver;
         dopts.rate = 176400.0;                       // 载体率（真机答案）
         dopts.channels = static_cast<long>(ch);
+        // ★ 单位换算（2026-10-21 修）：`rate` 是**载体率** 176,400，而 pull 的 `frames` 是**每通道字节数**。
+        //   1 个载体样本 = 16 个 DSD 位 = **2 字节** ⇒ 每秒每通道 = rate × 2 = 352,800 字节（DSD64）。
+        //   原来写成 `seconds × rate` ⇒ 只放了**请求时长的一半**（实测：--seconds 1 只写了 176,400 字节/通道）。
         dopts.max_frames = (opt.seconds > 0.0)
-                               ? static_cast<std::uint64_t>(opt.seconds * dopts.rate)
+                               ? static_cast<std::uint64_t>(opt.seconds * dopts.rate * 2.0)
                                : 0;
         std::vector<std::uint8_t> raw(static_cast<std::size_t>(ch) * 65536, 0);
         dopts.pull = [&](std::uint8_t* const* dst, std::size_t frames) -> std::size_t {
@@ -832,6 +845,33 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
             return got;
         };
         dopts.on_step = [](const std::string& s) { std::printf("  [步骤] %s\n", s.c_str()); };
+        dopts.should_stop = []() { return g_interrupted.load(); };
+        // ★ 收尾要恢复到哪：用**默认端点的混音率**（实测值，不是猜的）★
+        //   只信"切前驱动报的值"不够：上一次会话可能把驱动留在 2.8244M（旧版本不恢复）。
+        {
+            std::string eerr;
+            const std::vector<hrp::io::AudioEndpointInfo> eps = hrp::io::enumerate_endpoints(&eerr);
+            for (const hrp::io::AudioEndpointInfo& e : eps) {
+                if (e.is_default && e.mix_rate != 0) {
+                    dopts.restore_rate = static_cast<double>(e.mix_rate);
+                    std::printf("  收尾目标  : %u Hz（默认端点的混音率，实测）\n", e.mix_rate);
+                    break;
+                }
+            }
+            if (dopts.restore_rate == 0.0) {
+                std::printf("  收尾目标  : 未知（读不到默认端点的混音率）⇒ 回退到「切前的采样率」\n");
+            }
+        }
+        // ★ 判据钩子（2026-10-20）★ `SP_INTERRUPT_AFTER_MS=<ms>` 在播放中途把中断标志置上，
+        //   用来**无人值守地**验证"native 路径能接受中断并优雅收尾"（真 Ctrl+C 由人工再验一次）。
+        if (const char* iv = std::getenv("SP_INTERRUPT_AFTER_MS"); iv != nullptr && iv[0] != '\0') {
+            const unsigned ms = static_cast<unsigned>(std::atoi(iv));
+            std::printf("  [判据] SP_INTERRUPT_AFTER_MS=%u ⇒ %u ms 后置中断标志\n", ms, ms);
+            std::thread([ms]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+                g_interrupted.store(true);
+            }).detach();
+        }
         const hrp::io::asio::DsdNativeResult res = hrp::io::asio::play_dsd_native(dopts);
         if (dsd_dump != nullptr) { std::fclose(dsd_dump); }   // ★ 必须在 play 之后 ★
         std::printf("\n=== 结果（ASIO native DSD）===\n");
@@ -842,9 +882,28 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
         std::printf("回调/写出   : %llu 次 / %llu 字节（每通道合计）\n",
                     static_cast<unsigned long long>(res.callbacks),
                     static_cast<unsigned long long>(res.frames_written));
-        std::printf("判定        : %s\n", res.ok ? "PASS" : "FAIL");
+        // ★ D-2 实测：驱动时钟 vs 我们送出的位率（两条都要 ≈ 2.8224 Mbit/s 才是满速 DSD64）★
+        //   驱动在 DSD 模式下把**1 个样本算成 1 个 DSD 位** ⇒ 样本/秒 直接就是 bit/s（不要再 ×8）。
+        std::printf("样本时钟    : 驱动 %.3f Mbit/s；我们 %.3f Mbit/s ⇒ %s\n",
+                    res.driver_rate / 1.0e6, res.our_rate / 1.0e6,
+                    (res.driver_vs_written > 0.9 && res.driver_vs_written < 1.1) ? "一致（1 样本 = 1 DSD 位）"
+                                                                                : "★ 不一致 ★");
+        std::printf("             驱动/写入 = %.3f（应为 ≈1；≈2 说明只喂了一半；DSD64 = 2.8224 Mbit/s）\n",
+                    res.driver_vs_written);
+        if (res.interrupted) {
+            std::printf("结束方式   : 用户中断（Ctrl+C；中断点之前的数据是完整的）\n");
+        }
+        // ★ 收尾见证（不变量 3）：设备必须被还回去，否则系统停在 DSD 上 ★
+        std::printf("收尾        : IO 格式回读 = %s、采样率回读 = %.0f Hz（切前 %.0f Hz、目标 %.0f Hz）⇒ %s\n",
+                    res.io_format_name_after.c_str(), res.rate_after, res.rate_before, res.restore_target,
+                    res.restored ? "已释放" : "★ 未恢复 ★");
+        const bool ok = res.ok && res.restored;
+        std::printf("判定        : %s\n", ok ? "PASS" : "FAIL");
         if (!res.ok) { std::printf("原因        : %s\n", res.error.c_str()); }
-        return res.ok ? 0 : 1;
+        else if (!res.restored) {
+            std::printf("原因        : 收尾没有把驱动还回 PCM（不变量 2/3：不能把设备留在 DSD 状态）\n");
+        }
+        return ok ? 0 : 1;
     }
 
     popt.should_stop = []() { return g_interrupted.load(); };
@@ -1025,6 +1084,8 @@ int main(int argc, char** argv) {
             opt.json = true;
         } else if (a == "--asio") {
             opt.asio = true;
+        } else if (a == "--dop") {
+            opt.dop = true;
         } else if (a == "--driver") {
             opt.asio_driver = next(i, "--driver");
         } else if (a == "--report") {
@@ -1139,9 +1200,28 @@ int main(int argc, char** argv) {
                      "    DoP 的 16 个 1 位样本/帧被当成音频升频后会毁掉流 ⇒ 请用 --src off（或直接去掉 --src）\n");
         return 2;
     }
+
+    // ★ 2026-10-20：`.dsf` 的**默认路径改成 native（ASIO）** ★
+    //   理由（实测，不是偏好）：本机同款卡不识别 DoP 标记 ⇒ DoP 当普通 PCM 解 ⇒ 满幅噪声。
+    //   把这条会出噪声的路径设成默认，等于违反不变量 2。DoP 仍可用，但要显式 `--dop`。
+    if (src.kind() == "DSF/DoP" && !opt.dop && !opt.asio) {
+        std::printf(
+            "默认路径  : native DSD（ASIO）—— 2026-10-20 实测本机 DoP **不被识别**（会出满幅噪声），\n"
+            "            所以默认改走 native。要试 DoP 请显式加 --dop（并自行确认设备认 DoP）。\n");
+        opt.asio = true;
+    }
     std::printf("源格式    : %u Hz / %u ch / %u 位（%s，%zu 帧%s）\n", src.rate(), src.channels(),
                 src.bits(), src.kind().c_str(), src.frame_count(),
                 src.frame_count_known() ? "" : "，流式未知");
+
+    // ★ `--dop` 的实情自报（不变量 3）★
+    //   软件**无法**判断设备是否真的识别 DoP 标记 —— 这一点旧仓库在同款卡上已经确认过。
+    if (src.kind() == "DSF/DoP" && opt.dop) {
+        std::printf(
+            "DoP 提示  : 软件**无法**判断设备是否识别 DoP 标记（需看 DAC 面板的 DSD 指示或试听）。\n"
+            "            本机同款卡（MUSILAND Monitor 06 PLUS）实测：**不识别** ⇒ 会把 DoP 当普通 PCM 解\n"
+            "            ⇒ 听到的是**满幅噪声**而不是音乐。要音乐请用 --asio（native DSD）。\n");
+    }
     const double file_seconds =
         (src.frame_count_known() && src.rate() > 0)
             ? static_cast<double>(src.frame_count()) / static_cast<double>(src.rate())

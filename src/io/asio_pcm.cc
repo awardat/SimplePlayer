@@ -980,10 +980,66 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
     step("[DSD 2/6] ASIOInit");
     if (asio->init(nullptr) == ASIOFalse) { return fail("ASIO init 失败"); }
 
+    // ★ 收尾守卫（2026-10-20 补）★ 切过 DSD 之后，**任何**离开路径（正常结束 / 失败 / 中断）都必须：
+    //   stop → disposeBuffers → 切回 **PCM 格式** → 恢复切之前的**采样率**，并回读作为见证。
+    //   原来这里只有 stop + disposeBuffers ⇒ 驱动停在 DSD、系统回不到默认 PCM
+    //   （用户实测 2026-10-20：面板一直显示 2.824M DSD，且能听到残余底噪）。
+    struct DsdRestore {
+        IASIO* asio = nullptr;
+        DsdNativeState* st = nullptr;
+        DsdNativeResult* out = nullptr;
+        ASIOSampleRate rate_before = 0.0;
+        ASIOSampleRate restore_rate = 0.0;   // 0 = 用 rate_before
+        bool switched = false;
+        bool buffers = false;
+        bool started = false;
+        bool done = false;
+        void finish() {
+            if (done || asio == nullptr) { return; }
+            done = true;
+            if (st != nullptr) { st->running.store(false); }
+            if (started) { (void)asio->stop(); started = false; }
+            if (buffers) { (void)asio->disposeBuffers(); buffers = false; }
+            g_dsd = nullptr;
+            if (!switched) { return; }
+            switched = false;
+            ASIOIoFormat pcm{};
+            pcm.FormatType = kASIOPCMFormat;
+            (void)asio->future(kAsioSetIoFormat, &pcm);
+            const ASIOSampleRate target = (restore_rate > 0.0) ? restore_rate : rate_before;
+            if (target > 0.0) { (void)asio->setSampleRate(target); }
+            ASIOSampleRate rr = 0.0;
+            (void)asio->getSampleRate(&rr);
+            ASIOIoFormat back{};
+            const ASIOError ge = asio->future(kAsioGetIoFormat, &back);
+            const bool read_ok = (ge == ASE_OK || ge == ASE_SUCCESS);
+            if (out != nullptr) {
+                out->rate_before = static_cast<double>(rate_before);
+                out->restore_target = static_cast<double>(target);
+                out->rate_after = static_cast<double>(rr);
+                out->io_format_name_after = read_ok ? describe_io_format(back.FormatType)
+                                                    : std::string("unknown");
+                out->restored = read_ok && (back.FormatType == kASIOPCMFormat) &&
+                                ((target <= 0.0) || (rr == target));
+            }
+            g_dsd = nullptr;
+        }
+        ~DsdRestore() { finish(); }
+    } guard;
+    guard.asio = asio;
+    guard.out = &r;
+    guard.restore_rate = static_cast<ASIOSampleRate>(options.restore_rate);
+
     step("[DSD 4/6] 设采样率（DSD 率 = 载体率 × 16）");
     // ★ 参考 reference/asio_play-完整版.cpp:3-8 —— SDK 的 DSD 章节要求：
     //   ① setSampleRate(**DSD 率**，如 2,822,400) ② 再 kAsioSetIoFormat(DSD) ③ 最后 createBuffers ★
     const ASIOSampleRate dsd_rate = static_cast<ASIOSampleRate>(options.rate * 16.0);
+    {
+        // 记下切之前的采样率（收尾要恢复它，否则系统停在我们设的 DSD 率上）
+        ASIOSampleRate rb = 0.0;
+        (void)asio->getSampleRate(&rb);
+        guard.rate_before = rb;
+    }
     {
         const ASIOError ce = asio->canSampleRate(dsd_rate);
         if (ce != ASE_OK) { return fail("驱动不接受 DSD 率 " + std::to_string(dsd_rate)); }
@@ -1000,6 +1056,7 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
         fmt.FormatType = kASIODSDFormat;
         const ASIOError fe = asio->future(kAsioSetIoFormat, &fmt);
         if (fe != ASE_OK && fe != ASE_SUCCESS) { return fail("驱动拒绝切到 DSD 格式"); }
+        guard.switched = true;   // ⇒ 从这里往后，任何返回都必须经过守卫切回 PCM
         // ★ 切换之后再读类型（切换之前读到的是 PCM 的类型）★
         {
             ASIOChannelInfo info{};
@@ -1011,6 +1068,25 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
             r.sample_type_name = ti.name;
             if (!ti.is_dsd) {
                 return fail("切到 DSD 后驱动报的不是 DSD 类型：" + std::string(ti.name));
+            }
+        }
+        // ★ 切换之后再确认一次采样率（2026-10-21 实测）★ 驱动有时把率留在 **176,400（= 载体率）**上，
+        //   那一次 start 之后 **0 回调** ⇒ 看起来像"驱动不回调"，其实是码率不对。这里重试一次；
+        //   仍然不对就**明确失败**，不要让它变成 5 秒后的"0 回调"（那种报错会把人引向错误方向）。
+        {
+            ASIOSampleRate after = 0.0;
+            (void)asio->getSampleRate(&after);
+            if (after != dsd_rate) {
+                (void)asio->setSampleRate(dsd_rate);
+                ASIOSampleRate again = 0.0;
+                (void)asio->getSampleRate(&again);
+                after = again;
+            }
+            r.actual_rate = static_cast<double>(after);
+            if (after != dsd_rate) {
+                return fail("切到 DSD 后驱动把采样率停在 " + std::to_string(static_cast<double>(after)) +
+                            " Hz（请求 " + std::to_string(dsd_rate) +
+                            "）—— 码率会不对，明确失败（而不是静默播噪声）");
             }
         }
     }
@@ -1038,6 +1114,7 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
     static ASIOCallbacks cb = dsd_callbacks();
     const ASIOError cb_err = asio->createBuffers(infos, options.channels, bpref, &cb);
     if (cb_err != ASE_OK) { return fail("createBuffers 失败"); }
+    guard.buffers = true;
 
     // 每通道一个字节环（时长 ring_ms）
     const std::size_t ring_bytes = static_cast<std::size_t>(
@@ -1053,9 +1130,16 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
     st.infos = infos;
     for (long c = 0; c < options.channels; ++c) { st.ring[c] = rings[static_cast<std::size_t>(c)].get(); }
     g_dsd = &st;
+    guard.st = &st;
 
     step("[DSD 6/6] start");
     if (asio->start() != ASE_OK) { st.running.store(false); g_dsd = nullptr; return fail("ASIO start 失败"); }
+    guard.started = true;
+    // ★ D-2 实测起点：驱动自己的样本时钟（stop 之后可能归零，所以现在取）★
+    ASIOSamples sp0{};
+    ASIOTimeStamp ts0{};
+    const auto t_dsd_begin = std::chrono::steady_clock::now();
+    if (asio->getSamplePosition(&sp0, &ts0) != ASE_OK) { sp0 = {}; }
 
     // ---- 生产者：主线程填环（可以 I/O）；满了就 yield，不 sleep（同 PCM 侧的教训）----
     const std::size_t chunk_cap = 65536;
@@ -1065,6 +1149,12 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
     auto last_progress = std::chrono::steady_clock::now();
     bool stalled = false;
     while (options.pull && (options.max_frames == 0 || pulled_total < options.max_frames)) {
+        // ★ 中断（Ctrl+C）：**以前这里没有这一检查** ⇒ native 路径吞掉中断，只能等整首放完 ★
+        if (options.should_stop && options.should_stop()) {
+            r.interrupted = true;
+            step("收到中断请求 —— 优雅收尾（排空设备缓冲后停止，仍会给出完整自报）");
+            break;
+        }
         // 能写多少：取所有环空间的较小者
         std::size_t space = chunk_cap;
         for (long c = 0; c < options.channels; ++c) {
@@ -1099,7 +1189,10 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
         if (got < want) { break; }
     }
     // 等环排空（或超时）
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(options.timeout_ms);
+    // ★ 期限按**环时长**算，不是 timeout_ms ★（2026-10-20：原来用 5000 ms ⇒ 中断后要干等 4 秒多，
+    //   而环里最多只有 ring_ms 的音频要排空）
+    const unsigned drain_ms = options.ring_ms + 500;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(drain_ms);
     while (std::chrono::steady_clock::now() < deadline) {
         std::size_t avail = 0;
         for (long c = 0; c < options.channels; ++c) {
@@ -1110,9 +1203,25 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
     }
 
     st.running.store(false);
-    (void)asio->stop();
-    (void)asio->disposeBuffers();
-    g_dsd = nullptr;
+    // ★ D-2 实测终点（必须在 stop 之前）★
+    {
+        ASIOSamples sp1{};
+        ASIOTimeStamp ts1{};
+        const auto t_end = std::chrono::steady_clock::now();
+        if (asio->getSamplePosition(&sp1, &ts1) != ASE_OK) { sp1 = sp0; }
+        const double wall = std::chrono::duration<double>(t_end - t_dsd_begin).count();
+        const std::uint64_t n0 = asio_sample_count(sp0);
+        const std::uint64_t n1 = asio_sample_count(sp1);
+        const std::uint64_t delta = (n1 > n0) ? (n1 - n0) : 0;
+        r.driver_samples = delta;
+        if (wall > 0.0) { r.driver_rate = static_cast<double>(delta) / wall; }
+        const std::uint64_t written = st.bytes.load();   // ★ 两通道**合计**字节 ★
+        const std::uint64_t chans = (options.channels > 0) ? static_cast<std::uint64_t>(options.channels) : 1;
+        const double our_bits = static_cast<double>(written / chans) * 8.0;   // 每通道字节 → 位
+        if (wall > 0.0) { r.our_rate = our_bits / wall; }
+        r.driver_vs_written = (our_bits != 0.0) ? (static_cast<double>(delta) / our_bits) : 0.0;
+    }
+    guard.finish();   // ★ 收尾：stop → disposeBuffers → 切回 PCM → 恢复采样率（并回读见证）★
 
     r.frames_written = st.bytes.load();
     r.callbacks = st.callbacks.load();
