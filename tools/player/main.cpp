@@ -405,10 +405,100 @@ int do_dsf_info(const Options& opt) {
     hrp::io::DsfReader reader;
     std::string err;
     if (!reader.open(opt.dsf_info, &err)) {
-        std::fprintf(stderr, "  DSF 解析失败：%s\n", err.c_str());
+        if (opt.json) {
+            std::printf("{\"ok\":false,\"error\":");
+            print_json_string(err);
+            std::printf("}\n");
+        } else {
+            std::fprintf(stderr, "  DSF 解析失败：%s\n", err.c_str());
+        }
         return 1;
     }
     const hrp::io::DsfFormat& f = reader.format();
+    hrp::io::DsfDopStream stream;
+    std::string derr;
+    const bool dop_ok = stream.open(opt.dsf_info, &derr);
+
+    // 转储（若要求）
+    bool dump_ok = true;
+    std::uint64_t dumped_frames = 0;
+    std::uint64_t marker_bad = 0;
+    if (!opt.dump_dop.empty()) {
+        if (!dop_ok) {
+            dump_ok = false;
+        } else {
+            std::FILE* out = std::fopen(opt.dump_dop.c_str(), "wb");
+            if (out == nullptr) {
+                dump_ok = false;
+            } else {
+                const std::size_t chunk = 8192;
+                std::vector<std::uint8_t> buf(chunk * f.channels * 3u, 0);
+                const std::uint64_t limit =
+                    (opt.dump_frames == 0) ? stream.total_frames() : opt.dump_frames;
+                while (dumped_frames < limit) {
+                    const std::size_t want = static_cast<std::size_t>(
+                        ((limit - dumped_frames) < chunk) ? (limit - dumped_frames) : chunk);
+                    const std::size_t got = stream.read(buf.data(), want);
+                    if (got == 0) { break; }
+                    for (std::size_t k = 0; k < got; ++k) {
+                        const std::uint8_t expect = hrp::io::dop_marker_for(
+                            static_cast<std::size_t>(dumped_frames + k));
+                        for (unsigned c = 0; c < f.channels; ++c) {
+                            if (buf[(k * f.channels + c) * 3u] != expect) { ++marker_bad; }
+                        }
+                    }
+                    std::fwrite(buf.data(), 1, got * f.channels * 3u, out);
+                    dumped_frames += got;
+                }
+                std::fclose(out);
+            }
+        }
+    }
+
+    const char* verdict = (!opt.dump_dop.empty())
+                              ? ((dump_ok && marker_bad == 0 && dumped_frames > 0) ? "PASS" : "FAIL")
+                              : "PASS";
+
+    if (opt.json) {
+        std::printf("{\"ok\":true,\"file\":");
+        print_json_string(opt.dsf_info);
+        std::printf(",\"dsd_rate\":%u,\"dsd_multiple_of_44k1\":%u,\"channels\":%u",
+                    f.dsd_rate, f.dsd_multiple_of_44k1(), f.channels);
+        std::printf(",\"sample_count\":%llu,\"data_samples\":%llu,\"sample_count_matches\":%s",
+                    static_cast<unsigned long long>(f.sample_count),
+                    static_cast<unsigned long long>(f.data_samples),
+                    f.sample_count_matches ? "true" : "false");
+        std::printf(",\"seconds\":%.6f,\"block_size\":%u,\"blocks\":%llu,\"partial_bytes\":%llu",
+                    f.seconds(), f.block_size, static_cast<unsigned long long>(f.blocks),
+                    static_cast<unsigned long long>(f.partial_bytes));
+        std::printf(",\"data_bytes\":%llu,\"leftover_bytes\":%llu,\"metadata_offset\":%llu",
+                    static_cast<unsigned long long>(f.data_bytes),
+                    static_cast<unsigned long long>(f.leftover_bytes),
+                    static_cast<unsigned long long>(f.metadata_offset));
+        std::printf(",\"dop_available\":%s", dop_ok ? "true" : "false");
+        if (dop_ok) {
+            std::printf(",\"dop_carrier_rate\":%u,\"dop_total_frames\":%llu",
+                        stream.carrier_rate(), static_cast<unsigned long long>(stream.total_frames()));
+        } else {
+            std::printf(",\"dop_error\":");
+            print_json_string(derr);
+        }
+        if (!opt.dump_dop.empty()) {
+            std::printf(",\"dump\":{\"path\":");
+            print_json_string(opt.dump_dop);
+            std::printf(",\"frames\":%llu,\"bytes\":%llu,\"marker_bad\":%llu,\"verdict\":",
+                        static_cast<unsigned long long>(dumped_frames),
+                        static_cast<unsigned long long>(dumped_frames * f.channels * 3u),
+                        static_cast<unsigned long long>(marker_bad));
+            print_json_string(verdict);
+            std::printf("}");
+        }
+        std::printf(",\"verdict\":");
+        print_json_string(verdict);
+        std::printf("}\n");
+        return (verdict[0] == 'P') ? 0 : 1;
+    }
+
     std::printf("=== DSF 干跑（不播放）===\n");
     std::printf("文件      : %s\n", opt.dsf_info.c_str());
     std::printf("DSD 率    : %u Hz（DSD%u，44.1k 族）\n", f.dsd_rate, f.dsd_multiple_of_44k1());
@@ -427,53 +517,18 @@ int do_dsf_info(const Options& opt) {
         std::printf("元数据    : 有（偏移 %llu，已按指针止于 data 块）\n",
                     static_cast<unsigned long long>(f.metadata_offset));
     }
-    hrp::io::DsfDopStream stream;
-    std::string derr;
-    const bool dop_ok = stream.open(opt.dsf_info, &derr);
     std::printf("DoP 载体  : %s\n", dop_ok ? stream.note().c_str() : ("不可用 —— " + derr).c_str());
     if (!opt.dump_dop.empty()) {
-        if (!dop_ok) {
-            std::fprintf(stderr, "  不能转储：DoP 不可用\n");
-            return 1;
-        }
-        std::FILE* out = std::fopen(opt.dump_dop.c_str(), "wb");
-        if (out == nullptr) {
-            std::fprintf(stderr, "  打不开输出文件：%s\n", opt.dump_dop.c_str());
-            return 1;
-        }
-        const std::size_t chunk = 8192;
-        std::vector<std::uint8_t> buf(chunk * f.channels * 3u, 0);
-        std::uint64_t frames_written = 0;
-        std::uint64_t marker_bad = 0;
-        const std::uint64_t limit = (opt.dump_frames == 0) ? stream.total_frames() : opt.dump_frames;
-        while (frames_written < limit) {
-            const std::size_t want = static_cast<std::size_t>(
-                ((limit - frames_written) < chunk) ? (limit - frames_written) : chunk);
-            const std::size_t got = stream.read(buf.data(), want);
-            if (got == 0) { break; }
-            // 标记自检（每帧每通道的第 0 字节）
-            for (std::size_t k = 0; k < got; ++k) {
-                const std::uint8_t expect = hrp::io::dop_marker_for(
-                    static_cast<std::size_t>(frames_written + k));
-                for (unsigned c = 0; c < f.channels; ++c) {
-                    if (buf[(k * f.channels + c) * 3u] != expect) { ++marker_bad; }
-                }
-            }
-            std::fwrite(buf.data(), 1, got * f.channels * 3u, out);
-            frames_written += got;
-        }
-        std::fclose(out);
         std::printf("\n=== DoP 转储 ===\n");
         std::printf("输出      : %s\n", opt.dump_dop.c_str());
         std::printf("帧数      : %llu（%llu 字节，%u 字节/帧）\n",
-                    static_cast<unsigned long long>(frames_written),
-                    static_cast<unsigned long long>(frames_written * f.channels * 3u),
+                    static_cast<unsigned long long>(dumped_frames),
+                    static_cast<unsigned long long>(dumped_frames * f.channels * 3u),
                     f.channels * 3u);
-        std::printf("标记自检  : %s\n", marker_bad == 0 ? "全部交替正确 ✓" : "★ 有错 ✗");
-        std::printf("判定      : %s\n", (marker_bad == 0 && frames_written > 0) ? "PASS" : "FAIL");
-        return (marker_bad == 0 && frames_written > 0) ? 0 : 1;
+        std::printf("标记自检  : %s\n", (dump_ok && marker_bad == 0) ? "全部交替正确 ✓" : "★ 有错 ✗");
+        std::printf("判定      : %s\n", verdict);
     }
-    return 0;
+    return (verdict[0] == 'P') ? 0 : 1;
 }
 
 
