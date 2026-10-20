@@ -45,25 +45,32 @@ constexpr long kMaxChannels = 32;  // ASIO 常见上限；回调里用定长数�
 SampleTypeInfo describe_sample_type_impl(long asio_sample_type) {
     switch (asio_sample_type) {
         case ASIOSTInt16LSB:
-            return {"ASIOSTInt16LSB", 16, 0, false};
+            return {"ASIOSTInt16LSB", 16, 0, false, false, 0};
         case ASIOSTInt24LSB:
-            return {"ASIOSTInt24LSB", 24, 0, false};
+            return {"ASIOSTInt24LSB", 24, 0, false, false, 0};
         case ASIOSTInt32LSB:
-            return {"ASIOSTInt32LSB", 32, 0, false};
+            return {"ASIOSTInt32LSB", 32, 0, false, false, 0};
         case ASIOSTInt32LSB16:
-            return {"ASIOSTInt32LSB16", 32, 16, false};
+            return {"ASIOSTInt32LSB16", 32, 16, false, false, 0};
         case ASIOSTInt32LSB18:
-            return {"ASIOSTInt32LSB18", 32, 18, false};
+            return {"ASIOSTInt32LSB18", 32, 18, false, false, 0};
         case ASIOSTInt32LSB20:
-            return {"ASIOSTInt32LSB20", 32, 20, false};
+            return {"ASIOSTInt32LSB20", 32, 20, false, false, 0};
         case ASIOSTInt32LSB24:
-            return {"ASIOSTInt32LSB24", 32, 24, false};
+            return {"ASIOSTInt32LSB24", 32, 24, false, false, 0};
         case ASIOSTFloat32LSB:
-            return {"ASIOSTFloat32LSB", 32, 0, true};
+            return {"ASIOSTFloat32LSB", 32, 0, true, false, 0};
         case ASIOSTFloat64LSB:
-            return {"ASIOSTFloat64LSB", 64, 0, true};
+            return {"ASIOSTFloat64LSB", 64, 0, true, false, 0};
+        // ★ DSD 载体（计划 §8.3 D-1）：32/33 = 1 位 DSD、40 = 8 位 DSD ★
+        case ASIOSTDSDInt8LSB1:
+            return {"ASIOSTDSDInt8LSB1", 1, 1, false, true, -1};   // 32：1 位、LSB first
+        case ASIOSTDSDInt8MSB1:
+            return {"ASIOSTDSDInt8MSB1", 1, 1, false, true, +1};   // 33：1 位、MSB first
+        case ASIOSTDSDInt8NER8:
+            return {"ASIOSTDSDInt8NER8", 8, 8, false, true, 0};    // 40：8 位 DSD（每字节 8 个 1 位样本）
         default:
-            return {"unknown", 0, 0, false};
+            return {"unknown", 0, 0, false, false, 0};
     }
 }
 

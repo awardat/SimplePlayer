@@ -139,6 +139,15 @@ struct SampleTypeInfo {
     unsigned container_bits = 0;  // 0 = 不支持
     unsigned valid_bits = 0;      // 0 = 与容器相同
     bool is_float = false;
+    // ★ DSD 载体（计划 §8.3 D-1）★
+    bool is_dsd = false;          // 32/33 = 1 位 DSD；40 = 8 位 DSD
+    int bit_order = 0;            // +1 = MSB first；-1 = LSB first；0 = 不适用
+    // DSD 的"每字节几个 1 位样本"：32/33 是 1，40 是 8
+    [[nodiscard]] unsigned dsd_bits_per_byte() const noexcept {
+        return (container_bits == 8) ? 8u : 1u;
+    }
+    // 是否"纯 1 位流"（每字节 1 个样本）—— DoP/原生都按字节搬运，这个值决定打包方式
+    [[nodiscard]] bool dsd_is_1bit_per_byte() const noexcept { return is_dsd && container_bits == 1; }
 };
 [[nodiscard]] SampleTypeInfo describe_sample_type(long asio_sample_type);
 
