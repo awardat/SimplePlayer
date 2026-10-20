@@ -1,0 +1,232 @@
+// DSF 解析器的判据（M4 第一步）
+//
+// 三件事必须被钉住：
+//   ① **按块交错**要读对：文件里是 `ch0 的 4096 字节 → ch1 的 4096 字节`，
+//      读出来必须变成 `[ch0 连续][ch1 连续]` —— 按逐样本读会得到**完全错误的波形**，而它
+//      "不报错、不欠载"，是最典型的一类静默错误（计划 §8.3 D-2 同族）。
+//   ② **真样本的现实情况**：`data` 块可能比"样本数×通道÷8"多出尾部字节（实测 192），
+//      文件末尾还可能有 ID3 ⇒ 以块为准、尾巴跳过并自报、不能越界读。
+//   ③ **坏文件必须明确失败**（magic 错、块长度错、样本数不对齐、截断）。
+
+#include "test_framework.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#include <hrp/dsf_reader.hpp>
+
+using hrp::io::DsfFormat;
+using hrp::io::DsfReader;
+
+namespace {
+
+std::string fixture_path(const char* name) {
+    const std::filesystem::path d = std::filesystem::current_path() / "sp_test_fixtures";
+    std::error_code ec;
+    std::filesystem::create_directories(d, ec);
+    return (d / name).string();
+}
+
+void put_u32(std::vector<std::uint8_t>& v, std::uint32_t x) {
+    v.push_back(static_cast<std::uint8_t>(x & 0xFF));
+    v.push_back(static_cast<std::uint8_t>((x >> 8) & 0xFF));
+    v.push_back(static_cast<std::uint8_t>((x >> 16) & 0xFF));
+    v.push_back(static_cast<std::uint8_t>((x >> 24) & 0xFF));
+}
+void put_u64(std::vector<std::uint8_t>& v, std::uint64_t x) {
+    put_u32(v, static_cast<std::uint32_t>(x & 0xFFFFFFFFull));
+    put_u32(v, static_cast<std::uint32_t>((x >> 32) & 0xFFFFFFFFull));
+}
+
+// 合成一个 DSF：ch0 全 0xA5、ch1 全 0x5A、1 个块/通道（= block*8 个 1 位样本/通道）
+// extra_tail：在 data 块里额外塞多少字节（模拟真样本的"尾巴"）
+// sample_override：非 0 时用它替换头里的每通道样本数（用来造"不对齐"的坏文件）
+// bad_magic：把 DSD 标识写坏
+std::string build_dsf(unsigned channels, unsigned block, std::uint64_t extra_tail,
+                      std::uint64_t sample_override, bool bad_magic, unsigned blocks = 1) {
+    const std::uint64_t samples = (sample_override != 0)
+                                      ? sample_override
+                                      : static_cast<std::uint64_t>(block) * 8u * blocks;
+    std::vector<std::uint8_t> data;
+    // 每块用不同图样（块 0 = 0xA5/0x5A，块 1 = 0xA6/0x5B …）⇒ 跨块去交错才真被测到 ✓
+    for (unsigned b = 0; b < blocks; ++b) {
+        for (unsigned c = 0; c < channels; ++c) {
+            const std::uint8_t v = static_cast<std::uint8_t>(((c == 0) ? 0xA5 : 0x5A) + b);
+            data.insert(data.end(), block, v);
+        }
+    }
+    data.insert(data.end(), static_cast<std::size_t>(extra_tail), 0x00);
+
+    std::vector<std::uint8_t> f;
+    f.insert(f.end(), {'D', 'S', 'D', ' '});
+    put_u64(f, 28);                                     // DSD 块长度
+    const std::uint64_t total = 28 + 52 + 12 + data.size();
+    put_u64(f, total);                                  // 文件总长
+    put_u64(f, 0);                                      // 无元数据
+    f.insert(f.end(), {'f', 'm', 't', ' '});
+    put_u64(f, 52);
+    put_u32(f, 1);                                      // 版本
+    put_u32(f, 0);                                      // 格式 ID
+    put_u32(f, channels);                               // 通道类型（2 = stereo）
+    put_u32(f, channels);
+    put_u32(f, 2822400);                                // DSD64
+    put_u32(f, 1);                                      // 每样本 1 位
+    put_u64(f, samples);
+    put_u32(f, block);
+    put_u32(f, 0);                                      // 保留
+    f.insert(f.end(), {'d', 'a', 't', 'a'});
+    put_u64(f, 12 + data.size());
+    f.insert(f.end(), data.begin(), data.end());
+    if (bad_magic) { f[0] = 'X'; }
+    return std::string(reinterpret_cast<const char*>(f.data()), f.size());
+}
+
+std::string write_fixture(const char* name, const std::string& bytes) {
+    const std::string p = fixture_path(name);
+    std::FILE* fp = std::fopen(p.c_str(), "wb");
+    if (fp == nullptr) { return {}; }
+    std::fwrite(bytes.data(), 1, bytes.size(), fp);
+    std::fclose(fp);
+    return p;
+}
+
+}  // namespace
+
+HRP_TEST(dsf_reader_deinterleaves_blocks_per_channel) {
+    // ★ 核心判据：按块交错必须去交错成"每通道连续" ★
+    // 若实现按"逐样本"读（或漏掉块偏移），这里读到的 ch1 会变成 ch0 的重复/交错错位 ⇒ 必然不等 ✓
+    const std::string p = write_fixture("hrp_dsf_basic.dsf", build_dsf(2, 4096, 0, 0, false));
+    HRP_CHECK_EQ(p.empty(), false);
+    DsfReader r;
+    std::string err;
+    HRP_CHECK_EQ(r.open(p, &err), true);
+    HRP_CHECK_EQ(r.format().channels, 2u);
+    HRP_CHECK_EQ(r.format().dsd_rate, 2822400u);
+    HRP_CHECK_EQ(r.format().bits_per_sample, 1u);
+    HRP_CHECK_EQ(r.format().block_size, 4096u);
+    HRP_CHECK_EQ(r.format().blocks, static_cast<std::uint64_t>(1));
+    HRP_CHECK_EQ(r.format().leftover_bytes, static_cast<std::uint64_t>(0));
+    HRP_CHECK_EQ(r.format().dsd_multiple_of_44k1(), 64u);   // DSD64
+
+    std::vector<std::uint8_t> dst(4096 * 2, 0);
+    const std::size_t got = r.read(dst.data(), 4096);
+    HRP_CHECK_EQ(got, static_cast<std::size_t>(4096));
+    bool ch0_ok = true;
+    bool ch1_ok = true;
+    for (std::size_t i = 0; i < 4096; ++i) {
+        if (dst[i] != 0xA5) { ch0_ok = false; }
+        if (dst[4096 + i] != 0x5A) { ch1_ok = false; }
+    }
+    HRP_CHECK_EQ(ch0_ok, true);
+    HRP_CHECK_EQ(ch1_ok, true);
+    HRP_CHECK_EQ(r.read(dst.data(), 4096), static_cast<std::size_t>(0));   // 已读完
+    std::error_code ec;
+    std::filesystem::remove(p, ec);
+}
+
+HRP_TEST(dsf_reader_reports_and_skips_trailing_bytes) {
+    // 真样本的实测几何就是这一种：data 块 = 整块 + 最后一块的"部分字节"（实测 96 字节/通道）。
+    // 这里造 192 字节尾巴（= 2 通道 × 96）⇒ 必须被识别为"不完整的最后一块"，而不是当整块读 ✓
+    const std::string p = write_fixture("hrp_dsf_tail.dsf", build_dsf(2, 4096, 192, 0, false));
+    DsfReader r;
+    std::string err;
+    HRP_CHECK_EQ(r.open(p, &err), true);
+    HRP_CHECK_EQ(r.format().blocks, static_cast<std::uint64_t>(2));      // 1 整块 + 1 部分块
+    HRP_CHECK_EQ(r.format().partial_bytes, static_cast<std::uint64_t>(96));
+    HRP_CHECK_EQ(r.format().data_samples, static_cast<std::uint64_t>(4096ull * 8ull + 96ull * 8ull));
+    HRP_CHECK_EQ(r.format().sample_count_matches, false);                // 头里还是 32768 ⇒ 不一致 ✓
+    std::vector<std::uint8_t> dst(4096 * 2, 0);
+    HRP_CHECK_EQ(r.read(dst.data(), 4096), static_cast<std::size_t>(4096));   // 整块
+    HRP_CHECK_EQ(r.read(dst.data(), 4096), static_cast<std::size_t>(96));     // 部分块
+    HRP_CHECK_EQ(r.read(dst.data(), 4096), static_cast<std::size_t>(0));
+    std::error_code ec;
+    std::filesystem::remove(p, ec);
+}
+
+HRP_TEST(dsf_reader_accepts_multiple_blocks) {
+    // 两块/通道，每块图样不同 ⇒ 块交错的偏移公式必须跨块也对：
+    //   (byte_index/block)*block*ch + c*block + in_block ✓
+    const std::string p = write_fixture("hrp_dsf_two_blocks.dsf", build_dsf(2, 4096, 0, 0, false, 2));
+    DsfReader r;
+    std::string err;
+    HRP_CHECK_EQ(r.open(p, &err), true);
+    HRP_CHECK_EQ(r.format().blocks, static_cast<std::uint64_t>(2));
+    std::vector<std::uint8_t> dst(4096 * 2, 0);
+    HRP_CHECK_EQ(r.read(dst.data(), 4096), static_cast<std::size_t>(4096));
+    HRP_CHECK_EQ(dst[0], static_cast<std::uint8_t>(0xA5));      // 块 0 / ch0
+    HRP_CHECK_EQ(dst[4096], static_cast<std::uint8_t>(0x5A));   // 块 0 / ch1
+    HRP_CHECK_EQ(r.read(dst.data(), 4096), static_cast<std::size_t>(4096));
+    HRP_CHECK_EQ(dst[0], static_cast<std::uint8_t>(0xA6));      // 块 1 / ch0 ✓
+    HRP_CHECK_EQ(dst[4096], static_cast<std::uint8_t>(0x5B));   // 块 1 / ch1 ✓
+    HRP_CHECK_EQ(r.read(dst.data(), 4096), static_cast<std::size_t>(0));
+    std::error_code ec;
+    std::filesystem::remove(p, ec);
+}
+
+HRP_TEST(dsf_reader_rejects_broken_files) {
+    DsfReader r;
+    std::string err;
+    // magic 错
+    const std::string p1 = write_fixture("hrp_dsf_badmagic.dsf", build_dsf(2, 4096, 0, 0, true));
+    HRP_CHECK_EQ(r.open(p1, &err), false);
+    HRP_CHECK_EQ(err.empty(), false);
+    // data 块的尾部字节不能被通道数整除（3 通道 + 1 字节尾巴）
+    const std::string p2 = write_fixture("hrp_dsf_ragged.dsf", build_dsf(3, 4096, 1, 0, false));
+    HRP_CHECK_EQ(r.open(p2, &err), false);
+    HRP_CHECK_EQ(err.find("通道数整除") != std::string::npos, true);
+    // 截断（只剩 DSD 块）
+    const std::string p3 = fixture_path("hrp_dsf_truncated.dsf");
+    {
+        std::FILE* fp = std::fopen(p3.c_str(), "wb");
+        HRP_CHECK_EQ(fp != nullptr, true);
+        const std::string head = build_dsf(2, 4096, 0, 0, false).substr(0, 28);
+        std::fwrite(head.data(), 1, head.size(), fp);
+        std::fclose(fp);
+    }
+    HRP_CHECK_EQ(r.open(p3, &err), false);
+    std::error_code ec;
+    std::filesystem::remove(p1, ec);
+    std::filesystem::remove(p2, ec);
+    std::filesystem::remove(p3, ec);
+}
+
+HRP_TEST(dsf_reader_reads_real_sample_header) {
+    // 真样本（res 下那份）：只读头。**不断言硬编码的块数/样本数** ——
+    // 实测发现该文件的 sample_count 与 data 块不一致（计划 §8.3-补）⇒ 只断言稳定事实 + 打印几何。
+    const char* cands[] = {
+        "res/05 - Symphony No. 4 in F minor, op. 36_ 1. Andante sostenuto - Moderato con anima.dsf",
+        "../res/05 - Symphony No. 4 in F minor, op. 36_ 1. Andante sostenuto - Moderato con anima.dsf",
+        "../../res/05 - Symphony No. 4 in F minor, op. 36_ 1. Andante sostenuto - Moderato con anima.dsf",
+    };
+    std::string found;
+    for (const char* c : cands) {
+        std::error_code ec;
+        if (std::filesystem::exists(c, ec)) { found = c; break; }
+    }
+    if (found.empty()) {
+        std::printf("  [skip] 真 DSF 样本不在预期位置（合成夹具已覆盖解析逻辑）\n");
+        return;
+    }
+    DsfReader r;
+    std::string err;
+    const bool ok = r.open(found, &err);
+    if (!ok) { std::printf("  [open 失败] %s\n", err.c_str()); }
+    HRP_CHECK_EQ(ok, true);
+    const DsfFormat& f = r.format();
+    HRP_CHECK_EQ(f.channels, 2u);
+    HRP_CHECK_EQ(f.dsd_rate, 2822400u);
+    HRP_CHECK_EQ(f.dsd_multiple_of_44k1(), 64u);   // DSD64 / 44.1k 族
+    HRP_CHECK_EQ(f.block_size, 4096u);
+    HRP_CHECK_EQ(f.bits_per_sample, 1u);
+    HRP_CHECK_EQ(f.valid(), true);
+    std::printf("  [真样本] 头样本 %llu / 数据支撑 %llu（一致=%d） 块 %llu（末块 %llu 字节） 时长 %.2f 秒 元数据 %llu\n",
+                static_cast<unsigned long long>(f.sample_count),
+                static_cast<unsigned long long>(f.data_samples),
+                f.sample_count_matches ? 1 : 0,
+                static_cast<unsigned long long>(f.blocks),
+                static_cast<unsigned long long>(f.partial_bytes),
+                f.seconds(), static_cast<unsigned long long>(f.metadata_offset));
+}
