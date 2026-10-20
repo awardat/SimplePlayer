@@ -688,7 +688,7 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
                         static_cast<unsigned long long>(res.dump_bytes));
         }
     } else {
-        std::printf("内容转储   : 未要求（设 SP_DUMP_PCM=<路径> 可转储）\n");
+        std::printf("内容转储  : 未要求 —— 它是**环境变量**（不是命令行参数）。要转储请：PowerShell `$env:SP_DUMP_PCM=<路径>`；cmd `set SP_DUMP_PCM=<路径>`\n");
     }
     if (!res.note.empty()) {
         std::printf("说明       : %s\n", res.note.c_str());
@@ -1306,7 +1306,7 @@ int main(int argc, char** argv) {
                         static_cast<unsigned long long>(st.dump_bytes));
         }
     } else {
-        std::printf("内容转储  : 未要求（设 SP_DUMP_PCM=<路径> 可转储）\n");
+        std::printf("内容转储  : 未要求 —— 它是**环境变量**（不是命令行参数）。要转储请：PowerShell `$env:SP_DUMP_PCM=<路径>`；cmd `set SP_DUMP_PCM=<路径>`\n");
     }
     const bool interrupted = g_interrupted.load();
     const bool complete = interrupted || (source_limit == 0) || (src.produced() >= source_limit) ||
