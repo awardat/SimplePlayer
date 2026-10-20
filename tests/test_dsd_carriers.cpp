@@ -47,11 +47,26 @@ HRP_TEST(dsd_carriers_dop64_needs_176k24) {
 }
 
 HRP_TEST(dsd_carriers_rejects_low_bit_depth_despite_rate) {
-    // ★ 牙：只有 176.4k 但 16 位 ⇒ DoP64 不可用（DoP 的载体必须 ≥24 有效位）
-    const auto caps = make_caps(true, {fmt(44100, 16, 0), fmt(176400, 16, 0)});
-    const DsdCarrierSupport s = hrp::io::evaluate_dsd_carriers(caps);
-    HRP_CHECK_EQ(s.dop64, false);
-    HRP_CHECK_EQ(s.dop128, false);
+    // 176.4k 但**容器只有 16 位** ⇒ 不可用
+    {
+        const auto caps = make_caps(true, {fmt(176400, 16, 0)});
+        const DsdCarrierSupport s = hrp::io::evaluate_dsd_carriers(caps);
+        HRP_CHECK_EQ(s.dop64, false);
+        HRP_CHECK_EQ(s.dop128, false);
+    }
+    // ★ 真正的牙：**32 位容器 + 只有 16 位有效** ⇒ 也必须判不可用 ★
+    //   （只看容器位宽的实现会放行 —— 这正是本判据要抓的错）
+    {
+        const auto caps = make_caps(true, {fmt(176400, 32, 16)});
+        const DsdCarrierSupport s = hrp::io::evaluate_dsd_carriers(caps);
+        HRP_CHECK_EQ(s.dop64, false);
+    }
+    // 对照：32 容器 + 24 有效 ⇒ 可用
+    {
+        const auto caps = make_caps(true, {fmt(176400, 32, 24)});
+        const DsdCarrierSupport s = hrp::io::evaluate_dsd_carriers(caps);
+        HRP_CHECK_EQ(s.dop64, true);
+    }
 }
 
 HRP_TEST(dsd_carriers_none_when_only_96k) {
