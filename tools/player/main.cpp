@@ -794,6 +794,46 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
     popt.max_frames = out_limit;
     popt.stall_ms = opt.stall_ms;
     popt.dsd_probe = (src.kind() == "DSF/DoP");   // .dsf + --asio ⇒ 只做 DSD 能力探测
+    // ★ M4：.dsf + --asio ⇒ 走 native DSD（类型 33 = MSB-first，本实现按此写；不是 33 会明确失败）★
+    if (src.kind() == "DSF/DoP") {
+        hrp::io::DsfReader dsf;
+        std::string derr;
+        if (!dsf.open(opt.path, &derr)) {
+            std::fprintf(stderr, "  DSF 打开失败：%s\n", derr.c_str());
+            return 1;
+        }
+        const unsigned ch = dsf.format().channels;
+        hrp::io::asio::DsdNativeOptions dopts;
+        dopts.driver = opt.asio_driver;
+        dopts.rate = 176400.0;                       // 载体率（真机答案）
+        dopts.channels = static_cast<long>(ch);
+        dopts.max_frames = (opt.seconds > 0.0)
+                               ? static_cast<std::uint64_t>(opt.seconds * dopts.rate)
+                               : 0;
+        std::vector<std::uint8_t> raw(static_cast<std::size_t>(ch) * 65536, 0);
+        dopts.pull = [&](std::uint8_t* const* dst, std::size_t frames) -> std::size_t {
+            const std::size_t got = dsf.read(raw.data(), frames);   // 每通道 frames 字节（已去交错）
+            for (unsigned c = 0; c < ch; ++c) {
+                std::memcpy(dst[c], raw.data() + static_cast<std::size_t>(c) * frames, got);
+                hrp::io::dsf_reverse_bits(dst[c], got);              // LSB-first → MSB-first（类型 33）
+            }
+            return got;
+        };
+        dopts.on_step = [](const std::string& s) { std::printf("  [步骤] %s\n", s.c_str()); };
+        const hrp::io::asio::DsdNativeResult res = hrp::io::asio::play_dsd_native(dopts);
+        std::printf("\n=== 结果（ASIO native DSD）===\n");
+        std::printf("驱动        : %s\n", res.driver_name.c_str());
+        std::printf("DSD 率      : %.0f Hz（请求 2822400 = 载体率 176400 × 16）\n", res.actual_rate);
+        std::printf("采样类型    : %s（ASIOSampleType %ld）\n", res.sample_type_name.c_str(), res.sample_type);
+        std::printf("缓冲        : %ld 字节/通道\n", res.buffer_frames);
+        std::printf("回调/写出   : %llu 次 / %llu 字节（每通道合计）\n",
+                    static_cast<unsigned long long>(res.callbacks),
+                    static_cast<unsigned long long>(res.frames_written));
+        std::printf("判定        : %s\n", res.ok ? "PASS" : "FAIL");
+        if (!res.ok) { std::printf("原因        : %s\n", res.error.c_str()); }
+        return res.ok ? 0 : 1;
+    }
+
     popt.should_stop = []() { return g_interrupted.load(); };
     popt.on_step = [](const std::string& s) {
         std::printf("  [步骤] %s\n", s.c_str());

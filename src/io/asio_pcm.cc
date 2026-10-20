@@ -12,6 +12,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include <array>
 #include <windows.h>
 #include <objbase.h>
 
@@ -29,6 +30,7 @@
 #include <thread>
 #include <vector>
 
+#include <hrp/byte_ring.hpp>
 #include <hrp/asio_info.hpp>
 #include <hrp/asio_pcm.hpp>
 #include <hrp/pcm_format.hpp>
@@ -880,6 +882,242 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
             r.error = "发生 " + std::to_string(r.underruns) + " 次欠载（环形缓冲供不上）";
         }
     }
+    return r;
+}
+
+}  // namespace hrp::io::asio
+
+namespace hrp::io::asio {
+
+// ============================================================================
+// native DSD 播放（M4-U3）
+// ============================================================================
+// 口径来自真机实测（计划 §8.7-⑤）：DSD 模式下驱动按 **176,400 样本/秒、每个样本 8 个 DSD 位** 计；
+// bufferSize = 32,768 样本/通道（185.7 ms）；`bufferInfos[i].buffers[idx]` 是**字节指针**。
+// 生产者（本函数的主线程）做文件 I/O；`bufferSwitch` **只做内存拷贝**（M1-f 纪律）。
+namespace {
+
+constexpr unsigned kMaxCh = 8;
+// DSD 静音图样（MSB-first，即类型 33 的字节值）
+constexpr std::uint8_t kDsdSilenceMsb1 = 0x69;
+
+struct DsdNativeState {
+    hrp::io::ByteRing* ring[kMaxCh] = {};
+    unsigned channels = 2;
+    long buffer_bytes = 0;
+    ASIOBufferInfo* infos = nullptr;
+    std::atomic<std::uint64_t> callbacks{0};
+    std::atomic<std::uint64_t> bytes{0};
+    std::atomic<bool> running{true};
+};
+
+DsdNativeState* g_dsd = nullptr;
+
+void dsd_buffer_switch(long index, ASIOBool /*process_now*/) {
+    DsdNativeState* st = g_dsd;
+    if (st == nullptr || !st->running.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const std::size_t n = static_cast<std::size_t>(st->buffer_bytes);
+    std::uint64_t total = 0;
+    for (unsigned c = 0; c < st->channels; ++c) {
+        auto* dst = static_cast<std::uint8_t*>(st->infos[c].buffers[index]);
+        const std::size_t got = st->ring[c]->read(dst, n);
+        if (got < n) {
+            std::memset(dst + got, kDsdSilenceMsb1, n - got);   // 欠载补 DSD 静音（不补 0 ✗）
+        }
+        total += got;
+    }
+    st->callbacks.fetch_add(1, std::memory_order_relaxed);
+    st->bytes.fetch_add(total, std::memory_order_relaxed);
+}
+
+void dsd_sample_rate_did_change(ASIOSampleRate) {}
+long dsd_asio_message(long selector, long /*value*/, void* /*message*/, double* /*opt*/) {
+    if (selector == kAsioSelectorSupported) { return 1; }
+    if (selector == kAsioEngineVersion) { return 2; }
+    return 0;
+}
+ASIOCallbacks dsd_callbacks() {
+    ASIOCallbacks cb{};
+    cb.bufferSwitch = &dsd_buffer_switch;
+    cb.sampleRateDidChange = &dsd_sample_rate_did_change;
+    cb.asioMessage = &dsd_asio_message;
+    cb.bufferSwitchTimeInfo = nullptr;   // ★ 参考实现：让驱动走最简单的 bufferSwitch ★
+    return cb;
+}
+
+}  // namespace
+
+DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
+    DsdNativeResult r;
+    auto fail = [&r](const std::string& m) { r.error = m; return r; };
+    auto step = [&options](const std::string& m) {
+        if (options.on_step) { options.on_step(m); }
+    };
+
+    ComGuard com;
+    if (FAILED(com.hr) && com.hr != RPC_E_CHANGED_MODE) { return fail("CoInitializeEx 失败"); }
+
+    step("[DSD 1/6] 解析驱动");
+    DriverReport driver;
+    std::string derr;
+    if (!resolve_driver(options.driver, driver, derr)) { return fail(derr); }
+    r.registry_name = driver.registry_name;
+
+    CLSID clsid{};
+    const std::wstring clsid_w = hrp::core::utf8_to_wide(driver.clsid);
+    if (FAILED(::CLSIDFromString(clsid_w.c_str(), &clsid))) { return fail("CLSID 无法解析"); }
+    AsioHandle handle;
+    const HRESULT hr = ::CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, clsid,
+                                          reinterpret_cast<void**>(&handle.asio));
+    if (FAILED(hr) || handle.asio == nullptr) { return fail("CoCreateInstance 失败"); }
+    IASIO* asio = handle.asio;
+    char name[32] = {};
+    (void)asio->getDriverName(name);
+    r.driver_name = name;
+
+    step("[DSD 2/6] ASIOInit");
+    if (asio->init(nullptr) == ASIOFalse) { return fail("ASIO init 失败"); }
+
+    step("[DSD 4/6] 设采样率（DSD 率 = 载体率 × 16）");
+    // ★ 参考 reference/asio_play-完整版.cpp:3-8 —— SDK 的 DSD 章节要求：
+    //   ① setSampleRate(**DSD 率**，如 2,822,400) ② 再 kAsioSetIoFormat(DSD) ③ 最后 createBuffers ★
+    const ASIOSampleRate dsd_rate = static_cast<ASIOSampleRate>(options.rate * 16.0);
+    {
+        const ASIOError ce = asio->canSampleRate(dsd_rate);
+        if (ce != ASE_OK) { return fail("驱动不接受 DSD 率 " + std::to_string(dsd_rate)); }
+        if (asio->setSampleRate(dsd_rate) != ASE_OK) { return fail("setSampleRate(DSD) 失败"); }
+        ASIOSampleRate cur = 0.0;
+        (void)asio->getSampleRate(&cur);
+        r.actual_rate = static_cast<double>(cur);
+        if (cur != dsd_rate) {
+            r.note = "驱动把采样率停在 " + std::to_string(static_cast<double>(cur)) +
+                     " Hz（请求 " + std::to_string(dsd_rate) + "）";
+        }
+        // ② 切 DSD 格式（**必须 rate 之后、createBuffers 之前**）
+        ASIOIoFormat fmt{};
+        fmt.FormatType = kASIODSDFormat;
+        const ASIOError fe = asio->future(kAsioSetIoFormat, &fmt);
+        if (fe != ASE_OK && fe != ASE_SUCCESS) { return fail("驱动拒绝切到 DSD 格式"); }
+        // ★ 切换之后再读类型（切换之前读到的是 PCM 的类型）★
+        {
+            ASIOChannelInfo info{};
+            info.channel = 0;
+            info.isInput = ASIOFalse;
+            if (asio->getChannelInfo(&info) != ASE_OK) { return fail("ASIOGetChannelInfo 失败"); }
+            r.sample_type = static_cast<long>(info.type);
+            const SampleTypeInfo ti = describe_sample_type_impl(r.sample_type);
+            r.sample_type_name = ti.name;
+            if (!ti.is_dsd) {
+                return fail("切到 DSD 后驱动报的不是 DSD 类型：" + std::string(ti.name));
+            }
+        }
+    }
+
+    step("[DSD 3/6] 读通道采样类型");
+    step("[DSD 5/6] createBuffers");
+    long bmin = 0, bmax = 0, bpref = 0, bgran = 0;
+    if (asio->getBufferSize(&bmin, &bmax, &bpref, &bgran) != ASE_OK) { return fail("getBufferSize 失败"); }
+    r.buffer_frames = bpref;
+    // ★ bufferSize 的单位是 **DSD 样本数**（参考实现 reference/asio_play-完整版.cpp:23），
+    //   每 8 个样本 = 1 字节 ⇒ 每通道的**字节数** = bpref / 8 ★
+    const long buffer_bytes = (bpref > 0) ? (bpref / 8) : 0;
+    if (buffer_bytes == 0) { return fail("驱动给的 bufferSize 为 0"); }
+    long ch_in = 0, ch_out = 0;
+    if (asio->getChannels(&ch_in, &ch_out) != ASE_OK) { return fail("getChannels 失败"); }
+    if (ch_out < options.channels) { return fail("输出通道不足"); }
+
+    static ASIOBufferInfo infos[kMaxCh];
+    for (long c = 0; c < options.channels; ++c) {
+        infos[c].isInput = ASIOFalse;
+        infos[c].channelNum = static_cast<long>(c);
+        infos[c].buffers[0] = nullptr;
+        infos[c].buffers[1] = nullptr;
+    }
+    static ASIOCallbacks cb = dsd_callbacks();
+    const ASIOError cb_err = asio->createBuffers(infos, options.channels, bpref, &cb);
+    if (cb_err != ASE_OK) { return fail("createBuffers 失败"); }
+
+    // 每通道一个字节环（时长 ring_ms）
+    const std::size_t ring_bytes = static_cast<std::size_t>(
+        options.rate * static_cast<double>(options.ring_ms) / 1000.0);
+    std::array<std::unique_ptr<hrp::io::ByteRing>, kMaxCh> rings{};
+    for (long c = 0; c < options.channels; ++c) {
+        rings[static_cast<std::size_t>(c)] = std::make_unique<hrp::io::ByteRing>(ring_bytes);
+    }
+
+    DsdNativeState st;
+    st.channels = static_cast<unsigned>(options.channels);
+    st.buffer_bytes = buffer_bytes;
+    st.infos = infos;
+    for (long c = 0; c < options.channels; ++c) { st.ring[c] = rings[static_cast<std::size_t>(c)].get(); }
+    g_dsd = &st;
+
+    step("[DSD 6/6] start");
+    if (asio->start() != ASE_OK) { st.running.store(false); g_dsd = nullptr; return fail("ASIO start 失败"); }
+
+    // ---- 生产者：主线程填环（可以 I/O）；满了就 yield，不 sleep（同 PCM 侧的教训）----
+    const std::size_t chunk_cap = 65536;
+    std::vector<std::uint8_t> chunk(static_cast<std::size_t>(options.channels) * chunk_cap, 0);
+    std::vector<std::uint8_t*> dsts(static_cast<std::size_t>(options.channels), nullptr);
+    std::uint64_t pulled_total = 0;
+    auto last_progress = std::chrono::steady_clock::now();
+    bool stalled = false;
+    while (options.pull && (options.max_frames == 0 || pulled_total < options.max_frames)) {
+        // 能写多少：取所有环空间的较小者
+        std::size_t space = chunk_cap;
+        for (long c = 0; c < options.channels; ++c) {
+            const std::size_t s = rings[static_cast<std::size_t>(c)]->space();
+            if (s < space) { space = s; }
+        }
+        if (options.max_frames != 0) {
+            const std::uint64_t left = options.max_frames - pulled_total;
+            if (left < space) { space = static_cast<std::size_t>(left); }
+        }
+        if (space == 0) {
+            // 看门狗：回调长时间不消费 ⇒ 退出（否则会无限 yield 挂死 ✗）
+            if (std::chrono::steady_clock::now() - last_progress >
+                std::chrono::milliseconds(options.timeout_ms)) {
+                r.note = "★ 回调在 " + std::to_string(options.timeout_ms) +
+                         " ms 内没有消费任何数据（start 后驱动未回调）⇒ 主动退出";
+                stalled = true;
+                break;
+            }
+            std::this_thread::yield();
+            continue;
+        }
+        std::size_t want = space;
+        for (long c = 0; c < options.channels; ++c) { dsts[static_cast<std::size_t>(c)] = chunk.data() + static_cast<std::size_t>(c) * chunk_cap; }
+        const std::size_t got = options.pull(dsts.data(), want);
+        if (got == 0) { break; }
+        for (long c = 0; c < options.channels; ++c) {
+            (void)rings[static_cast<std::size_t>(c)]->write(dsts[static_cast<std::size_t>(c)], got);
+        }
+        pulled_total += got;
+        last_progress = std::chrono::steady_clock::now();
+        if (got < want) { break; }
+    }
+    // 等环排空（或超时）
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(options.timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::size_t avail = 0;
+        for (long c = 0; c < options.channels; ++c) {
+            avail += rings[static_cast<std::size_t>(c)]->available();
+        }
+        if (avail == 0) { break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    st.running.store(false);
+    (void)asio->stop();
+    (void)asio->disposeBuffers();
+    g_dsd = nullptr;
+
+    r.frames_written = st.bytes.load();
+    r.callbacks = st.callbacks.load();
+    r.ok = !stalled;
+    if (stalled && r.error.empty()) { r.error = r.note; }
     return r;
 }
 

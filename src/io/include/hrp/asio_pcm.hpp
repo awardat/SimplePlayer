@@ -69,6 +69,37 @@ struct PcmPlaybackOptions {
     std::function<bool()> should_stop;
 };
 
+// ---- native DSD 播放（M4-U3）----
+// 口径来自真机实测（计划 §8.7-⑤）：驱动在 DSD 模式下把流当作 **176,400 样本/秒、每样本 8 个 DSD 位**，
+// 缓冲 32,768 样本/通道（= 185.7 ms）；`bufferInfos[i].buffers[idx]` 是**字节指针**，每回调拷 bufferSize 字节。
+struct DsdNativeOptions {
+    std::string driver;              // 注册表名或 CLSID；空 = 第一个
+    double rate = 176400.0;          // ★ 载体率（不是 DSD 率）★
+    long channels = 2;
+    std::uint64_t max_frames = 0;    // 每通道的字节数上限；0 = 由 pull 决定
+    unsigned timeout_ms = 5000;
+    unsigned ring_ms = 500;          // 每通道字节环形缓冲的时长
+    // 生产者（**在安全点/主线程调用**，可以做文件 I/O）：把至多 frames 字节/通道写进 dst[ch]
+    std::function<std::size_t(std::uint8_t* const* dst, std::size_t frames)> pull;
+    std::function<void(const std::string&)> on_step;
+};
+struct DsdNativeResult {
+    bool ok = false;
+    std::string error;
+    std::string note;
+    std::string driver_name;
+    std::string registry_name;
+    double actual_rate = 0.0;
+    long sample_type = 0;
+    std::string sample_type_name;
+    long buffer_frames = 0;          // 驱动给的 bufferSize（每通道字节数）
+    std::uint64_t frames_written = 0;
+    std::uint64_t callbacks = 0;
+    std::uint64_t driver_samples = 0;
+    double driver_vs_written = 0.0;  // ★ D-2：≈1 说明单位一致；≈8 说明少写 8 倍 ★
+    std::string io_format_name;
+};
+
 struct PcmPlaybackResult {
     bool ok = false;
     std::string error;
@@ -134,6 +165,8 @@ using PcmFillFn = std::function<std::size_t(double* interleaved, std::size_t fra
 // 播放直到源返回 0、达到 max_frames 或出错。阻塞调用（内部做主线程生产 + 等待）。
 [[nodiscard]] PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
                                          const PcmPlaybackOptions& options);
+
+[[nodiscard]] DsdNativeResult play_dsd_native(const DsdNativeOptions& options);
 
 // 采样类型 -> 名字与位深/有效位（判据与自报共用同一份映射）
 struct SampleTypeInfo {
