@@ -222,6 +222,12 @@ if ($NoStrip) {
     foreach ($e in @('simpleplayer.exe', 'sp-null.exe', 'sp-resample.exe')) {
         $null = & (Join-Path $rel $e) --help 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0) { Die "stripped $e does not run (--help exit $LASTEXITCODE)" }
+
+        # M4：--dsf-info 不需要设备；对不存在的文件必须明确失败（exit 1），不能静默成功
+        if ($e -eq 'simpleplayer.exe') {
+            $null = & (Join-Path $rel $e) --dsf-info (Join-Path $rel "__no_such_file__.dsf") --json 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0) { Die "simpleplayer.exe --dsf-info accepted a missing file (should exit 1)" }
+        }
         Say ("      smoke test {0}: exit 0" -f $e)
     }
     $null = & (Join-Path $rel 'sp-tests.exe') 2>&1 | Out-String
@@ -234,6 +240,7 @@ Say "[4/6] copy judgement scripts"
 $scripts = @(
     @{ from = 'tools\dev\check-m1.ps1';     to = '判据\check-m1.ps1' },
     @{ from = 'tools\dev\check-m2.ps1';     to = '判据\check-m2.ps1' },
+@{ from = 'tools\dev\check-dsd.ps1';   to = '判据\check-dsd.ps1' },
     @{ from = 'tools\dev\check-resample.ps1'; to = '判据\check-resample.ps1' },
     @{ from = 'tools\check-doc-links.ps1';  to = '判据\check-doc-links.ps1' },
     @{ from = 'tools\dev\ctrl_c_probe.cpp'; to = '判据\ctrl_c_probe.cpp' }
