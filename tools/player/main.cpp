@@ -478,12 +478,15 @@ int do_list(const Options& opt) {
         } else {
             std::printf("      独占支持 : %s\n",
                         hrp::io::format_exclusive_caps(caps[i].exclusive_supported).c_str());
+            // M4/Q-1：把"能不能放 DSD"当场算出来（DoP 走 PCM 载体；native 在 WASAPI 无标准容器）
+            const hrp::io::DsdCarrierSupport dsd = hrp::io::evaluate_dsd_carriers(caps[i]);
+            std::printf("      DSD 载体 : %s\n", dsd.note.c_str());
         }
         std::printf("      端点 ID  : %s\n", e.id.c_str());
     }
-    std::printf("  注：当前只列 PCM 独占格式（含「32 容器 + 24 有效」组合）；\n"
-                "      DSD native / DoP 是**待研究项**（不进主队列，见 docs/计划.md §8），"
-                "本工具暂不探测。\n");
+        std::printf("  注：PCM 独占格式含「32 容器 + 24 有效」组合。\n"
+                    "      DSD 载体由每行的「DSD 载体」给出：DoP 走 PCM 通路（DoP64 需 176.4k/24 载体）；\n"
+                    "      native DSD 在 WASAPI 上无标准容器 ⇒ 只能走 ASIO（见 docs/计划.md §8 与 §8.4-补）。\n");
     return 0;
 }
 
