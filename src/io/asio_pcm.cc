@@ -506,6 +506,46 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
         }
     }
 
+    // ★ M4/Q-1：ASIO 侧的 DSD 能力探测 —— **只探测、不送流** ★
+    //   ① kAsioCanDoIoFormat 问一句"能不能切 DSD"；
+    //   ② 能就切过去、**立刻回读通道采样类型**（这就是这台驱动的具 DSD 载体：32/33/40）；
+    //   ③ **切回 PCM**（本次不送 DSD；送流是下一步）；
+    //   ④ 明确失败并说清"只做了探测" —— 不静默地按 PCM 播一个 DSD 文件 ✗
+    if (options.dsd_probe) {
+        ASIOIoFormat want{};
+        want.FormatType = kASIODSDFormat;
+        const ASIOError can = asio->future(kAsioCanDoIoFormat, &want);
+        const bool can_dsd = (can == ASE_OK || can == ASE_SUCCESS);
+        step(can_dsd ? "[探测] 驱动支持切到 DSD 格式" : "[探测] 驱动**不支持**切到 DSD 格式");
+        long dsd_type = 0;
+        if (can_dsd) {
+            ASIOIoFormat set{};
+            set.FormatType = kASIODSDFormat;
+            const ASIOError serr = asio->future(kAsioSetIoFormat, &set);
+            if (serr == ASE_OK || serr == ASE_SUCCESS) {
+                ASIOChannelInfo info{};
+                info.channel = 0;
+                info.isInput = ASIOFalse;
+                if (asio->getChannelInfo(&info) == ASE_OK) {
+                    dsd_type = static_cast<long>(info.type);
+                }
+            }
+            // 切回 PCM（本次不送 DSD）
+            ASIOIoFormat back{};
+            back.FormatType = kASIOPCMFormat;
+            (void)asio->future(kAsioSetIoFormat, &back);
+        }
+        const SampleTypeInfo ti = describe_sample_type_impl(dsd_type);
+        std::fprintf(stderr,
+                     "  ★ .dsf + --asio：本次只做了**能力探测**（native DSD 送流尚未实现）\n"
+                     "    驱动可切 DSD = %s；切过去后采样类型 = %s（ASIOSampleType %ld）%s\n"
+                     "    native DSD 的字节映射与 D-2 判据已就绪（dsd_native.hpp），送流是下一步 ✓\n",
+                     can_dsd ? "是" : "否", ti.name, dsd_type,
+                     ti.is_dsd ? "（是 DSD 类型 ✓）" : "（不是 DSD 类型 ✗）");
+        return fail("native DSD 送流尚未实现（本次只探测了驱动的 DSD 能力）");
+    }
+
+
     // ---- 采样率：读回 + 必要时设置 ----
     ASIOSampleRate current = 0.0;
     if (asio->getSampleRate(&current) != ASE_OK) {

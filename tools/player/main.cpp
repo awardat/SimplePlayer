@@ -793,6 +793,7 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
     popt.channels = static_cast<long>(channels);
     popt.max_frames = out_limit;
     popt.stall_ms = opt.stall_ms;
+    popt.dsd_probe = (src.kind() == "DSF/DoP");   // .dsf + --asio ⇒ 只做 DSD 能力探测
     popt.should_stop = []() { return g_interrupted.load(); };
     popt.on_step = [](const std::string& s) {
         std::printf("  [步骤] %s\n", s.c_str());
