@@ -28,6 +28,7 @@
 #include <hrp/dop.hpp>
 #include <hrp/dop_stream.hpp>
 #include <hrp/dsf_reader.hpp>
+#include <hrp/dsf_dop_reader.hpp>
 #include <hrp/asio_pcm.hpp>
 #include <hrp/bounded_call.hpp>
 #include <hrp/src_stream.hpp>
@@ -236,6 +237,19 @@ public:
             frame_count_known_ = f.frame_count_known;
             return true;
         }
+        // ★ M4：.dsf ⇒ DoP（DoP 的字就是 24 位 PCM，走现有输出路径 ✓）★
+        if (got == 4 && std::memcmp(magic, "DSD ", 4) == 0) {
+            kind_ = "DSF/DoP";
+            if (!dop_.open(path, error)) {
+                return false;
+            }
+            channels_ = dop_.channels();
+            rate_ = dop_.rate();          // ★ 载体率（DSD64 ⇒ 176400），不是 DSD 率
+            bits_ = dop_.bits();          // ★ 24 位（DoP 字宽）
+            frame_count_ = dop_.frame_count();
+            frame_count_known_ = true;
+            return true;
+        }
         if (got == 4 && std::memcmp(magic, "RIFF", 4) == 0) {
             kind_ = "WAV";
             if (!wav_.open(path, error)) {
@@ -250,7 +264,7 @@ public:
             return true;
         }
         if (error != nullptr) {
-            *error = "只支持 WAV（RIFF）与 FLAC（fLaC）：" + path;
+            *error = "只支持 WAV（RIFF）/ FLAC（fLaC）/ DSF（DSD ）：" + path;
         }
         return false;
     }
@@ -263,6 +277,9 @@ public:
     [[nodiscard]] bool frame_count_known() const noexcept { return frame_count_known_; }
 
     std::size_t read_frames(hrp::dsp::ChannelBuffer& out, std::size_t max_frames) {
+        if (kind_ == "DSF/DoP") {
+            return dop_.read_frames(out, max_frames);
+        }
         if (kind_ == "FLAC") {
             return flac_.read_frames(out, max_frames);
         }
@@ -273,6 +290,7 @@ private:
     std::string kind_;
     hrp::io::WavReader wav_;
     hrp::io::FlacReader flac_;
+    hrp::io::DsfDopReader dop_;
     unsigned channels_ = 0;
     unsigned rate_ = 0;
     unsigned bits_ = 0;
@@ -1058,6 +1076,14 @@ int main(int argc, char** argv) {
     if (!src.open(opt.path, &err)) {
         std::fprintf(stderr, "  打不开或格式不支持：%s\n", err.c_str());
         return finish(1, err);
+    }
+
+    // ★ M4：DoP 流不是音频，**绝不能被重采样** ⇒ 明确失败（不静默忽略用户请求）★
+    if (src.kind() == "DSF/DoP" && opt.src_tier != hrp::io::SrcTier::Off) {
+        std::fprintf(stderr,
+                     "  ★ 拒绝：.dsf 走 DoP（装成 24 位 PCM 的 1 位流），不能重采样 ✗\n"
+                     "    DoP 的 16 个 1 位样本/帧被当成音频升频后会毁掉流 ⇒ 请用 --src off（或直接去掉 --src）\n");
+        return 2;
     }
     std::printf("源格式    : %u Hz / %u ch / %u 位（%s，%zu 帧%s）\n", src.rate(), src.channels(),
                 src.bits(), src.kind().c_str(), src.frame_count(),
