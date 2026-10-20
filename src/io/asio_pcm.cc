@@ -529,6 +529,18 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
                 if (asio->getChannelInfo(&info) == ASE_OK) {
                     dsd_type = static_cast<long>(info.type);
                 }
+                // ★ D-2：在 DSD 模式下回读采样率与缓冲尺寸 —— 用来判断 bufferSize 的单位 ★
+                ASIOSampleRate dsd_rate = 0.0;
+                (void)asio->getSampleRate(&dsd_rate);
+                long bmin = 0, bmax = 0, bpref = 0, bgran = 0;
+                const ASIOError berr = asio->getBufferSize(&bmin, &bmax, &bpref, &bgran);
+                std::fprintf(stderr,
+                             "    DSD 模式下：采样率回读 = %.0f Hz；缓冲 min/max/优选/gran = "
+                             "%ld/%ld/%ld/%ld（getBufferSize %s）\n"
+                             "    单位判断线索：44.1k/PCM 时驱动给 256 帧；DSD64 是 64 倍率 ⇒\n"
+                             "      若优选 ≈ 16384 ⇒ 单位是 **DSD 样本**；若优选 ≈ 2048 ⇒ 单位是 **字节**\n",
+                             static_cast<double>(dsd_rate), bmin, bmax, bpref, bgran,
+                             (berr == ASE_OK || berr == ASE_SUCCESS) ? "OK" : "失败");
             }
             // 切回 PCM（本次不送 DSD）
             ASIOIoFormat back{};
