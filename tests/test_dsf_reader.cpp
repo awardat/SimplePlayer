@@ -230,3 +230,55 @@ HRP_TEST(dsf_reader_reads_real_sample_header) {
                 static_cast<unsigned long long>(f.partial_bytes),
                 f.seconds(), static_cast<unsigned long long>(f.metadata_offset));
 }
+
+HRP_TEST(dsf_reader_matches_generated_known_patterns) {
+    // ★ 跨实现对照：Python（tools/dev/make-dsd-patterns.py）写 → C++ DsfReader 读 ★
+    // 同时把 **LSB-first 位序**（D-1 的坑）钉死：读出来的字节必须与"时间顺序"一致。
+    // 文件是生成的（git 忽略）⇒ 找不到就跳过。
+    auto find_file = [](const char* name) -> std::string {
+        const char* pre[] = {"res/waves/dsd/", "../res/waves/dsd/", "../../res/waves/dsd/"};
+        for (const char* p : pre) {
+            std::string s = std::string(p) + name;
+            std::error_code ec;
+            if (std::filesystem::exists(s, ec)) { return s; }
+        }
+        return {};
+    };
+    // silence：时间序 01101001 循环 ⇒ LSB-first 的字节恒为 0x96
+    // square ：32 个 1 然后 32 个 0 ⇒ 前 4 字节 0xFF、接着 4 字节 0x00
+    // pulse  ：每 64 个样本 1 个 1（第 0 个）⇒ 每 8 字节的第一字节 = 0x01
+    struct Case { const char* file; unsigned byte_index; std::uint8_t want; };
+    const Case cases[] = {
+        {"dsd64_silence.dsf", 0, 0x96},
+        {"dsd64_silence.dsf", 1, 0x96},
+        {"dsd64_square.dsf", 0, 0xFF},
+        {"dsd64_square.dsf", 3, 0xFF},
+        {"dsd64_square.dsf", 4, 0x00},
+        {"dsd64_pulse.dsf", 0, 0x01},
+        {"dsd64_pulse.dsf", 1, 0x00},
+        {"dsd64_pulse.dsf", 8, 0x01},
+    };
+    int checked = 0;
+    for (const Case& c : cases) {
+        const std::string p = find_file(c.file);
+        if (p.empty()) { continue; }
+        DsfReader r;
+        std::string err;
+        HRP_CHECK_EQ(r.open(p, &err), true);
+        HRP_CHECK_EQ(r.format().channels, 2u);
+        HRP_CHECK_EQ(r.format().dsd_rate, 2822400u);
+        HRP_CHECK_EQ(r.format().block_size, 4096u);
+        HRP_CHECK_EQ(r.format().dsd_multiple_of_44k1(), 64u);
+        HRP_CHECK_EQ(r.format().data_samples, r.format().sample_count);   // 生成的文件应一致 ✓
+        std::vector<std::uint8_t> dst(16 * 2, 0);
+        HRP_CHECK_EQ(r.read(dst.data(), 16), static_cast<std::size_t>(16));
+        HRP_CHECK_EQ(dst[c.byte_index], c.want);          // ch0（去交错之后）
+        HRP_CHECK_EQ(dst[16 + c.byte_index], c.want);     // ch1 同图样
+        ++checked;
+    }
+    if (checked == 0) {
+        std::printf("  [skip] 已知模式 DSF 未生成（先跑 tools/dev/make-dsd-patterns.py）\n");
+    } else {
+        std::printf("  [已知模式] 对照了 %d 个 (文件,字节) 断言 ✓\n", checked);
+    }
+}
