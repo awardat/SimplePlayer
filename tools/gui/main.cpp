@@ -44,6 +44,7 @@ constexpr int ID_BTN_PLAY = 1003;
 constexpr int ID_BTN_STOP = 1004;
 constexpr int ID_BTN_NEXT = 1005;
 constexpr int ID_BTN_RESCAN = 1006;
+constexpr int ID_COMBO_SRC = 1012;
 constexpr int ID_VOL = 1007;
 constexpr int ID_LIST = 1008;
 constexpr int ID_INFO_TRACK = 1009;
@@ -76,6 +77,8 @@ struct App {
     HWND btn_stop = nullptr;
     HWND btn_next = nullptr;
     HWND btn_rescan = nullptr;
+    HWND src = nullptr;
+    HWND label_src = nullptr;
     HWND vol = nullptr;
     HWND info_track = nullptr;
     HWND info_play = nullptr;
@@ -92,6 +95,7 @@ struct App {
     std::vector<Track> tracks;
     int sel = -1;            // 当前选中行
     double gain_db = 0.0;    // 界面音量（-60…+6 dB）
+    int src_tier = 0;        // 0=off 1=2x 2=4x 3=8x 4=16x 5=auto（**只存选择**；真正升频在引擎里做）
     bool dsd_now = false;    // 当前曲目是 DSD ⇒ 音量变灰
     std::wstring status_text;
 };
@@ -245,8 +249,15 @@ void update_info_panels() {
         SetWindowTextW(g.info_track, L"（未选择曲目）");
         SetWindowTextW(g.info_play, L"（未选择曲目）");
     }
+    const bool was_dsd = g.dsd_now;
     g.dsd_now = (g.sel >= 0 && g.sel < static_cast<int>(g.tracks.size()) &&
                  g.tracks[static_cast<std::size_t>(g.sel)].is_dsd);
+    // ★ DSD：SRC 与音量一起置灰（DSD 不能重采样、也不能做软件音量）★
+    if (g.src != nullptr) { EnableWindow(g.src, !g.dsd_now); }
+    if (g.label_src != nullptr) { EnableWindow(g.label_src, !g.dsd_now); }
+    if (was_dsd != g.dsd_now && g.dsd_now) {
+        set_status(L"DSD：SRC 与音量都不可用（1 位流不能重采样/重调制）—— 保持直出");
+    }
     InvalidateRect(g.vol, nullptr, TRUE);
     set_status_vol();
 }
@@ -475,13 +486,20 @@ void layout(HWND hwnd) {
     place_btn(g.btn_play);
     place_btn(g.btn_stop);
     place_btn(g.btn_next);
-    // "Output:" 标签 + 设备下拉 + 刷新按钮
+    // 最右：SRC（短）—— 用户口径：这一条缩短放右边
+    const int src_w = 104;
+    const int src_label_w = 36;
+    MoveWindow(g.label_src, W - m - src_w - src_label_w - 4, m + 6, src_label_w, 20, TRUE);
+    MoveWindow(g.src, W - m - src_w, m, src_w, 200, TRUE);
+    // 刷新按钮（在 SRC 左边）
+    MoveWindow(g.btn_rescan, W - m - src_w - src_label_w - 4 - 8 - 58, m, 58, row1_h, TRUE);
+    // "Output:" 标签 + 设备下拉（吃掉中间的全部宽度）
     const int label_w = 52;
     MoveWindow(g.label_out, x + 4, m + 6, label_w, 20, TRUE);
     x += label_w + 6;
-    const int combo_w = W - x - m - 64;
+    const int combo_right = W - m - src_w - src_label_w - 4 - 8 - 58 - 8;
+    const int combo_w = combo_right - x;
     MoveWindow(g.combo, x, m, combo_w > 120 ? combo_w : 120, 220, TRUE);
-    MoveWindow(g.btn_rescan, W - m - 58, m, 58, row1_h, TRUE);
 
     // 第 2 行：**曲目信息最大**、播放信息固定宽、音量窄（用户口径 2026-10-21）
     const int y2 = m + row1_h + 6;
@@ -589,6 +607,18 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             g.label_out = CreateWindowW(L"STATIC", L"Output:", WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 10, 10,
                                          hwnd, nullptr, nullptr, nullptr);
+            g.label_src = CreateWindowW(L"STATIC", L"SRC:", WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 10, 10,
+                                         hwnd, nullptr, nullptr, nullptr);
+            g.src = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0,
+                                  10, 200, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_COMBO_SRC)),
+                                  nullptr, nullptr);
+            {
+                const wchar_t* tiers[6] = {L"off（旁通）", L"2×", L"4×", L"8×", L"16×", L"auto"};
+                for (const wchar_t* s : tiers) {
+                    SendMessageW(g.src, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
+                }
+                SendMessageW(g.src, CB_SETCURSEL, 0, 0);
+            }
             g.label_play = CreateWindowW(L"STATIC", L"Playlist", WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 10, 10,
                                           hwnd, nullptr, nullptr, nullptr);
             g.status = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_SUNKEN, 0, 0, 10, 10,
@@ -598,13 +628,13 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.status_vol = CreateWindowW(L"STATIC", L"0.0 dB 旁通", WS_CHILD | WS_VISIBLE | SS_RIGHT, 0, 0, 10, 10,
                                           hwnd, nullptr, nullptr, nullptr);
 
-            for (HWND h : {g.label_out, g.label_play, g.status, g.status_vol}) {
+            for (HWND h : {g.label_out, g.label_src, g.label_play, g.status, g.status_vol}) {
                 SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g.font), TRUE);
             }
             for (HWND h : {g.info_track, g.info_play}) {
                 SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g.font_big), TRUE);
             }
-            for (HWND h : {g.btn_prev, g.btn_play, g.btn_stop, g.btn_next, g.btn_rescan, g.combo}) {
+            for (HWND h : {g.btn_prev, g.btn_play, g.btn_stop, g.btn_next, g.btn_rescan, g.combo, g.src}) {
                 SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g.font), TRUE);
             }
 
@@ -627,6 +657,15 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const int id = LOWORD(wp);
             if (id == ID_BTN_RESCAN) {
                 rescan_devices();
+                return 0;
+            }
+            if (id == ID_COMBO_SRC && HIWORD(wp) == CBN_SELCHANGE) {
+                g.src_tier = static_cast<int>(SendMessageW(g.src, CB_GETCURSEL, 0, 0));
+                const wchar_t* names[6] = {L"off（旁通）", L"2×", L"4×", L"8×", L"16×", L"auto"};
+                if (g.src_tier >= 0 && g.src_tier < 6) {
+                    set_status(std::wstring(L"SRC 档位已选：") + names[g.src_tier] +
+                               L"（界面只记选择；升频在引擎里做，第 3 片接通）");
+                }
                 return 0;
             }
             if (id == ID_COMBO_DEV && HIWORD(wp) == CBN_SELCHANGE) {

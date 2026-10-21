@@ -27,6 +27,7 @@
 
 #include <hrp/dop.hpp>
 #include <hrp/player_source.hpp>
+#include <hrp/report.hpp>
 #include <hrp/gain_stage.hpp>
 #include <hrp/dop_stream.hpp>
 #include <hrp/dsf_reader.hpp>
@@ -185,35 +186,9 @@ void usage() {
 // UTF-8 输出时全部变乱码（`婧愭牸寮?`），于是**所有中文断言一律假失败**，
 // 而字节对照那些纯 ASCII 断言照样通过。判据不能取决于控制台的编码。
 // ⇒ 程序写一份 key=value 的报告（**键与判定值全 ASCII**），脚本只断言这些键 + 退出码。
-struct Report {
-    std::vector<std::pair<std::string, std::string>> items;
-
-    void put(const std::string& key, const std::string& value) { items.emplace_back(key, value); }
-    void put_u(const std::string& key, unsigned long long value) {
-        items.emplace_back(key, std::to_string(value));
-    }
-    void put_i(const std::string& key, long long value) {
-        items.emplace_back(key, std::to_string(value));
-    }
-    void put_b(const std::string& key, bool value) {
-        items.emplace_back(key, value ? "1" : "0");
-    }
-    void put_d(const std::string& key, double value, int prec = 3) {
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "%.*f", prec, value);
-        items.emplace_back(key, buf);
-    }
-    [[nodiscard]] std::string text() const {
-        std::string s;
-        for (const auto& kv : items) {
-            s += kv.first;
-            s += '=';
-            s += kv.second;
-            s += '\n';
-        }
-        return s;
-    }
-};
+// 报告的结构已抽到 hrp::player::Report（src/core/include/hrp/report.hpp）——
+// 判据全依赖它的文本形状（`key=value` 逐行、put_b 写 "1"/"0"、put_d 默认 3 位小数）。
+using Report = hrp::player::Report;
 
 [[nodiscard]] const char* yes_no(bool b) { return b ? "是" : "否"; }
 
