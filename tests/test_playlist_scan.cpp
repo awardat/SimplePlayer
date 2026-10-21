@@ -76,16 +76,28 @@ HRP_TEST(playlist_scan_orders_folders_then_files) {
     HRP_CHECK_EQ(n[3], std::string("2.flac"));
 }
 
-// ③ **不递归**：子目录里的文件不应被收进来
-HRP_TEST(playlist_scan_does_not_recurse_into_subdirectories) {
-    const auto root = make_root("norecurse");
-    touch(root / "top.flac");
-    touch(root / "nested" / "deep.flac");
+// ③ 递归 **最多 depth 层**（默认 2）：CD1/CD2 收得到，再深的不收；同一层先文件后子目录
+HRP_TEST(playlist_scan_recurses_one_or_two_levels_only) {
+    const auto root = make_root("depth");
+    touch(root / "top.flac");                    // 第 0 层
+    touch(root / "CD1" / "1.flac");              // 第 1 层
+    touch(root / "CD2" / "2.flac");              // 第 1 层
+    touch(root / "CD1" / "bonus" / "b.flac");    // 第 2 层
+    touch(root / "CD1" / "bonus" / "deep" / "d.flac");  // 第 3 层 ⇒ 默认不收
 
     const auto out = hrp::player::scan_media_paths({root.string()});
     const auto n = names(out);
-    HRP_CHECK_EQ(n.size(), 1u);
-    HRP_CHECK_EQ(n[0], std::string("top.flac"));
+    HRP_CHECK_EQ(n.size(), 4u);
+    HRP_CHECK_EQ(n[0], std::string("top.flac"));       // 先列本层文件
+    HRP_CHECK_EQ(n[1], std::string("1.flac"));         // 再 CD1（文件夹名正序），其内先文件
+    HRP_CHECK_EQ(n[2], std::string("b.flac"));         // 再 CD1/bonus（第 2 层，收）
+    HRP_CHECK_EQ(n[3], std::string("2.flac"));         // 再 CD2
+    // 显式 depth=0 ⇒ 只看本层
+    const auto flat = hrp::player::scan_media_paths({root.string()}, 0);
+    HRP_CHECK_EQ(flat.size(), 1u);
+    // depth=3 ⇒ 第 3 层也收进来
+    const auto deep = hrp::player::scan_media_paths({root.string()}, 3);
+    HRP_CHECK_EQ(deep.size(), 5u);
 }
 
 // ④ 不存在的路径、快捷方式之类：跳过而不是崩

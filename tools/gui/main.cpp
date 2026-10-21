@@ -32,6 +32,7 @@
 
 #include <hrp/asio_info.hpp>
 #include <hrp/playlist_scan.hpp>
+#include <hrp/transport.hpp>
 #include <hrp/utf8_path.hpp>
 #include <hrp/wasapi_pcm.hpp>
 
@@ -100,9 +101,9 @@ struct App {
     double gain_db = 0.0;    // 界面音量（-60…+6 dB）
     int src_tier = 0;        // 0=off 1=2x 2=4x 3=8x 4=16x 5=auto（**只存选择**；真正升频在引擎里做）
     bool dsd_now = false;    // 当前曲目是 DSD ⇒ 音量变灰
-    // 播放状态（用户口径 2026-10-21）：Idle / Playing / Paused
+    // 播放状态：**交给 hrp::player::Transport**（语义只有一份，GUI 不自己实现）
     //   Playing ⇒ ▶ 显示按下；Paused ⇒ ▶ 与 ❚❚ **都**显示按下；从 Paused 按 ▶ 或 ❚❚ 都恢复。
-    int ui_state = 0;        // 0=Idle 1=Playing 2=Paused
+    hrp::player::Transport transport;
     std::wstring now_playing; // 当前曲目的标题（播放信息行用）
     std::wstring status_text;
 };
@@ -173,13 +174,13 @@ void set_pressed(HWND h, bool on) {
 
 // 播放状态 → 两个键的按下样子 + 状态栏（**不假装在放**：引擎未接通时如实说明）
 void refresh_transport_ui() {
-    const bool playing = (g.ui_state == 1);
-    const bool paused = (g.ui_state == 2);
+    const bool playing = g.transport.playing();
+    const bool paused = g.transport.paused();
     set_pressed(g.btn_play, playing || paused);
     set_pressed(g.btn_pause, paused);
-    if (g.ui_state == 0) {
+    if (g.transport.idle()) {
         set_status(L"停止（引擎未接通：第 2 片收尾后按钮才真正控制播放）");
-    } else if (g.ui_state == 1) {
+    } else if (playing) {
         set_status(L"播放中（界面状态；引擎未接通）—— 按 ❚❚ 暂停，按 ■ 停止");
     } else {
         set_status(L"已暂停（界面状态；引擎未接通，恢复语义 = A：保持设备、吐空闲帧）");
@@ -703,20 +704,20 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 rescan_devices();
                 return 0;
             }
-            if (id == ID_BTN_PLAY) {
-                // 从 Idle 或 Paused 都进入 Playing（用户口径：Paused 时按 ▶ 恢复）
-                g.ui_state = 1;
-                refresh_transport_ui();
-                return 0;
-            }
-            if (id == ID_BTN_PAUSE) {
-                // Playing ⇒ Paused；Paused ⇒ 恢复 Playing（两个键都能恢复）
-                g.ui_state = (g.ui_state == 1) ? 2 : 1;
-                refresh_transport_ui();
+            if (id == ID_BTN_PLAY || id == ID_BTN_PAUSE) {
+                // 状态迁移交给 Transport（两个键都能从暂停恢复；没装载时明确失败）
+                std::string terr;
+                const bool ok = (id == ID_BTN_PLAY) ? g.transport.play(&terr) : g.transport.pause(&terr);
+                if (!ok) {
+                    set_status(L"无法" + std::wstring(id == ID_BTN_PLAY ? L"播放" : L"暂停") + L"：" +
+                               utf8_to_wide(terr));
+                } else {
+                    refresh_transport_ui();
+                }
                 return 0;
             }
             if (id == ID_BTN_STOP) {
-                g.ui_state = 0;
+                g.transport.stop();
                 refresh_transport_ui();
                 return 0;
             }
@@ -744,6 +745,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 const auto* nv = reinterpret_cast<const NMLISTVIEW*>(lp);
                 if ((nv->uChanged & LVIF_STATE) != 0u && (nv->uNewState & LVIS_SELECTED) != 0u) {
                     g.sel = nv->iItem;
+                    g.transport.set_loaded(g.sel >= 0);
                     update_info_panels();
                 }
                 return 0;
@@ -772,7 +774,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             refresh_list();
             const std::size_t added = g.tracks.size() - before;
             set_status(L"拖入 " + std::to_wstring(count) + L" 项 ⇒ 新增 " + std::to_wstring(added) +
-                       L" 首（文件按名正序；文件夹按名正序+其内文件按名正序；不递归）");
+                       L" 首（文件按名正序；文件夹按名正序；**含最多 2 层子目录**，如 CD1/CD2）");
             return 0;
         }
         case WM_DESTROY: {
