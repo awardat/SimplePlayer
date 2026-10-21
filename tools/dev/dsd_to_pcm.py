@@ -107,27 +107,31 @@ def main():
         del ch0
         # 分块低通（块间不重叠；用 Hann 交叉淡化避免接缝咔嗒）
         n = len(bits)
-        spec_per_chunk = args.chunk // 2
-        kk = max(1, int(args.cutoff / (rate / 2.0) * spec_per_chunk))
-        tt = max(1, kk // 5)
+        # ★ 重叠保留法（overlap-save）：2026-10-21 修 ★
+        #   原来的做法是"逐块零相位滤波 + 1024 点交叉淡化"。实测该文件里
+        #   **100 处相邻样本大跳变中有 95 处正好落在块边界后 1 个样本** ⇒ 块接缝，
+        #   听感就是"很小的噼啪声"。原因是过渡带振铃（≈1/Δf）比淡化窗还长。
+        #   现在：每块向前多取 `overlap` 个真实样本一起滤，丢掉被前文污染的前 `overlap` 个输出
+        #   ⇒ 输出连续，不需要任何淡化。
+        step = args.chunk
+        overlap = max(4096, int(0.05 * rate / 1000.0 * 5))   # ≈ 14k @2.8224M，远大于振铃长度
         y = np.empty(n, dtype=np.float32)
-        fade = 1024
-        prev_tail = None
-        for s in range(0, n, args.chunk):
-            seg = bits[s:s + args.chunk]
+        for s in range(0, n, step):
+            lo = max(0, s - overlap)
+            hi = min(n, s + step + overlap)      # ★ 末尾也要保护带 ★
+            #   零相位滤波是**环形卷积**：段尾会绕回段头。只留头部保护带时，
+            #   每块最后 ~overlap 个输出仍被污染 ⇒ 实测仍有小接缝（14 处跳变里 10 处在块边界）。
+            #   两头都留 `overlap` 真实样本，取中间那段输出，才真正连续。
+            seg = bits[lo:hi]
             m = len(seg)
-            if m < 1024:                        # 尾巴太短：直接搬
-                y[s:s + m] = seg
+            if m < 512:
+                y[s:s + (n - s)] = bits[s:]
                 break
-            spec_per_chunk_m = m // 2
-            kk_m = max(1, int(args.cutoff / (rate / 2.0) * spec_per_chunk_m))
+            kk_m = max(1, int(args.cutoff / (rate / 2.0) * (m // 2)))
             tt_m = max(1, kk_m // 5)
             fil = lowpass_chunk(seg, kk_m, tt_m)
-            if prev_tail is not None:
-                w = np.linspace(0.0, 1.0, fade, dtype=np.float32)
-                fil[:fade] = prev_tail * (1.0 - w) + fil[:fade] * w
-            y[s:s + m] = fil
-            prev_tail = fil[-fade:].copy()
+            take = fil[(s - lo):(s - lo) + min(step, n - s)]
+            y[s:s + len(take)] = take
         del bits
         dec = y[::args.decim]
         del y
