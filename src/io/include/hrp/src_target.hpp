@@ -87,4 +87,14 @@ struct SrcTarget {
 [[nodiscard]] bool src_manual_target_rate(unsigned source_rate, SrcTier tier,
                                           unsigned* out_rate) noexcept;
 
+// ★ `--src auto` 的整数倍选择（2026-10-21 抽成纯函数，便于判据）★
+// 在**真正可用**的采样率里，按 16× → 8× → 4× → 2× 的顺序取**第一个**整数倍，返回倍数（0 = 一个都没有）。
+// 语义要点（与 main 的自报一致）：
+//   · 顺序固定为**从大到小**（用户口径：整数倍越大越好，但必须真的可用）；
+//   · "可用"由调用方给（WASAPI 用能力枚举；ASIO 用"设一次再读回"的探测 —— 见
+//     `asio::probe_driver_rates`，只信 canSampleRate 会选到跑不起来的档，实测过）；
+//   · **不静默降级**：返回 0 时调用方必须退到"源率 = 真旁通"并说明，而不是自己挑个别的档。
+[[nodiscard]] unsigned auto_integer_multiple(unsigned source_rate,
+                                             const std::vector<double>& usable_rates) noexcept;
+
 }  // namespace hrp::io

@@ -260,4 +260,26 @@ bool src_manual_target_rate(unsigned source_rate, SrcTier tier, unsigned* out_ra
     return true;
 }
 
+// ★ `--src auto` 的整数倍选择（纯函数；判据见 tests/test_src_target.cpp）★
+// 顺序固定 16× → 8× → 4× → 2×；只认调用方给的"真正可用"的率；都不匹配就返回 0（不静默降级）。
+unsigned auto_integer_multiple(unsigned source_rate,
+                               const std::vector<double>& usable_rates) noexcept {
+    if (source_rate == 0) {
+        return 0;
+    }
+    for (unsigned k = 16; k >= 2; k /= 2) {
+        const unsigned long long want =
+            static_cast<unsigned long long>(source_rate) * static_cast<unsigned long long>(k);
+        if (want > 0xFFFFFFFFull) {
+            continue;
+        }
+        for (const double r : usable_rates) {
+            if (static_cast<double>(want) == r) {
+                return k;
+            }
+        }
+    }
+    return 0;
+}
+
 }  // namespace hrp::io

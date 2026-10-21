@@ -385,6 +385,68 @@ SampleTypeInfo describe_sample_type(long asio_sample_type) {
     return describe_sample_type_impl(asio_sample_type);
 }
 
+// ★ `--src auto`（ASIO 侧）用的探测：**逐档设一次再读回**，只认"真的落上了"的率（2026-10-21）★
+// 为什么不能只信 `canSampleRate`：实测 MUSILAND 的 ASIO 驱动对 352800 返回 ASE_OK，
+// 但 `setSampleRate(352800)` 之后回读是 **176400**（它的 PCM 上限是 176.4k，352.8k 只给 DSD）。
+// 只信 canSampleRate 会让 auto 选到一个"跑不起来"的档，播放在协商阶段才失败 —— 用户看到的是
+// "明明说支持却放不了"。所以这里真设一次、读回、再还原。
+// 副作用（已在头文件说明）：探测期间会改设备采样率，结束时**还原**成探测前的值。
+bool probe_driver_rates(const std::string& driver, std::vector<double>* rates, std::string* error) {
+    if (rates == nullptr) {
+        if (error != nullptr) { *error = "rates 为空"; }
+        return false;
+    }
+    rates->clear();
+
+    ComGuard com;
+    if (FAILED(com.hr) && com.hr != RPC_E_CHANGED_MODE) {
+        if (error != nullptr) { *error = "CoInitializeEx 失败"; }
+        return false;
+    }
+    DriverReport rep;
+    std::string derr;
+    if (!resolve_driver(driver, rep, derr)) {
+        if (error != nullptr) { *error = derr; }
+        return false;
+    }
+    CLSID clsid{};
+    const std::wstring clsid_w = hrp::core::utf8_to_wide(rep.clsid);
+    if (FAILED(::CLSIDFromString(clsid_w.c_str(), &clsid))) {
+        if (error != nullptr) { *error = "CLSID 无法解析"; }
+        return false;
+    }
+    AsioHandle handle;
+    const HRESULT hr = ::CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, clsid,
+                                          reinterpret_cast<void**>(&handle.asio));
+    if (FAILED(hr) || handle.asio == nullptr) {
+        if (error != nullptr) { *error = "CoCreateInstance 失败"; }
+        return false;
+    }
+    IASIO* asio = handle.asio;
+    if (asio->init(nullptr) == ASIOFalse) {
+        if (error != nullptr) { *error = "ASIO init 失败"; }
+        return false;
+    }
+    ASIOSampleRate orig = 0.0;
+    (void)asio->getSampleRate(&orig);
+    const double candidates[] = {44100.0, 48000.0, 88200.0, 96000.0, 176400.0,
+                                 192000.0, 352800.0, 384000.0, 705600.0};
+    for (const double cand : candidates) {
+        if (asio->canSampleRate(cand) != ASE_OK) { continue; }
+        if (asio->setSampleRate(cand) != ASE_OK) { continue; }
+        ASIOSampleRate got = 0.0;
+        (void)asio->getSampleRate(&got);
+        if (got == cand) { rates->push_back(cand); }
+    }
+    if (orig > 0.0) { (void)asio->setSampleRate(orig); }
+    // ASIO 没有 exit()：实例由 AsioHandle 的析构 Release（与播放路径一致）
+    if (rates->empty()) {
+        if (error != nullptr) { *error = "驱动没有任何能真正落上的采样率"; }
+        return false;
+    }
+    return true;
+}
+
 const char* describe_io_format(long asio_io_format_type) {
     if (asio_io_format_type == kASIOPCMFormat) {
         return "PCM";

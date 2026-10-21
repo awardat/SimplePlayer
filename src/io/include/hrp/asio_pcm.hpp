@@ -40,6 +40,17 @@
 
 namespace hrp::io::asio {
 
+// ★ 探测一个 ASIO 驱动支持哪些采样率（2026-10-21 加，给 `--src auto` 用）★
+// 做什么：init 驱动 → 对候选率逐个 **setSampleRate 再 getSampleRate 读回** → 还原原率 → exit。
+//   ★ 为什么不能只调 `canSampleRate`：实测 MUSILAND 驱动对它返回 ASE_OK，但真设 352800 后回读是
+//   176400（PCM 上限 176.4k，352.8k 只给 DSD）⇒ 只信它会让 auto 选到跑不起来的档。
+// 副作用：探测期间**确实会改设备采样率**，结束时还原；不建缓冲、不启动流。
+//   因此只允许在**播放前的启动阶段**调用。
+// 为什么需要它：ASIO 没有 WASAPI 那种能力枚举，`--src auto` 原先因此被明确拒绝（保留项）。
+// 有了这条就能按 16×→2× 逐档问"驱动到底落不落得上"，把 auto 接起来。
+[[nodiscard]] bool probe_driver_rates(const std::string& driver, std::vector<double>* rates,
+                                      std::string* error);
+
 struct PcmPlaybackOptions {
     std::string driver;  // 注册表键名或 CLSID 字符串；空 = 第一个可用驱动
     double rate = 0.0;   // 0 = 用驱动当前率

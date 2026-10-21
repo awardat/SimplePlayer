@@ -225,3 +225,26 @@ HRP_TEST(src_manual_target_rate_for_asio) {
     HRP_CHECK_EQ(hrp::io::src_manual_target_rate(44100, SrcTier::X2, nullptr), false);
     HRP_CHECK_EQ(hrp::io::src_manual_target_rate(400000000u, SrcTier::X16, &r), false);  // 溢出
 }
+// ★ `--src auto` 的整数倍选择（2026-10-21，ASIO 侧 auto 接起来时抽出的纯函数）★
+// 顺序固定 16× → 8× → 4× → 2×；只认"**真的可用**"的率。
+// 为什么这条要单独测：ASIO 的 `canSampleRate` 会**说谎**（实测 MUSILAND 对 352800 返回 OK，
+// 但 set 之后回读是 176400）⇒ 探测改成"设一次再读回"，而"从可用集合里怎么挑"必须与它分开、
+// 可单独钉住。牙：把顺序改成 2× 起（或允许非整数倍）⇒ 本用例必须失败。
+HRP_TEST(src_auto_integer_multiple_order_and_no_silent_downgrade) {
+    using hrp::io::auto_integer_multiple;
+    // 典型 44.1k 源，驱动真实可用率（本机 ASIO 探测实测：96000/192000/352800 落不上）
+    const std::vector<double> real_asio = {44100.0, 48000.0, 88200.0, 176400.0, 384000.0};
+    HRP_CHECK_EQ(auto_integer_multiple(44100, real_asio), 4u);   // 176400（16×/8× 不可用）
+    // 8× 可用时优先 8×
+    const std::vector<double> up_to_8 = {44100.0, 88200.0, 176400.0, 352800.0};
+    HRP_CHECK_EQ(auto_integer_multiple(44100, up_to_8), 8u);
+    // 16× 可用时优先 16×
+    const std::vector<double> up_to_16 = {44100.0, 352800.0, 705600.0};
+    HRP_CHECK_EQ(auto_integer_multiple(44100, up_to_16), 16u);
+    // 只有 2× 可用
+    HRP_CHECK_EQ(auto_integer_multiple(44100, {44100.0, 88200.0}), 2u);
+    // 一个整数倍都没有 ⇒ 0（调用方必须退"源率 = 真旁通"并说明，**不许**自己挑个非整数比）
+    HRP_CHECK_EQ(auto_integer_multiple(44100, {44100.0, 48000.0}), 0u);
+    // 源率 0 ⇒ 0
+    HRP_CHECK_EQ(auto_integer_multiple(0, real_asio), 0u);
+}

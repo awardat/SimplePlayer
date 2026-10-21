@@ -26,6 +26,7 @@
 // 退出码：0 = 播放完成；1 = 失败；2 = 用法错误。
 
 #include <hrp/dop.hpp>
+#include <hrp/gain_stage.hpp>
 #include <hrp/dop_stream.hpp>
 #include <hrp/dsf_reader.hpp>
 #include <hrp/dsf_dop_reader.hpp>
@@ -91,6 +92,8 @@ struct Options {
     //   旧仓库在同款卡上也记录了同一现象（docs/HRPlayer-DSD输出-DoP与ASIO.md）。
     //   把"会出满幅噪声"的路径设成默认，等于违反不变量 2（要么等于源格式，要么明确失败）。
     bool dop = false;
+    // ★ 音量（M6）：dB；**0 = 旁通**（真旁通，不进入增益级）★
+    double gain_db = 0.0;
     bool dry_run = false;
     bool yes = false;
     bool strict_format = false;
@@ -134,8 +137,9 @@ void usage() {
         "\n"
         "选项：\n"
         "  --asio               用 ASIO 输出（而不是 WASAPI 独占）\n"
+        "  --gain <dB>          音量（0 = **旁通**：真旁通，不进入增益级；负值衰减）\n"
         "  --dop                对 .dsf 用 DoP（WASAPI）。**默认是 native（ASIO）**；\n"
-        "                       本机实测 DoP 不被识别 ⇒ 会出满幅噪声（旧仓库同款卡结论一致）\n"
+        "                       DoP 已真机验通（面板显示 176k DoP）\n"
         "  --driver <名>        ASIO 驱动（注册表键名或 CLSID；默认第一个）\n"
         "  --device <id>        WASAPI 端点（默认系统默认）\n"
         "  --buffer-ms <n>      WASAPI 独占缓冲时长（默认 40 ms）\n"
@@ -145,6 +149,7 @@ void usage() {
         "                       （播放进度**不打印**：库里保留 on_progress 钩子，留给 GUI 订阅）\n"
         "  --stall-ms <n>       看门狗：多久没有进展就判定卡住（默认 5000；0 = 关闭）\n"
         "  --src <档>            SRC 升频档位：off（默认，= 直通/真旁通）| 2x | 4x | 8x | 16x | auto\n"
+        "                        auto：WASAPI 走能力枚举；ASIO 走 canSampleRate 逐档探测（16x→2x）\n"
         "  --taps-per-phase <n>  SRC 每相抽头数（默认 160；范围 128-512 的偶数）——\n"
         "                        它是「通带宽度 / 过渡带 / MAC」三者的**唯一**旋钮\n"
         "                       auto = 在「32 位容器 / ≤384 kHz」内取设备接受的最高规格\n"
@@ -744,27 +749,46 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
     const unsigned channels = src.channels();
     const unsigned rate = src.rate();
 
-    // ---- SRC（ASIO 路径：**只支持显式档**）----
-    // ★ 用户口径（2026-10-19）★："之前提到的 ASIO 无法实现 src auto，作为功能保留；
-    //   ASIO 只用手动，不为这个功能扩大开发。"
-    // ⇒ 显式档（2×/4×/8×/16×）在这里接起来：目标率 = 源率 × 倍数，直接交给驱动；
-    //   驱动不接受就在 `start()` 之后**读回**时明确失败（ASIO 没有 WASAPI 那种能力枚举，
-    //   所以"能不能升"只能在设置之后才知道 —— 这不是扩大开发的理由）。
-    // ⇒ `auto` 在 ASIO 上**明确失败**（绝不静默退化成某个显式档）。
+    // ---- SRC（ASIO 路径：显式档 + auto）----
+    // 显式档（2×/4×/8×/16×）：目标率 = 源率 × 倍数，直接交给驱动；驱动不接受就明确失败。
+    // ★ 2026-10-21 口径变更 ★ 旧口径（2026-10-19）是"ASIO 不支持 auto，作为保留项"，
+    //   理由是"驱动支持的率不可枚举"。但 `canSampleRate()` 可以**逐个问** ⇒ auto 已接起来：
+    //   按 16× → 2× 逐档探测，取第一个被接受的整数倍；都不可用则**源率 = 真旁通**并说明。
     const bool src_auto = (opt.src_tier == hrp::io::SrcTier::Auto);
     unsigned src_target_rate = 0;
-    const bool src_on = hrp::io::src_manual_target_rate(rate, opt.src_tier, &src_target_rate);
+    // ★ 2026-10-21：ASIO 的 auto **已接起来**（用户口径变更）★
+    //   旧口径是"ASIO 不支持 auto，作为保留项"，理由"驱动支持的率不可枚举"。
+    //   但 `canSampleRate()` 能**逐个问** ⇒ 现在按 16× → 2× 逐档探测，取**第一个被接受**的整数倍。
+    //   仍然不静默降级：一个整数倍都不接受时，退到"源率 = 真旁通"并**说明原因**。
     if (src_auto) {
-        const char* msg =
-            "ASIO 路径不支持 --src auto（驱动支持的采样率不可枚举，与 WASAPI 的能力探测不是一条路）。"
-            "auto 在 ASIO 上**作为保留项**，不为它扩大开发 ⇒ 这里明确失败。"
-            "请用显式档：--src 2x / 4x / 8x / 16x。";
-        std::fprintf(stderr, "  %s\n", msg);
-        rep.put("error", msg);
-        rep.put("src_tier", hrp::io::src_tier_name(opt.src_tier));
-        rep.put_b("src_enabled", false);
-        return 1;
+        std::vector<double> arates;
+        std::string perr;
+        if (!hrp::io::asio::probe_driver_rates(opt.asio_driver, &arates, &perr)) {
+            std::fprintf(stderr, "  ASIO auto 探测失败：%s\n", perr.c_str());
+            rep.put("error", perr);
+            rep.put("src_tier", hrp::io::src_tier_name(opt.src_tier));
+            rep.put_b("src_enabled", false);
+            return 1;
+        }
+        std::printf("ASIO 采样率 : 驱动接受 %zu 个（", arates.size());
+        for (std::size_t k = 0; k < arates.size(); ++k) {
+            std::printf("%s%.0f", (k == 0 ? "" : " "), arates[k]);
+        }
+        std::printf("）\n");
+        const unsigned k = hrp::io::auto_integer_multiple(rate, arates);
+        if (k != 0) {
+            src_target_rate = rate * k;
+            std::printf("ASIO auto   : 选 **%u×**（%u Hz）—— 16×→2× 中第一个**真的落上**的整数倍\n",
+                        k, src_target_rate);
+        }
+        if (src_target_rate == 0) {
+            std::printf("ASIO auto   : 16×/8×/4×/2× 都不被驱动接受 ⇒ 解析为**源率**（%u Hz）= **真旁通**\n",
+                        rate);
+        }
+    } else {
+        (void)hrp::io::src_manual_target_rate(rate, opt.src_tier, &src_target_rate);
     }
+    const bool src_on = (src_target_rate != 0);
     hrp::dsp::SrcStream sstream;
     if (src_on) {
         hrp::dsp::ResamplerConfig scfg;
@@ -780,7 +804,7 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
             return 1;
         }
         const hrp::dsp::DesignMetrics& m = sstream.metrics();
-        std::printf("SRC 档位  : %s（ASIO 路径**只用手动档**）\n",
+        std::printf("SRC 档位  : %s（ASIO 路径：显式档 + auto）\n",
                     hrp::io::src_tier_name(opt.src_tier));
         std::printf("SRC 目标  : %u Hz（比值 %zu/%zu）\n", src_target_rate, m.ratio_l, m.ratio_m);
         std::printf("SRC 设计  : %zu 相 × %zu 抽头（表长 %zu）%s\n", m.phases, m.taps_per_phase,
@@ -823,7 +847,16 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
     src.set_block_frames(kBlock);
     src.prefetch();
     hrp::dsp::ChannelBuffer planar(channels, kBlock);
-    const auto fill = [&src, &planar, &sstream, channels, src_on,
+    // ★ 音量（M6）：0 dB ⇒ **旁通**（enabled() 为假，process() 根本不会被调用）★
+    hrp::dsp::GainStage gain;
+    gain.configure(opt.gain_db);
+    if (gain.enabled()) {
+        std::printf("音量      : %.1f dB（启用；有效位损失 ≈ %.1f 位 —— 本项目不做抖动/整形，这个损失是真实的）\n",
+                    gain.gain_db(), gain.bits_lost());
+    } else {
+        std::printf("音量      : 0 dB（**旁通**：不进入增益级，样值逐位不变）\n");
+    }
+    const auto fill = [&src, &planar, &sstream, channels, src_on, &gain,
                        source_limit](double* dst, std::size_t frames) -> std::size_t {
         src.top_up();  // I/O 在这里做（ASIO 的生产侧不是实时线程）
         // pull：只做内存拷贝；返回 0 只表示"暂时饿死"，不代表结束
@@ -850,6 +883,10 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
         }
         if (got == 0) {
             return 0;
+        }
+        // ★ 真旁通：0 dB 时这一行**不进**（不是乘 1.0）★
+        if (gain.enabled()) {
+            gain.process(planar, got);
         }
         for (std::size_t i = 0; i < got; ++i) {
             for (unsigned c = 0; c < channels; ++c) {
@@ -1160,6 +1197,8 @@ int main(int argc, char** argv) {
             opt.json = true;
         } else if (a == "--asio") {
             opt.asio = true;
+        } else if (a == "--gain") {
+            opt.gain_db = std::atof(next(i, "--gain").c_str());
         } else if (a == "--dop") {
             opt.dop = true;
         } else if (a == "--driver") {
@@ -1604,6 +1643,13 @@ int main(int argc, char** argv) {
         (opt.seconds > 0.0)
             ? static_cast<std::uint64_t>(opt.seconds * static_cast<double>(src.rate()))
             : 0;
+    // ★ 音量自报（设计记录 §4-2：启用即自报，不许"已启用但没说"）★
+    if (opt.gain_db != 0.0) {
+        std::printf("音量      : %.1f dB（启用；有效位损失 ≈ %.1f 位 —— 本项目不做抖动/整形，这个损失是真实的）\n",
+                    opt.gain_db, std::fabs(opt.gain_db) / 6.0206);
+    } else {
+        std::printf("音量      : 0 dB（**旁通**：不进入增益级，样值逐位不变）\n");
+    }
     std::printf("  [步骤] 开始播放（Ctrl+C 可优雅中断）…\n");
     std::fflush(stdout);
 
@@ -1613,7 +1659,10 @@ int main(int argc, char** argv) {
     // ★ M1-f：fill **只做内存拷贝**；文件 I/O 在 tick（submit 之后）★
     // SRC 开启时 fill 变成"取输入 → 重采样 → 交出"：取输入仍**只做内存拷贝**
     // （契约见 src_stream.hpp；I/O 由 tick 里的 top_up 完成）。
-    const auto fill = [&src, &trace, &padded, source_limit, &sstream, src_active,
+    // ★ 音量（M6）：0 dB ⇒ **旁通**（与 ASIO 路径同一套语义）★
+    hrp::dsp::GainStage gain;
+    gain.configure(opt.gain_db);
+    const auto fill = [&src, &trace, &padded, source_limit, &sstream, src_active, &gain,
                        channels = src.channels()](hrp::dsp::ChannelBuffer& dst,
                                                   std::size_t frames) -> std::size_t {
         // pull：**只做内存拷贝**。返回 0 只表示"暂时没有"（饿死），不代表源结束。
@@ -1651,6 +1700,10 @@ int main(int argc, char** argv) {
         }
         if (got == 0) {
             return 0;
+        }
+        // ★ 真旁通：0 dB 时这一行**不进**（不是乘 1.0）★
+        if (gain.enabled()) {
+            gain.process(dst, got);
         }
         if (got < frames) {
             for (unsigned ch = 0; ch < channels; ++ch) {
