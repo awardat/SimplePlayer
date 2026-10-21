@@ -153,14 +153,6 @@ public:
     //   DAC 会掉出 DoP 锁、退回 PCM 解 ⇒ 听感是"混着调制噪声的白噪声"（旧仓库 §4.2 同一个坑）。
     using IdleFn = std::function<std::size_t(hrp::dsp::ChannelBuffer& out, std::size_t frames)>;
     void set_idle(IdleFn fn);
-    // ★ DoP 容器对齐（2026-10-21 实验开关）★
-    //   false（默认）= PCM 惯例的**左对齐**（24 位有效在 32 位容器的高位，低 8 位补 0）
-    //                ⇒ DoP 标记落在**次低字节**。
-    //   true         = **右对齐**（24 位字放最低 24 位）⇒ 标记落在**最低字节**。
-    //   为什么要有这个开关：实测两块卡（MUSILAND / TOPPING）在左对齐下 DoP 都不被识别
-    //   （面板停在 176.4k PCM），而同一台设备用 HQP 能 DoP ⇒ 必须把对齐这条变量单独试出来。
-    void set_dop_right_align(bool v) noexcept { dop_right_align_ = v; }
-    [[nodiscard]] bool dop_right_align() const noexcept { return dop_right_align_; }
     // 返回 false 表示 Start 失败（此时设备永远不会消费缓冲，必须报出来）
     [[nodiscard]] bool start();
     void stop();
@@ -215,7 +207,6 @@ private:
     unsigned last_wait_result_ = 0;
     std::string diagnostics_;
     IdleFn idle_{};   // 设了就代替"裸 0"来生成预填/排空帧
-    bool dop_right_align_ = false;   // DoP 的 24 位字放最低 24 位（默认 false = PCM 左对齐）
 };
 
 // 事件驱动渲染循环。回调返回实际填充的帧数：> 0 继续；0 表示源结束（正常收尾）。
