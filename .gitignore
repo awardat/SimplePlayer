@@ -95,3 +95,8 @@ res/**/*.pdf
 
 # 图标源也只留本地（会另存为构建输入 tools/gui/sp-icon.svg）
 res/**/*.svg
+
+# 图片素材同样只留本地（需要入库的构建输入放 tools/）
+res/**/*.png
+res/**/*.jpg
+res/**/*.ico
