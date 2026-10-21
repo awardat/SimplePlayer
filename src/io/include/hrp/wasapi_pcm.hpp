@@ -147,6 +147,12 @@ public:
 
     // 启动前先填一段静音，避免首帧事件迟到导致起播欠载
     [[nodiscard]] bool prefill(std::string* error = nullptr);
+    // ★ 空闲帧生成器（2026-10-21 加）★ 预填与收尾排空都用它。
+    //   **不设 = 写裸 0**（PCM 的正确静音，行为与以前完全一致）。
+    //   设了 = 由调用方生成"合法的空闲帧"：DoP **必须**设 —— 裸 0 里没有 0x05/0xFA 标记，
+    //   DAC 会掉出 DoP 锁、退回 PCM 解 ⇒ 听感是"混着调制噪声的白噪声"（旧仓库 §4.2 同一个坑）。
+    using IdleFn = std::function<std::size_t(hrp::dsp::ChannelBuffer& out, std::size_t frames)>;
+    void set_idle(IdleFn fn);
     // 返回 false 表示 Start 失败（此时设备永远不会消费缓冲，必须报出来）
     [[nodiscard]] bool start();
     void stop();
@@ -190,6 +196,8 @@ public:
     [[nodiscard]] unsigned last_wait_result() const noexcept { return last_wait_result_; }
 
 private:
+    // 把"空闲帧"写进设备字节缓冲（预填与收尾排空共用）。返回实际写入帧数。
+    std::size_t fill_idle_bytes(std::uint8_t* data, std::size_t frames);
     struct Impl;
     Impl* impl_ = nullptr;
     OutputConfig negotiated_{};
@@ -198,6 +206,7 @@ private:
     Stats stats_{};
     unsigned last_wait_result_ = 0;
     std::string diagnostics_;
+    IdleFn idle_{};   // 设了就代替"裸 0"来生成预填/排空帧
 };
 
 // 事件驱动渲染循环。回调返回实际填充的帧数：> 0 继续；0 表示源结束（正常收尾）。

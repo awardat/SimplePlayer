@@ -1043,7 +1043,27 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
     {
         const ASIOError ce = asio->canSampleRate(dsd_rate);
         if (ce != ASE_OK) { return fail("驱动不接受 DSD 率 " + std::to_string(dsd_rate)); }
-        if (asio->setSampleRate(dsd_rate) != ASE_OK) { return fail("setSampleRate(DSD) 失败"); }
+        // ★ 设率失败时的回退（2026-10-21，TOPPING 实测）★
+        //   用户另一台机器（TOPPING USB DAC，native 支持到 DSD512）上，**先设率**这一步直接失败；
+        //   有些驱动（Thesycon 系的常见行为）只在**切到 DSD 格式之后**才接受 DSD 率。
+        //   所以：先按 SDK 顺序试；失败了就"先切格式、再设率"再试一次，两种顺序都记进自报。
+        bool rate_ok = (asio->setSampleRate(dsd_rate) == ASE_OK);
+        const char* rate_order = "先设率";
+        if (!rate_ok) {
+            ASIOIoFormat pre{};
+            pre.FormatType = kASIODSDFormat;
+            const ASIOError pfe = asio->future(kAsioSetIoFormat, &pre);
+            if (pfe == ASE_OK || pfe == ASE_SUCCESS) {
+                guard.switched = true;   // 切过 DSD ⇒ 收尾必须切回 PCM
+                rate_ok = (asio->setSampleRate(dsd_rate) == ASE_OK);
+                rate_order = "先切 DSD 格式、再设率";
+            }
+        }
+        if (!rate_ok) {
+            return fail("setSampleRate(" + std::to_string(dsd_rate) +
+                        ") 失败（先设率、先切 DSD 格式两种顺序都试过）—— 驱动不接受这个 DSD 率");
+        }
+        r.note = std::string("设率顺序：") + rate_order;
         ASIOSampleRate cur = 0.0;
         (void)asio->getSampleRate(&cur);
         r.actual_rate = static_cast<double>(cur);

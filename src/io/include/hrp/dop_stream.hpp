@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include <hrp/channel_buffer.hpp>
 #include <hrp/dop.hpp>
 #include <hrp/dsf_reader.hpp>
 
@@ -106,8 +107,9 @@ class DsfDopStream {
                 in[c] = raw_.data() + c * got;                 // 同上：步长 = got
                 out[c] = words_.data() + c * kChunkFrames * 3u;
             }
-            const std::size_t packed = dop_pack(in.data(), got, got_frames,
-                                                static_cast<unsigned>(ch), out.data());
+            const std::size_t packed = dop_pack_at(in.data(), got, got_frames,
+                                                   static_cast<unsigned>(ch), out.data(),
+                                                   static_cast<std::size_t>(phase_ + done));
             // ④ 交错写出
             for (std::size_t f = 0; f < packed; ++f) {
                 for (std::size_t c = 0; c < ch; ++c) {
@@ -122,7 +124,24 @@ class DsfDopStream {
             if (packed < got_frames) { break; }
         }
         frames_read_ += done;
+        phase_ += done;
         return done;
+    }
+
+    // ★ 合法的 DoP 空帧（2026-10-21）★ 预填与收尾排空用。
+    //   载荷 = DSD 静音图案 0x6969；标记**接着同一条流的相位**继续交替
+    //   （裸 0 是非法 DoP：没有标记，接收端会掉出 DoP 锁 ⇒ 退回 PCM 解 ⇒ 噪声）。
+    //   `out` 是 planar double（值 = 24 位字 / 2^23，量化器对它精确往返）。
+    void idle(hrp::dsp::ChannelBuffer& out, std::size_t frames) {
+        const unsigned ch = out.channels();
+        for (std::size_t f = 0; f < frames; ++f) {
+            const std::uint32_t marker =
+                static_cast<std::uint32_t>(dop_marker_for(static_cast<std::size_t>(phase_ + f)));
+            const std::uint32_t word = (0x6969u << 8) | marker;
+            const double v = static_cast<double>(word) / 8388608.0;   // 2^23
+            for (unsigned c = 0; c < ch; ++c) { out.channel(c)[f] = v; }
+        }
+        phase_ += frames;
     }
 
     // 自报（不变量 3 的 DSD 版）：一行说明，含载体率与几何
@@ -149,6 +168,9 @@ class DsfDopStream {
     unsigned carrier_rate_ = 0;
     std::uint64_t total_frames_ = 0;
     std::uint64_t frames_read_ = 0;
+    // ★ 整条流的帧相位（2026-10-21）★ 标记必须**连续交替**：预填的空帧、数据、收尾排空
+    //   共用这一个计数。原来每次 dop_pack 都从 0 起算 ⇒ 只要某次帧数是奇数就会连着两个 0x05。
+    std::uint64_t phase_ = 0;
     std::vector<std::uint8_t> raw_;
     std::vector<std::uint8_t> bits_;
     std::vector<std::uint8_t> words_;

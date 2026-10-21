@@ -57,14 +57,20 @@ inline void dsf_reverse_bits(std::uint8_t* data, std::size_t bytes) noexcept {
 //       每帧消耗 2 字节/通道（16 个 1 位样本）；输出 = 每通道的 24 位字（低 8 位是标记）。
 // words24 的布局：每通道连续，每帧 3 字节（小端 24 位：低位在前）。
 // 返回实际打包的帧数（= min(请求帧数, 输入够的帧数)）。
-[[nodiscard]] inline std::size_t dop_pack(const std::uint8_t* const* bits_in,
-                                          std::size_t bytes_per_channel_per_channel,
-                                          std::size_t frames, unsigned channels,
-                                          std::uint8_t* const* words24_out) noexcept {
+//
+// ★ `first_frame`：这条流的**全局帧序号**（2026-10-21 加）★
+//   标记必须**整条流连续交替**（0x05/0xFA/0x05…）。若每次调用都从 0 起算，
+//   只要某次打包的帧数是**奇数**，下一次就会连着出现两个 0x05 ⇒ 接收端失去锁 ⇒ 噪声。
+//   调用方把自己的累计帧数传进来即可（盘上/预填/收尾排空共用同一个相位）。
+[[nodiscard]] inline std::size_t dop_pack_at(const std::uint8_t* const* bits_in,
+                                             std::size_t bytes_per_channel_per_channel,
+                                             std::size_t frames, unsigned channels,
+                                             std::uint8_t* const* words24_out,
+                                             std::size_t first_frame) noexcept {
     const std::size_t can = bytes_per_channel_per_channel / 2u;
     const std::size_t n = (frames < can) ? frames : can;
     for (std::size_t f = 0; f < n; ++f) {
-        const std::uint8_t marker = dop_marker_for(f);
+        const std::uint8_t marker = dop_marker_for(first_frame + f);
         for (unsigned c = 0; c < channels; ++c) {
             const std::uint8_t hi = bits_in[c][f * 2u];       // 时间上较早的 8 个样本
             const std::uint8_t lo = bits_in[c][f * 2u + 1u];  // 较晚的 8 个
@@ -76,6 +82,13 @@ inline void dsf_reverse_bits(std::uint8_t* data, std::size_t bytes) noexcept {
         }
     }
     return n;
+}
+
+[[nodiscard]] inline std::size_t dop_pack(const std::uint8_t* const* bits_in,
+                                          std::size_t bytes_per_channel_per_channel,
+                                          std::size_t frames, unsigned channels,
+                                          std::uint8_t* const* words24_out) noexcept {
+    return dop_pack_at(bits_in, bytes_per_channel_per_channel, frames, channels, words24_out, 0);
 }
 
 // 解包（Q-4 的判据用）：校验标记交替，并把 16 位载荷还原成 MSB-first 的 1 位流。

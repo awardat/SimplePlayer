@@ -29,6 +29,7 @@
 #include <hrp/dop_stream.hpp>
 #include <hrp/dsf_reader.hpp>
 #include <hrp/dsf_dop_reader.hpp>
+#include <hrp/asio_info.hpp>
 #include <hrp/asio_pcm.hpp>
 #include <hrp/bounded_call.hpp>
 #include <hrp/src_stream.hpp>
@@ -297,6 +298,15 @@ public:
         return wav_.read_frames(out, max_frames);
     }
 
+    // ★ 合法的 DoP 空帧（2026-10-21）★ 只有 DSF/DoP 有；其它格式返回 0（调用方不该用它）
+    std::size_t idle_frames(hrp::dsp::ChannelBuffer& out, std::size_t frames) {
+        if (kind_ != "DSF/DoP") {
+            return 0;
+        }
+        dop_.idle(out, frames);
+        return frames;
+    }
+
 private:
     std::string kind_;
     hrp::io::WavReader wav_;
@@ -375,6 +385,10 @@ public:
     [[nodiscard]] std::uint64_t produced() const noexcept { return produced_; }
     [[nodiscard]] std::size_t starvation() const noexcept { return starvation_; }
     void note_starvation() noexcept { ++starvation_; }
+    // ★ DoP 空帧（2026-10-21）★ 直通给 reader_；非 DSF 返回 0（调用方不会设这个钩子）
+    std::size_t idle_frames(hrp::dsp::ChannelBuffer& out, std::size_t frames) {
+        return reader_.idle_frames(out, frames);
+    }
 
 private:
     Reader reader_;
@@ -594,6 +608,15 @@ int do_list(const Options& opt) {
         caps.push_back(cap);
     }
 
+    // ★ ASIO 驱动清单（2026-10-21 加，用户口径：`--list` 要能看到本机存在哪些 ASIO 驱动）★
+    //   **只读注册表**（probe_capabilities = false）：探测会对每个驱动 init()+getSampleRate()，
+    //   实测会把设备的当前采样率改掉 —— `--list` 绝不能有副作用。
+    std::vector<hrp::io::asio::DriverReport> asio_drivers;
+    {
+        std::string aerr;
+        asio_drivers = hrp::io::asio::enumerate_drivers(&aerr, false);
+    }
+
     if (opt.json) {
         std::string default_id;
         for (const hrp::io::AudioEndpointInfo& e : eps) {
@@ -634,6 +657,24 @@ int do_list(const Options& opt) {
             }
             std::printf("}");
         }
+        std::printf("]");
+        // ASIO 驱动清单（只读注册表；`--driver` 要的就是这里的 registry_name 或 CLSID）
+        std::printf(",\"asio_drivers\":[");
+        for (std::size_t i = 0; i < asio_drivers.size(); ++i) {
+            const hrp::io::asio::DriverReport& d = asio_drivers[i];
+            if (i != 0) {
+                std::printf(",");
+            }
+            std::printf("{\"index\":%zu,\"registry_name\":", i);
+            print_json_string(d.registry_name);
+            std::printf(",\"driver_name\":");
+            print_json_string(d.driver_name);
+            std::printf(",\"clsid\":");
+            print_json_string(d.clsid);
+            std::printf(",\"dll_path\":");
+            print_json_string(d.dll_path);
+            std::printf("}");
+        }
         std::printf("]}\n");
         return 0;
     }
@@ -659,6 +700,24 @@ int do_list(const Options& opt) {
         std::printf("  注：PCM 独占格式含「32 容器 + 24 有效」组合。\n"
                     "      DSD 载体由每行的「DSD 载体」给出：DoP 走 PCM 通路（DoP64 需 176.4k/24 载体）；\n"
                     "      native DSD 在 WASAPI 上无标准容器 ⇒ 只能走 ASIO（见 docs/计划.md §8 与 §8.4-补）。\n");
+
+    // ---- ASIO 驱动清单（只读注册表，不 init、不改采样率）----
+    std::printf("\n===== ASIO 驱动（%zu 个，只读注册表）=====\n", asio_drivers.size());
+    if (asio_drivers.empty()) {
+        std::printf("  未找到已注册的 ASIO 驱动（装了驱动才会出现）\n");
+    } else {
+        for (std::size_t i = 0; i < asio_drivers.size(); ++i) {
+            const hrp::io::asio::DriverReport& d = asio_drivers[i];
+            std::printf("  [%zu] %s\n", i, d.registry_name.c_str());
+            if (!d.driver_name.empty()) {
+                std::printf("      驱动声明名 : %s\n", d.driver_name.c_str());
+            }
+            if (!d.dll_path.empty()) {
+                std::printf("      DLL        : %s\n", d.dll_path.c_str());
+            }
+        }
+        std::printf("  注：`--driver` 接的是上面**方括号里的注册表键名**（或 CLSID）。\n");
+    }
     return 0;
 }
 
@@ -903,6 +962,9 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
                     res.restored ? "已释放" : "★ 未恢复 ★");
         const bool ok = res.ok && res.restored;
         std::printf("判定        : %s\n", ok ? "PASS" : "FAIL");
+        if (!res.note.empty()) {
+            std::printf("说明        : %s\n", res.note.c_str());
+        }
         if (!res.ok) { std::printf("原因        : %s\n", res.error.c_str()); }
         else if (!res.restored) {
             std::printf("原因        : 收尾没有把驱动还回 PCM（不变量 2/3：不能把设备留在 DSD 状态）\n");
@@ -1479,6 +1541,15 @@ int main(int argc, char** argv) {
     if (!out.open(chosen, &err)) {
         std::fprintf(stderr, "  打开输出设备失败：%s\n", err.c_str());
         return finish(1, err);
+    }
+    // ★ DoP：预填与收尾排空必须用**合法的 DoP 空帧**，不能是裸 0（2026-10-21）★
+    //   裸 0 没有 0x05/0xFA 标记 ⇒ DAC 掉出 DoP 锁、退回 PCM 解 ⇒ "混着调制噪声的白噪声"。
+    //   PCM 路径不设这个钩子 ⇒ 行为与以前完全一致（仍是 memset 0）。
+    if (src.kind() == "DSF/DoP") {
+        out.set_idle([&src](hrp::dsp::ChannelBuffer& buf, std::size_t n) {
+            return src.idle_frames(buf, n);
+        });
+        std::printf("空闲帧    : DoP 合法空帧（载荷 0x6969 + 标记接续，不用裸 0）\n");
     }
     const hrp::io::OutputConfig& neg = out.negotiated();
     std::printf("设备      : %s（独占模式）\n",

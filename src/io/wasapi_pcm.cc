@@ -777,9 +777,9 @@ bool WasapiOutput::prefill(std::string* error) {
         if (FAILED(impl_->render->GetBuffer(space, &data)) || data == nullptr) {
             break;
         }
-        std::memset(data, 0,
-                    static_cast<std::size_t>(space) * negotiated_.channels *
-                        (negotiated_.bits / 8u));
+        // ★ 空闲帧走 fill_idle_bytes：PCM 仍是裸 0；DoP 用调用方给的合法 DoP 静音 ★
+        //   （原来这里**无条件 memset 0** ⇒ DoP 的预填帧没有标记，DAC 掉出 DoP 锁 ⇒ 噪声）
+        (void)fill_idle_bytes(data, static_cast<std::size_t>(space));
         impl_->render->ReleaseBuffer(space, 0);
     }
     return true;
@@ -857,6 +857,30 @@ std::size_t WasapiOutput::wait_for_space(unsigned timeout_ms) {
 #endif
 }
 
+// ★ 空闲帧（预填 / 收尾排空）★
+//   不设 idle_ ⇒ 裸 0（PCM 的静音，行为与以前一致）。
+//   设了 ⇒ 由调用方生成合法空闲帧；DoP 用它对，因为裸 0 里没有 0x05/0xFA 标记。
+//   返回实际写入的帧数（不足部分仍补 0 —— 但 DoP 的生成器总是给满，不会用到这一支）。
+std::size_t WasapiOutput::fill_idle_bytes(std::uint8_t* data, std::size_t frames) {
+    const unsigned ch = negotiated_.channels;
+    const unsigned bits = negotiated_.bits;
+    const bool is_float = negotiated_.is_float;
+    const unsigned valid = negotiated_.valid_bits;
+    const std::size_t stride = static_cast<std::size_t>(ch) * (bits / 8u);
+    if (!idle_) {
+        std::memset(data, 0, frames * stride);
+        return frames;
+    }
+    hrp::dsp::ChannelBuffer buf(ch, frames);
+    const std::size_t got = idle_(buf, frames);
+    const std::size_t n = (got < frames) ? got : frames;
+    write_interleaved(buf, n, ch, bits, is_float, valid, data);
+    if (n < frames) {
+        std::memset(data + n * stride, 0, (frames - n) * stride);
+    }
+    return n;
+}
+
 bool WasapiOutput::submit_silence(std::size_t frames) {
 #ifdef _WIN32
     if (!is_open() || frames == 0) {
@@ -873,8 +897,7 @@ bool WasapiOutput::submit_silence(std::size_t frames) {
         stats_.last_submit_hr = static_cast<unsigned long>(hr);
         return false;
     }
-    std::memset(data, 0,
-                static_cast<std::size_t>(want) * negotiated_.channels * (negotiated_.bits / 8u));
+    (void)fill_idle_bytes(data, want);
     impl_->render->ReleaseBuffer(want, 0);
     ++stats_.buffers;
     ++stats_.silence_submits;
@@ -885,6 +908,8 @@ bool WasapiOutput::submit_silence(std::size_t frames) {
     return false;
 #endif
 }
+
+void WasapiOutput::set_idle(IdleFn fn) { idle_ = std::move(fn); }
 
 bool WasapiOutput::submit(const hrp::dsp::ChannelBuffer& buf, std::size_t frames) {
 #ifdef _WIN32

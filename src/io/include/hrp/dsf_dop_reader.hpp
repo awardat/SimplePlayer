@@ -58,6 +58,13 @@ class DsfDopReader {
         return stream_.note() + "；★ 这是 DoP 流（装成 PCM 的 1 位流）⇒ **不得重采样**（必须 --src off）";
     }
 
+    // ★ 合法的 DoP 空帧（2026-10-21）★ 预填/收尾排空用；标记接着同一条流继续交替。
+    //   输出路径把它量化成 24 位 —— 与 DoP 字同一条路，不会混进别的格式。
+    void idle(hrp::dsp::ChannelBuffer& out, std::size_t frames) {
+        out.set_frames(frames);
+        stream_.idle(out, frames);
+    }
+
     // 读 frames 帧到 out（planar double，值 = 24 位字 / 2^23，**精确可逆**）
     std::size_t read_frames(hrp::dsp::ChannelBuffer& out, std::size_t frames) {
         const unsigned ch = channels();

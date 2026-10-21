@@ -103,3 +103,44 @@ HRP_TEST(dop_pack_clamps_to_available_bytes) {
     std::uint8_t* wo[kCh] = {w0.data(), w1.data()};
     HRP_CHECK_EQ(hrp::io::dop_pack(in, 20, 100, kCh, wo), static_cast<std::size_t>(10));
 }
+
+// ★ 相位不重置（2026-10-21 加，真机诊断的直接产物）★
+// 场景：预填空帧 → 数据块 → 收尾排空，三段各自打包。如果每段都从 frame 0 起算标记，
+// 只要某一段的帧数是**奇数**，下一段就会连着出现两个 0x05 ⇒ 接收端失去 DoP 锁。
+// 真机症状（TOPPING / MUSILAND 都出现过）：听感是"混着调制噪声的白噪声"。
+// 牙：把 first_frame 固定成 0（= 回到旧行为）⇒ 本用例必须失败。
+HRP_TEST(dop_marker_phase_survives_odd_chunk_boundaries) {
+    const std::size_t frames_a = 3;   // ★ 奇数：旧行为下相位在这里就断了
+    const std::size_t frames_b = 4;
+    const std::size_t bytes_a = frames_a * 2;
+    const std::size_t bytes_b = frames_b * 2;
+    std::vector<std::uint8_t> in0(bytes_a + bytes_b, 0xFF);
+    std::vector<std::uint8_t> in1(bytes_a + bytes_b, 0xFF);
+    const std::uint8_t* ins_a[kCh] = {in0.data(), in1.data()};
+    const std::uint8_t* ins_b[kCh] = {in0.data() + bytes_a, in1.data() + bytes_a};
+    std::vector<std::uint8_t> w0_a(frames_a * 3u, 0), w1_a(frames_a * 3u, 0);
+    std::vector<std::uint8_t> w0_b(frames_b * 3u, 0), w1_b(frames_b * 3u, 0);
+    std::uint8_t* out_a[kCh] = {w0_a.data(), w1_a.data()};
+    std::uint8_t* out_b[kCh] = {w0_b.data(), w1_b.data()};
+
+    const std::size_t na = hrp::io::dop_pack_at(ins_a, bytes_a, frames_a, kCh, out_a, 0);
+    const std::size_t nb = hrp::io::dop_pack_at(ins_b, bytes_b, frames_b, kCh, out_b, na);
+    HRP_CHECK(na == frames_a);
+    HRP_CHECK(nb == frames_b);
+    // 两段拼起来的标记序列必须是 05 FA 05 FA 05 FA 05（连续交替，不重置）
+    for (std::size_t i = 0; i < frames_a + frames_b; ++i) {
+        std::uint8_t m = 0;
+        if (i < frames_a) {
+            m = w0_a[i * 3u];
+        } else {
+            m = w0_b[(i - frames_a) * 3u];
+        }
+        const std::uint8_t want = (i % 2u == 0u) ? 0x05u : 0xFAu;
+        HRP_CHECK(m == want);
+    }
+    // 反证：第二段若从 0 起算（旧行为），第 4 帧（i=3，应为 0xFA）会变成 0x05
+    std::vector<std::uint8_t> w0_c(frames_b * 3u, 0), w1_c(frames_b * 3u, 0);
+    std::uint8_t* out_c[kCh] = {w0_c.data(), w1_c.data()};
+    (void)hrp::io::dop_pack_at(ins_b, bytes_b, frames_b, kCh, out_c, 0);
+    HRP_CHECK(w0_c[0] == 0x05u);   // 从 0 起算 ⇒ 第一帧又是 0x05（与上一段末尾的 0x05 撞车）
+}
