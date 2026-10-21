@@ -31,6 +31,7 @@
 #include <vector>
 
 #include <hrp/asio_info.hpp>
+#include <hrp/playlist_scan.hpp>
 #include <hrp/utf8_path.hpp>
 #include <hrp/wasapi_pcm.hpp>
 
@@ -45,6 +46,7 @@ constexpr int ID_BTN_STOP = 1004;
 constexpr int ID_BTN_NEXT = 1005;
 constexpr int ID_BTN_RESCAN = 1006;
 constexpr int ID_COMBO_SRC = 1012;
+constexpr int ID_BTN_PAUSE = 1013;
 constexpr int ID_VOL = 1007;
 constexpr int ID_LIST = 1008;
 constexpr int ID_INFO_TRACK = 1009;
@@ -75,6 +77,7 @@ struct App {
     HWND btn_prev = nullptr;
     HWND btn_play = nullptr;
     HWND btn_stop = nullptr;
+    HWND btn_pause = nullptr;
     HWND btn_next = nullptr;
     HWND btn_rescan = nullptr;
     HWND src = nullptr;
@@ -97,6 +100,10 @@ struct App {
     double gain_db = 0.0;    // 界面音量（-60…+6 dB）
     int src_tier = 0;        // 0=off 1=2x 2=4x 3=8x 4=16x 5=auto（**只存选择**；真正升频在引擎里做）
     bool dsd_now = false;    // 当前曲目是 DSD ⇒ 音量变灰
+    // 播放状态（用户口径 2026-10-21）：Idle / Playing / Paused
+    //   Playing ⇒ ▶ 显示按下；Paused ⇒ ▶ 与 ❚❚ **都**显示按下；从 Paused 按 ▶ 或 ❚❚ 都恢复。
+    int ui_state = 0;        // 0=Idle 1=Playing 2=Paused
+    std::wstring now_playing; // 当前曲目的标题（播放信息行用）
     std::wstring status_text;
 };
 
@@ -154,6 +161,29 @@ std::wstring leading_number(const std::wstring& s) {
     std::wstring out;
     while (i < s.size() && s[i] >= L'0' && s[i] <= L'9') { out.push_back(s[i]); ++i; }
     return out.empty() ? std::wstring(L"—") : out;
+}
+
+// 让按钮显示"按下"（标准按钮用 BM_SETSTATE，按住样子）
+void set_pressed(HWND h, bool on) {
+    if (h == nullptr) { return; }
+    // push-like 复选按钮：BST_CHECKED 就是"按下"的样子（比 BM_SETSTATE 在主题下明显得多）
+    SendMessageW(h, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
+    InvalidateRect(h, nullptr, TRUE);
+}
+
+// 播放状态 → 两个键的按下样子 + 状态栏（**不假装在放**：引擎未接通时如实说明）
+void refresh_transport_ui() {
+    const bool playing = (g.ui_state == 1);
+    const bool paused = (g.ui_state == 2);
+    set_pressed(g.btn_play, playing || paused);
+    set_pressed(g.btn_pause, paused);
+    if (g.ui_state == 0) {
+        set_status(L"停止（引擎未接通：第 2 片收尾后按钮才真正控制播放）");
+    } else if (g.ui_state == 1) {
+        set_status(L"播放中（界面状态；引擎未接通）—— 按 ❚❚ 暂停，按 ■ 停止");
+    } else {
+        set_status(L"已暂停（界面状态；引擎未接通，恢复语义 = A：保持设备、吐空闲帧）");
+    }
 }
 
 // ---------- 设备列表 ----------
@@ -344,6 +374,12 @@ LRESULT CALLBACK vol_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             apply_gain(g.gain_db + (delta > 0 ? 0.5 : -0.5), false);
             return 0;
         }
+        case WM_LBUTTONDBLCLK: {
+            // ★ 用户口径：双击推子把音量回 0（0 dB = 真旁通）★
+            if (g.dsd_now) { return 0; }
+            apply_gain(0.0, false);
+            return 0;
+        }
         case WM_LBUTTONDOWN: {
             if (g.dsd_now) { return 0; }
             const VolGeom vg = vol_geom(h);
@@ -484,6 +520,7 @@ void layout(HWND hwnd) {
     };
     place_btn(g.btn_prev);
     place_btn(g.btn_play);
+    place_btn(g.btn_pause);
     place_btn(g.btn_stop);
     place_btn(g.btn_next);
     // 最右：SRC（短）—— 用户口径：这一条缩短放右边
@@ -555,9 +592,14 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.btn_prev = CreateWindowW(L"BUTTON", L"◀◀", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 10, 10,
                                        hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_BTN_PREV)), nullptr,
                                        nullptr);
-            g.btn_play = CreateWindowW(L"BUTTON", L"▶", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 0, 0, 10, 10,
+            g.btn_play = CreateWindowW(L"BUTTON", L"▶",
+                                       WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | BS_PUSHLIKE, 0, 0, 10, 10,
                                        hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_BTN_PLAY)), nullptr,
                                        nullptr);
+            g.btn_pause = CreateWindowW(L"BUTTON", L"❚❚",
+                                        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | BS_PUSHLIKE, 0, 0, 10, 10,
+                                        hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_BTN_PAUSE)),
+                                        nullptr, nullptr);
             g.btn_stop = CreateWindowW(L"BUTTON", L"■", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 10, 10,
                                        hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_BTN_STOP)), nullptr,
                                        nullptr);
@@ -634,13 +676,15 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             for (HWND h : {g.info_track, g.info_play}) {
                 SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g.font_big), TRUE);
             }
-            for (HWND h : {g.btn_prev, g.btn_play, g.btn_stop, g.btn_next, g.btn_rescan, g.combo, g.src}) {
+            for (HWND h : {g.btn_prev, g.btn_play, g.btn_pause, g.btn_stop, g.btn_next, g.btn_rescan, g.combo, g.src}) {
                 SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g.font), TRUE);
             }
 
-            // 第 1 片：播放控制**未接通**（引擎未抽出），先把按钮置灰并说明
-            for (HWND h : {g.btn_prev, g.btn_play, g.btn_stop, g.btn_next}) { EnableWindow(h, FALSE); }
+            // 第 1 片：播放控制**未接通**（引擎未抽出）。
+            // 但用户要求先看到"按下状态"的交互 ⇒ 按钮可用，状态栏如实写"引擎未接通"。
+            for (HWND h : {g.btn_prev, g.btn_next}) { EnableWindow(h, FALSE); }
 
+            DragAcceptFiles(hwnd, TRUE);
             rescan_devices();
             refresh_list();
             update_info_panels();
@@ -657,6 +701,23 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const int id = LOWORD(wp);
             if (id == ID_BTN_RESCAN) {
                 rescan_devices();
+                return 0;
+            }
+            if (id == ID_BTN_PLAY) {
+                // 从 Idle 或 Paused 都进入 Playing（用户口径：Paused 时按 ▶ 恢复）
+                g.ui_state = 1;
+                refresh_transport_ui();
+                return 0;
+            }
+            if (id == ID_BTN_PAUSE) {
+                // Playing ⇒ Paused；Paused ⇒ 恢复 Playing（两个键都能恢复）
+                g.ui_state = (g.ui_state == 1) ? 2 : 1;
+                refresh_transport_ui();
+                return 0;
+            }
+            if (id == ID_BTN_STOP) {
+                g.ui_state = 0;
+                refresh_transport_ui();
                 return 0;
             }
             if (id == ID_COMBO_SRC && HIWORD(wp) == CBN_SELCHANGE) {
@@ -688,6 +749,31 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             break;
+        }
+        case WM_DROPFILES: {
+            // ★ 拖放：文件或文件夹 ⇒ 展开成支持的媒体文件 ⇒ 按规则排序后追加 ★
+            //   顺序规则在 hrp::player::scan_media_paths（有单测）：文件按文件名正序；
+            //   文件夹按文件夹名正序、其内文件再按文件名正序；不递归子目录。
+            HDROP drop = reinterpret_cast<HDROP>(wp);
+            const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+            std::vector<std::string> roots;
+            for (UINT i = 0; i < count; ++i) {
+                const UINT len = DragQueryFileW(drop, i, nullptr, 0);
+                std::wstring w(len, L'\0');
+                DragQueryFileW(drop, i, w.data(), len + 1);
+                w.resize(len);
+                roots.push_back(hrp::core::wide_to_utf8(w.c_str()));
+            }
+            DragFinish(drop);
+            const std::size_t before = g.tracks.size();
+            for (const std::string& p : hrp::player::scan_media_paths(roots)) {
+                add_track(utf8_to_wide(p));
+            }
+            refresh_list();
+            const std::size_t added = g.tracks.size() - before;
+            set_status(L"拖入 " + std::to_wstring(count) + L" 项 ⇒ 新增 " + std::to_wstring(added) +
+                       L" 首（文件按名正序；文件夹按名正序+其内文件按名正序；不递归）");
+            return 0;
         }
         case WM_DESTROY: {
             PostQuitMessage(0);
