@@ -191,6 +191,21 @@ void refresh_transport_ui() {
     }
 }
 
+// ★ 空格：未播放 ⇒ 开始；播放中 ⇒ 暂停；暂停 ⇒ 恢复（用户口径 2026-10-21）★
+void on_space_key(HWND hwnd) {
+    (void)hwnd;
+    if (g.sel < 0) { set_status(L"没有选中的曲目（空格需要先选一首）"); return; }
+    std::string err;
+    if (g.transport.idle()) {
+        g.transport.set_loaded(true);
+        if (!g.transport.play(&err)) { set_status(L"无法播放：" + utf8_to_wide(err)); return; }
+    } else if (!g.transport.pause(&err)) {
+        set_status(L"无法暂停/恢复：" + utf8_to_wide(err));
+        return;
+    }
+    refresh_transport_ui();
+}
+
 // ---------- 设备列表 ----------
 void rescan_devices() {
     g.devices.clear();
@@ -315,24 +330,34 @@ VolGeom vol_geom(HWND h) {
     GetClientRect(h, &rc);
     VolGeom geo{};
     const int pad = 10;
+    const int title_h = 20;      // "音量"标题
+    const int box_h = 30;        // 数值框
+    const int foot_h = 18;       // 底部提示
+    const int gap = 6;
+
+    // 数值框：标题之下、推子之上（**不重叠**）
+    geo.box.left = rc.left + pad;
+    geo.box.right = rc.right - pad;
+    geo.box.top = rc.top + title_h + 2;
+    geo.box.bottom = geo.box.top + box_h;
+
+    // 推子：数值框之下、底部提示之上；空间不足时优先保住推子
     geo.fader.left = rc.left + pad;
     geo.fader.right = geo.fader.left + 40;
-    geo.fader.top = rc.top + 26;
-    geo.fader.bottom = rc.bottom - pad - 4;
+    geo.fader.top = geo.box.bottom + gap;
+    geo.fader.bottom = rc.bottom - foot_h - pad + 4;
+    if (geo.fader.bottom - geo.fader.top < 40) { geo.fader.bottom = geo.fader.top + 40; }
+
     const int cx = (geo.fader.left + geo.fader.right) / 2;
     geo.groove.left = cx - 5;
     geo.groove.right = cx + 5;
     geo.groove.top = geo.fader.top + 8;
     geo.groove.bottom = geo.fader.bottom - 8;
+    if (geo.groove.bottom <= geo.groove.top) { geo.groove.bottom = geo.groove.top + 1; }
     geo.scale.left = geo.fader.right + 2;
     geo.scale.right = geo.scale.left + 30;
     geo.scale.top = geo.groove.top;
     geo.scale.bottom = geo.groove.bottom;
-    geo.box.left = rc.left + pad;
-    geo.box.right = rc.right - pad;
-    const int boxh = 30;
-    geo.box.top = rc.top + 24;
-    geo.box.bottom = geo.box.top + boxh;
     if (geo.box.right < geo.box.left + 40) { geo.box.right = geo.box.left + 40; }
     return geo;
 }
@@ -513,7 +538,7 @@ void layout(HWND hwnd) {
     const int H = rc.bottom - rc.top;
     const int m = 8;
     const int row1_h = 30;
-    const int row2_h = 142;
+    const int row2_h = 158;
     const int row4_h = 22;
 
     // 第 1 行：播放控制 + 设备下拉 + 刷新
@@ -690,6 +715,16 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             EnableWindow(g.btn_pause, FALSE);
             EnableWindow(g.btn_stop, FALSE);
+            // ★ 空格键要能在任何焦点下生效 ★
+            //   列表/按钮/下拉会抢焦点，主窗口收不到 WM_KEYDOWN；这里子类化列表，
+            //   把空格转成"播放/暂停切换"（按钮本身按空格就是点击它，属自然行为，不再拦）。
+            SetWindowSubclass(g.list, [](HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) -> LRESULT {
+                if (m == WM_KEYDOWN && w == VK_SPACE) {
+                    on_space_key(GetParent(h));
+                    return 0;
+                }
+                return DefSubclassProc(h, m, w, l);
+            }, 1, 0);
             DragAcceptFiles(hwnd, TRUE);
             rescan_devices();
             refresh_list();
@@ -702,6 +737,14 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             layout(hwnd);
             size_columns();
             return 0;
+        }
+        case WM_KEYDOWN: {
+            // ★ 空格：未播放 ⇒ 开始；播放中 ⇒ 暂停；暂停 ⇒ 恢复（用户口径 2026-10-21）★
+            if (wp == VK_SPACE) {
+                on_space_key(hwnd);
+                return 0;
+            }
+            break;
         }
         case WM_COMMAND: {
             const int id = LOWORD(wp);

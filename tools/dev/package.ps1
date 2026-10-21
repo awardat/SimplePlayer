@@ -83,9 +83,10 @@ $rel = Join-Path $repo ("release\" + $Tag)
 #   · **条件件**：包里若有 sp-resample.exe（见 sums），就必须同时有 判据\check-resample.ps1。
 $required = @(
     'SHA256SUMS.txt',
-    '发布说明.md', '更新内容.md', '人力测试用例.md',
-    '判据\check-m1.ps1', '判据\check-m2.ps1', '判据\check-doc-links.ps1'
+    '发布说明.md', '更新内容.md', '人力测试用例.md'
 )
+# ★ 2026-10-21：release 不再包含判据脚本（用户口径：只含程序本身 + 文档）★
+#   判据仍在仓库里、仍由 CI/本地 check-*.ps1 跑；它不属于**用户**的发布物。
 
 # NOTE ON STYLE (a bug we already hit, 2026-10-18):
 #   These helpers must NOT "print AND return a value". PowerShell turns every
@@ -103,18 +104,6 @@ function Update-MissingFiles([string]$dir) {
     $script:missingFiles = @()
     foreach ($r in $required) {
         if (-not (Test-Path -LiteralPath (Join-Path $dir $r))) { $script:missingFiles += $r }
-    }
-    # 条件件：二进制清单（随包生成的 SHA256SUMS.txt）里出现的工具，其配套判据脚本也必须在。
-    # 这样"新工具"的要求只作用于**确实包含它的包**，旧包不受影响。
-    $sumsPath = Join-Path $dir 'SHA256SUMS.txt'
-    if (Test-Path -LiteralPath $sumsPath) {
-        $sumsText = Get-Content -LiteralPath $sumsPath -Raw
-        if ($sumsText -match 'sp-resample\.exe') {
-            $companion = '判据\check-resample.ps1'
-            if (-not (Test-Path -LiteralPath (Join-Path $dir $companion))) {
-                $script:missingFiles += $companion
-            }
-        }
     }
 }
 
@@ -197,8 +186,10 @@ if (-not $SkipBuild) {
 
 # ---- 2. copy executables ----
 Say "[2/6] copy executables"
-New-Item -ItemType Directory -Force -Path (Join-Path $rel '判据') | Out-Null
-$exes = @('simpleplayer.exe', 'sp-gui.exe', 'sp-null.exe', 'sp-tests.exe', 'sp-resample.exe')
+New-Item -ItemType Directory -Force -Path $rel | Out-Null
+# ★ 2026-10-21 用户口径：release **不包含测试/诊断工具**，只含程序本身 + 文档 ★
+#   去掉 sp-tests（判据）、sp-null、sp-resample、sp-engine-play；它们留在 build/bin 供开发用。
+$exes = @('simpleplayer.exe', 'sp-gui.exe')
 foreach ($e in $exes) {
     $src = Join-Path $repo ("build\bin\" + $e)
     if (-not (Test-Path -LiteralPath $src)) { Die "missing build output: $src" }
@@ -231,7 +222,7 @@ if ($NoStrip) {
     # smoke test: the stripped binaries must still run
     # ★ sp-gui.exe 不在这个循环里 ★ 它是 GUI（-mwindows），没有 --help、也没有控制台输出；
     #   启动它来"测一下"会让打包脚本等一个窗口。它的 smoke 判据是：文件非空 + PE 头完好（下面单独查）。
-    foreach ($e in @('simpleplayer.exe', 'sp-null.exe', 'sp-resample.exe')) {
+    foreach ($e in @('simpleplayer.exe')) {
         $null = & (Join-Path $rel $e) --help 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0) { Die "stripped $e does not run (--help exit $LASTEXITCODE)" }
 
@@ -242,26 +233,14 @@ if ($NoStrip) {
         }
         Say ("      smoke test {0}: exit 0" -f $e)
     }
-    $null = & (Join-Path $rel 'sp-tests.exe') 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0) { Die "stripped sp-tests.exe fails its own run (exit $LASTEXITCODE)" }
-    Say "      smoke test sp-tests.exe: exit 0 (its own suite passed)"
+    # ★ 2026-10-21：sp-tests 不再进包（用户口径：release 只含程序本身 + 文档），
+    #   所以这里不再对"包里的 sp-tests.exe"做冒烟；它仍由构建后的本地判据跑。
 }
 
-# ---- 4. copy judgement scripts ----
-Say "[4/6] copy judgement scripts"
-$scripts = @(
-    @{ from = 'tools\dev\check-m1.ps1';     to = '判据\check-m1.ps1' },
-    @{ from = 'tools\dev\check-m2.ps1';     to = '判据\check-m2.ps1' },
-@{ from = 'tools\dev\check-dsd.ps1';   to = '判据\check-dsd.ps1' },
-    @{ from = 'tools\dev\check-resample.ps1'; to = '判据\check-resample.ps1' },
-    @{ from = 'tools\check-doc-links.ps1';  to = '判据\check-doc-links.ps1' },
-    @{ from = 'tools\dev\ctrl_c_probe.cpp'; to = '判据\ctrl_c_probe.cpp' }
-)
-foreach ($s in $scripts) {
-    $src = Join-Path $repo $s.from
-    if (-not (Test-Path -LiteralPath $src)) { Die "missing script: $($s.from)" }
-    Copy-Item -LiteralPath $src -Destination (Join-Path $rel $s.to) -Force
-}
+# ---- 4. judgement scripts: NOT shipped (2026-10-21 用户口径) ----
+#   release 只含"程序本身 + 文档"。判据脚本留在仓库（tools/dev/check-*.ps1），
+#   开发与本地验证照旧跑；它们不属于用户发布物。
+Say "[4/6] judgement scripts: skipped (programs + docs only)"
 
 # ---- 5. checksums over the packaged binaries ----
 Say "[5/6] SHA256SUMS.txt (over the packaged binaries)"
