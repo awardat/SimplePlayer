@@ -89,3 +89,6 @@ res/**/*.wv
 res/**/*.ape
 res/**/*.aif
 res/**/*.aiff
+
+# 规范/手册类 PDF 也只留在本地（2026-10-21：DoP 规范副本曾误入库）
+res/**/*.pdf
