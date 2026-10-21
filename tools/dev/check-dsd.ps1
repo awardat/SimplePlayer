@@ -97,6 +97,17 @@ if (-not (Test-Path -LiteralPath $RealDsf)) {
     }
 }
 
+# 4. DSD + 软件音量：必须**明确失败**（2026-10-21，用户实测发现 DoP 被增益毁掉后补）
+#    为什么这是一条判据而不是"顺手支持"：DSD 的样值不是音频幅度 —— native 是 1 位流
+#    （改密度等于重调制），DoP 是打包后的 24 位字（乘增益会毁掉标记与载荷 ⇒ DAC 掉锁、间隔蜂鸣）。
+Step 'dsd + --gain must fail loudly (not silently corrupt the stream)' {
+    $out = & $Exe $sq --gain -12 --seconds 1 --yes 2>&1
+    $code = $LASTEXITCODE
+    AssertEq $code 2 'exit code (refusal)'
+    $txt = ($out | Out-String)
+    if ($txt -notmatch '不能用软件音量') { throw "refusal text missing; got: $txt" }
+}
+
 Write-Output ''
 Write-Output ("RESULT: PASS={0} FAIL={1} SKIP={2}" -f $script:pass, $script:fail, $script:skip)
 if ($script:fail -gt 0) { exit 1 }
