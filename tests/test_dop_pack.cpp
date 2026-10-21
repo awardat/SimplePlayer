@@ -50,8 +50,8 @@ HRP_TEST(dop_markers_alternate) {
     HRP_CHECK_EQ(hrp::io::dop_pack(in, frames * 2, frames, kCh, wo), frames);
     for (std::size_t f = 0; f < frames; ++f) {
         const std::uint8_t want = (f % 2u == 0u) ? hrp::io::kDopMarkerA : hrp::io::kDopMarkerB;
-        HRP_CHECK_EQ(w0[f * 3], want);
-        HRP_CHECK_EQ(w1[f * 3], want);
+        HRP_CHECK_EQ(w0[f * 3 + 2], want);   // ★ 标记在 24 位字的**高 8 位**（规范）★
+        HRP_CHECK_EQ(w1[f * 3 + 2], want);
     }
 }
 
@@ -63,7 +63,7 @@ HRP_TEST(dop_rejects_broken_marker) {
     std::vector<std::uint8_t> w0(frames * 3), w1(frames * 3);
     std::uint8_t* wo[kCh] = {w0.data(), w1.data()};
     HRP_CHECK_EQ(hrp::io::dop_pack(in, frames * 2, frames, kCh, wo), frames);
-    w0[1 * 3] = hrp::io::kDopMarkerA;   // 第 1 帧本来是 0xFA，改成 0x05 ⇒ 交替断掉
+    w0[1 * 3 + 2] = hrp::io::kDopMarkerA;   // 第 1 帧本来是 0xFA，改成 0x05 ⇒ 交替断掉
     std::vector<std::uint8_t> out0(frames * 2), out1(frames * 2);
     std::uint8_t* oo[kCh] = {out0.data(), out1.data()};
     HRP_CHECK_EQ(hrp::io::dop_unpack(wo, frames, kCh, oo, frames * 2), false);
@@ -82,7 +82,7 @@ HRP_TEST(dop_bit_order_reversal_golden) {
     hrp::io::dsf_reverse_bits(&d, 1);
     HRP_CHECK_EQ(d, static_cast<std::uint8_t>(0xB4));
 
-    // 金标准：输入 {0xAB, 0xCD} ⇒ 24 位字（小端）= [marker, 0xCD, 0xAB]
+    // 金标准：输入 {0xAB, 0xCD} ⇒ 24 位字 = marker<<16 | 0xAB<<8 | 0xCD ⇒ 小端字节 [0xCD, 0xAB, marker]
     std::vector<std::uint8_t> in0(2), in1(2);
     in0[0] = 0xAB; in0[1] = 0xCD;
     in1[0] = 0x00; in1[1] = 0x00;
@@ -90,9 +90,9 @@ HRP_TEST(dop_bit_order_reversal_golden) {
     std::vector<std::uint8_t> w0(3), w1(3);
     std::uint8_t* wo[kCh] = {w0.data(), w1.data()};
     HRP_CHECK_EQ(hrp::io::dop_pack(in, 2, 1, kCh, wo), static_cast<std::size_t>(1));
-    HRP_CHECK_EQ(w0[0], hrp::io::kDopMarkerA);          // 标记
-    HRP_CHECK_EQ(w0[1], static_cast<std::uint8_t>(0xCD));   // 中间字节 = 时间上较晚的 8 个样本
-    HRP_CHECK_EQ(w0[2], static_cast<std::uint8_t>(0xAB));   // 高字节 = 较早的 8 个（bit7 最早）
+    HRP_CHECK_EQ(w0[2], hrp::io::kDopMarkerA);          // ★ 标记在最高字节（规范：8 most significant bits）★
+    HRP_CHECK_EQ(w0[1], static_cast<std::uint8_t>(0xAB));   // 中字节 = 较早的 8 个（最早的在 bit15）
+    HRP_CHECK_EQ(w0[0], static_cast<std::uint8_t>(0xCD));   // 低字节 = 较晚的 8 个
 }
 
 HRP_TEST(dop_pack_clamps_to_available_bytes) {
@@ -131,9 +131,9 @@ HRP_TEST(dop_marker_phase_survives_odd_chunk_boundaries) {
     for (std::size_t i = 0; i < frames_a + frames_b; ++i) {
         std::uint8_t m = 0;
         if (i < frames_a) {
-            m = w0_a[i * 3u];
+            m = w0_a[i * 3u + 2u];
         } else {
-            m = w0_b[(i - frames_a) * 3u];
+            m = w0_b[(i - frames_a) * 3u + 2u];
         }
         const std::uint8_t want = (i % 2u == 0u) ? 0x05u : 0xFAu;
         HRP_CHECK(m == want);
@@ -142,5 +142,5 @@ HRP_TEST(dop_marker_phase_survives_odd_chunk_boundaries) {
     std::vector<std::uint8_t> w0_c(frames_b * 3u, 0), w1_c(frames_b * 3u, 0);
     std::uint8_t* out_c[kCh] = {w0_c.data(), w1_c.data()};
     (void)hrp::io::dop_pack_at(ins_b, bytes_b, frames_b, kCh, out_c, 0);
-    HRP_CHECK(w0_c[0] == 0x05u);   // 从 0 起算 ⇒ 第一帧又是 0x05（与上一段末尾的 0x05 撞车）
+    HRP_CHECK(w0_c[2] == 0x05u);   // 从 0 起算 ⇒ 第一帧又是 0x05（与上一段末尾的 0x05 撞车）
 }

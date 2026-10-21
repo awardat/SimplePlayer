@@ -98,12 +98,13 @@ HRP_TEST(dop_stream_golden_byte_catches_missing_reversal) {
     HRP_CHECK_EQ(s.channels(), 2u);
     std::vector<std::uint8_t> buf(8 * 2 * 3, 0);
     HRP_CHECK_EQ(s.read(buf.data(), 8), static_cast<std::size_t>(8));
-    // 通道 0 的第 0 帧：小端 3 字节 = [marker, lo, hi]
-    HRP_CHECK_EQ(buf[0], hrp::io::kDopMarkerA);                     // 标记 0x05
-    HRP_CHECK_EQ(buf[2], static_cast<std::uint8_t>(0x69));          // ★ 载荷（反转后）★
-    HRP_CHECK_EQ(buf[3], hrp::io::kDopMarkerA);                     // 通道 1
-    HRP_CHECK_EQ(buf[5], static_cast<std::uint8_t>(0x69));
-    HRP_CHECK_EQ(buf[3 * 2], hrp::io::kDopMarkerB);                 // 第 1 帧 ⇒ 0xFA（交替）
+    // 通道 0 的第 0 帧：小端 3 字节 = [lo, hi, marker]
+    // ★ 标记在**最高字节** —— DoP v1.1 原文："the 8 most significant bits are used for the DSD marker" ★
+    HRP_CHECK_EQ(buf[2], hrp::io::kDopMarkerA);                     // 标记 0x05
+    HRP_CHECK_EQ(buf[1], static_cast<std::uint8_t>(0x69));          // ★ 载荷（反转后）★
+    HRP_CHECK_EQ(buf[3 + 2], hrp::io::kDopMarkerA);                 // 通道 1
+    HRP_CHECK_EQ(buf[3 + 1], static_cast<std::uint8_t>(0x69));
+    HRP_CHECK_EQ(buf[3 * 2 + 2], hrp::io::kDopMarkerB);             // 第 1 帧 ⇒ 0xFA（交替）
 }
 
 HRP_TEST(dop_stream_roundtrip_matches_reader_with_reversal) {

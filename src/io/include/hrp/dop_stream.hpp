@@ -137,7 +137,7 @@ class DsfDopStream {
         for (std::size_t f = 0; f < frames; ++f) {
             const std::uint32_t marker =
                 static_cast<std::uint32_t>(dop_marker_for(static_cast<std::size_t>(phase_ + f)));
-            const std::uint32_t word = (0x6969u << 8) | marker;
+            const std::uint32_t word = (static_cast<std::uint32_t>(marker) << 16) | 0x6969u;
             const double v = static_cast<double>(word) / 8388608.0;   // 2^23
             for (unsigned c = 0; c < ch; ++c) { out.channel(c)[f] = v; }
         }

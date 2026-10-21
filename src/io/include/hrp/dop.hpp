@@ -54,14 +54,19 @@ inline void dsf_reverse_bits(std::uint8_t* data, std::size_t bytes) noexcept {
 }
 
 // 打包：输入 = 每通道的 1 位流（**MSB-first，时间顺序**：第 0 个样本在 bit7），
-//       每帧消耗 2 字节/通道（16 个 1 位样本）；输出 = 每通道的 24 位字（低 8 位是标记）。
-// words24 的布局：每通道连续，每帧 3 字节（小端 24 位：低位在前）。
-// 返回实际打包的帧数（= min(请求帧数, 输入够的帧数)）。
+//       每帧消耗 2 字节/通道（16 个 1 位样本）；输出 = 每通道的 24 位字。
 //
-// ★ `first_frame`：这条流的**全局帧序号**（2026-10-21 加）★
-//   标记必须**整条流连续交替**（0x05/0xFA/0x05…）。若每次调用都从 0 起算，
-//   只要某次打包的帧数是**奇数**，下一次就会连着出现两个 0x05 ⇒ 接收端失去锁 ⇒ 噪声。
-//   调用方把自己的累计帧数传进来即可（盘上/预填/收尾排空共用同一个相位）。
+// ★★ 位域分配以规范为准（2026-10-21 纠正）★★
+//   DoP v1.1（Andreas Koch / Andy McHarg / Rob Robinson）原文：
+//     "The **8 most significant bits** are used for the DSD marker and alternate with each
+//      sample between 0x05 and 0xFA. … The remaining **16 lower bits** are then used for the
+//      DSD data, first or oldest bit in slot t0."
+//   ⇒ 24 位字 = [ marker(bit23..16) | DSD 16 位(bit15..0) ]
+//   **我们原来把标记放在最低字节、载荷放高 16 位 —— 整个反了。**
+//   后果：DAC 在自己的位置上永远看不到 0x05/0xFA ⇒ 停在 PCM 模式（面板 176.4k PCM）
+//   ⇒ 听到的是"我们那套错位数据当 PCM 播"的噪声。两块卡 + HQP/foobar/Roon 全部对不上号，
+//   就是这一条的连锁反应（参数侧全都正确，只有位域分配错）。
+// words24 的布局：每通道连续，每帧 3 字节（小端 24 位：低位在前 ⇒ w[0]=低 8 位）。
 [[nodiscard]] inline std::size_t dop_pack_at(const std::uint8_t* const* bits_in,
                                              std::size_t bytes_per_channel_per_channel,
                                              std::size_t frames, unsigned channels,
@@ -74,11 +79,11 @@ inline void dsf_reverse_bits(std::uint8_t* data, std::size_t bytes) noexcept {
         for (unsigned c = 0; c < channels; ++c) {
             const std::uint8_t hi = bits_in[c][f * 2u];       // 时间上较早的 8 个样本
             const std::uint8_t lo = bits_in[c][f * 2u + 1u];  // 较晚的 8 个
-            // 24 位字 = [hi lo] << 8 | marker ⇒ 写小端 3 字节
+            // 24 位字 = marker<<16 | hi<<8 | lo ⇒ 小端写 3 字节
             std::uint8_t* w = words24_out[c] + f * 3u;
-            w[0] = marker;     // 低 8 位
-            w[1] = lo;         // 中间 8 位
-            w[2] = hi;         // 高 8 位（时间上最早的样本在这一字节的 bit7）
+            w[0] = lo;          // bit7..0  ：较晚的 8 个样本
+            w[1] = hi;          // bit15..8 ：较早的 8 个样本（最早的样本在 bit15）
+            w[2] = marker;      // bit23..16：★ 标记在**高 8 位**（规范原文）★
         }
     }
     return n;
@@ -101,9 +106,9 @@ inline void dsf_reverse_bits(std::uint8_t* data, std::size_t bytes) noexcept {
         const std::uint8_t want = dop_marker_for(f);
         for (unsigned c = 0; c < channels; ++c) {
             const std::uint8_t* w = words24[c] + f * 3u;
-            if (w[0] != want) { return false; }   // 标记断了 ⇒ 不是 DoP
-            bits_out[c][f * 2u] = w[2];
-            bits_out[c][f * 2u + 1u] = w[1];
+            if (w[2] != want) { return false; }   // ★ 标记在**高 8 位**（规范）★
+            bits_out[c][f * 2u] = w[1];
+            bits_out[c][f * 2u + 1u] = w[0];
         }
     }
     return true;

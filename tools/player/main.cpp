@@ -494,7 +494,9 @@ int do_dsf_info(const Options& opt) {
                         const std::uint8_t expect = hrp::io::dop_marker_for(
                             static_cast<std::size_t>(dumped_frames + k));
                         for (unsigned c = 0; c < f.channels; ++c) {
-                            if (buf[(k * f.channels + c) * 3u] != expect) { ++marker_bad; }
+                            // ★ 标记在 24 位字的**最高字节**（第 3 个字节）—— DoP v1.1 原文：
+                            //   "the 8 most significant bits are used for the DSD marker" ★
+                            if (buf[(k * f.channels + c) * 3u + 2u] != expect) { ++marker_bad; }
                         }
                     }
                     std::fwrite(buf.data(), 1, got * f.channels * 3u, out);
