@@ -1,0 +1,47 @@
+// 输出汇（设备抽象）—— 让 Engine 的时序可以在**没有声卡**的情况下被判据钉住
+//
+// 为什么需要这一层：Engine 里最容易错的东西是**时序**（暂停时吐什么、曲终怎么收、饿死怎么办），
+// 而不是某次 WASAPI 调用。把设备抽象成一个两方法的接口，就能用假设备把时序跑成单测；
+// 真设备（WASAPI/ASIO）以后只实现这个接口。
+//
+// 约定：
+//   · `write()` 收的是**已经过增益、准备送设备**的样值（交错由实现自己做）；
+//   · `on_idle()` 表示"这一段是空闲帧"（PCM 全 0 / DoP 合法空帧 / DSD 0x69 由实现决定）；
+//   · 任何失败都通过 `error` 明确返回，**不返回假成功**。
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+#include <hrp/channel_buffer.hpp>
+
+namespace hrp::player {
+
+struct EngineStats {
+    std::uint64_t source_frames = 0;    // 从源取出的帧（含被暂停挡住的？不含：只有真取出的）
+    std::uint64_t written_frames = 0;   // 真正交给设备的**音频**帧
+    std::uint64_t idle_frames = 0;      // 暂停期间交给设备的空闲帧
+    std::uint64_t starvations = 0;      // 源暂时没数据（≠ 结束）
+    std::uint64_t underruns = 0;        // 设备侧报告（由实现填）
+};
+
+class Sink {
+  public:
+    virtual ~Sink() = default;
+
+    // 打开设备并（在实现里）完成协商。channels/rate 是**源**的几何。
+    virtual bool open(unsigned channels, unsigned rate, std::string* error) = 0;
+    virtual void close() {}
+    // 写一段音频（`frames` 帧，`buf` 里是多声道**未交错**样值）
+    virtual bool write(const hrp::dsp::ChannelBuffer& buf, std::size_t frames, std::string* error) = 0;
+    // 写一段空闲帧（语义见文件头）
+    virtual bool write_idle(std::size_t frames, std::string* error) {
+        (void)frames;
+        (void)error;
+        return true;
+    }
+};
+
+}  // namespace hrp::player

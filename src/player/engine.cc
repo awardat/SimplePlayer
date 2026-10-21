@@ -1,0 +1,117 @@
+// Engine 的实现 —— 把顺序写死在这里（见 engine.hpp 文件头的四条理由）
+
+#include <hrp/engine.hpp>
+
+namespace hrp::player {
+
+bool Engine::prepare(std::size_t block_frames, std::string* error) {
+    if (block_frames == 0) {
+        if (error != nullptr) { *error = "块帧数必须为正"; }
+        return false;
+    }
+    if (src_.channels() == 0) {
+        if (error != nullptr) { *error = "源没有打开（channels == 0）"; }
+        return false;
+    }
+    block_ = block_frames;
+    buf_ = hrp::dsp::ChannelBuffer(src_.channels(), block_);
+    // 两段式：预读第一块（I/O 在这里发生，不在 tick 的拷贝里）
+    src_.set_block_frames(block_);
+    src_.prefetch();
+    if (!sink_.open(src_.channels(), src_.rate(), error)) { return false; }
+    open_ = true;
+    transport_.set_loaded(true);
+    transport_.set_total_frames(static_cast<std::uint64_t>(src_.frame_count()));
+    return true;
+}
+
+bool Engine::play(std::string* error) {
+    if (!open_) {
+        if (error != nullptr) { *error = "还没 prepare"; }
+        return false;
+    }
+    if (!transport_.play(error)) { return false; }
+    gate_.resume();
+    return true;
+}
+
+bool Engine::pause(std::string* error) {
+    if (!open_) {
+        if (error != nullptr) { *error = "还没 prepare"; }
+        return false;
+    }
+    if (!transport_.pause(error)) { return false; }
+    // 从暂停恢复时 gate 也要跟着放开（Transport 已经切回 Playing）
+    if (transport_.playing()) {
+        gate_.resume();
+    } else {
+        gate_.pause();
+    }
+    return true;
+}
+
+void Engine::stop() noexcept {
+    transport_.stop();
+    gate_.resume();
+    if (open_) {
+        sink_.close();
+        open_ = false;
+    }
+}
+
+bool Engine::tick(std::string* error) {
+    if (!open_) {
+        if (error != nullptr) { *error = "还没 prepare"; }
+        return false;
+    }
+    if (transport_.idle()) {
+        // 停止状态：不再推进，调用方应先 play()。这里不偷偷开始播。
+        return true;
+    }
+
+    // ① 取数（暂停时**完全跳过** —— 这就是"源不前进"）
+    std::size_t got = gate_.fill(
+        buf_, block_,
+        [this](hrp::dsp::ChannelBuffer& d, std::size_t want) -> std::size_t {
+            src_.top_up();                       // I/O 只在这里发生
+            return src_.take(d, want);            // 只拷贝
+        },
+        [this](hrp::dsp::ChannelBuffer& d, std::size_t want) {
+            (void)d;
+            (void)want;
+            // 空实现：真正的空闲帧由 Sink 生成（它知道自己是 PCM / DoP / DSD）
+        });
+
+    if (transport_.paused()) {
+        // ② 暂停：交给 Sink 出空闲帧（语义 A：设备保持打开、不取源、位置冻结）
+        stats_.idle_frames += static_cast<std::uint64_t>(got);
+        if (!sink_.write_idle(got, error)) { return false; }
+        return true;
+    }
+
+    if (got == 0) {
+        // 源暂时没数据：如果是**真的结束**（且块已排空）⇒ 曲终
+        if (src_.at_end()) {
+            transport_.stop();
+            sink_.close();
+            open_ = false;
+            return false;
+        }
+        ++stats_.starvations;
+        src_.note_starvation();
+        return true;
+    }
+
+    stats_.source_frames += static_cast<std::uint64_t>(got);
+
+    // ③ 增益（0 dB 时整级不进入 —— 真旁通）
+    if (gain_.enabled()) { gain_.process(buf_, got); }
+
+    // ④ 提交
+    if (!sink_.write(buf_, got, error)) { return false; }
+    stats_.written_frames += static_cast<std::uint64_t>(got);
+    transport_.advance(static_cast<std::uint64_t>(got));
+    return true;
+}
+
+}  // namespace hrp::player

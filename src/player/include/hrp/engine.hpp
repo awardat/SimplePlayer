@@ -1,0 +1,74 @@
+// Engine —— 播放时序的核心（M5 第 2 片收尾的第一步）
+//
+// 它只做三件事，**按固定顺序**：
+//   ① 取数（`Source`，两段式：take 只拷贝、top_up 才 I/O）
+//   ② 增益（`GainStage`，0 dB = 真旁通，整级不进入）
+//   ③ 提交（`Sink`，真设备或假设备）
+// 以及一条旁路：
+//   暂停（`Transport` + `PauseGate`）⇒ **不取源**，改让 Sink 收空闲帧（语义 A：设备不关）
+//
+// ★ 为什么把它单独成类 ★
+//   这些顺序**不是可以随意的细节**：先 top_up 再 take（否则实时路径里做 I/O）、
+//   暂停时不碰源（否则丢样）、增益在提交之前（否则输出层要懂增益）、
+//   曲终要等源真的空了才收（否则截掉尾巴）。把顺序写死在一个地方，才不会在 GUI/CLI 两份里漂移。
+//
+// 线程模型（本阶段）：**单线程、tick 驱动**。`tick()` 由调用方在自己的安全点反复调用
+// （CLI 在 submit 之后、GUI 在定时器里）；实时回调里的"取一块"由真设备的实现去切 `Sink`。
+// 这样时序判据不需要线程与声卡，等接真设备时再把它放进设备回调。
+
+#pragma once
+
+#include <cstddef>
+#include <string>
+
+#include <hrp/channel_buffer.hpp>
+#include <hrp/gain_stage.hpp>
+#include <hrp/pause_gate.hpp>
+#include <hrp/player_source.hpp>
+#include <hrp/sink.hpp>
+#include <hrp/transport.hpp>
+
+namespace hrp::player {
+
+class Engine {
+  public:
+    Engine(Source& src, Sink& sink) : src_(src), sink_(sink) {}
+    Engine(const Engine&) = delete;
+    Engine& operator=(const Engine&) = delete;
+
+    // 准备：分配块、预读第一块、打开设备。返回 false 时 `error` 必有原因。
+    bool prepare(std::size_t block_frames, std::string* error);
+
+    // 播放控制（转发给 Transport，但**额外**要求已 prepare）
+    bool play(std::string* error);
+    bool pause(std::string* error);
+    void stop() noexcept;
+
+    // 增益（0 dB ⇒ 真旁通）
+    void set_gain(double db) noexcept { gain_.configure(db); }
+    [[nodiscard]] bool gain_enabled() const noexcept { return gain_.enabled(); }
+    [[nodiscard]] double gain_db() const noexcept { return gain_.gain_db(); }
+
+    // 推进一块。返回值：
+    //   true  = 还有内容（可能刚吐了空闲帧，也可能刚写了音频）
+    //   false = **曲终**（源已空且已排空）；此时状态被置回 Idle
+    // `error` 非空 = 失败（设备写失败等），调用方必须停下来并如实报告。
+    bool tick(std::string* error);
+
+    [[nodiscard]] const Transport& transport() const noexcept { return transport_; }
+    [[nodiscard]] const EngineStats& stats() const noexcept { return stats_; }
+    [[nodiscard]] std::size_t block_frames() const noexcept { return block_; }
+
+  private:
+    Source& src_;
+    Sink& sink_;
+    hrp::dsp::ChannelBuffer buf_;
+    hrp::dsp::GainStage gain_;
+    PauseGate gate_;
+    Transport transport_;
+    EngineStats stats_;
+    std::size_t block_ = 0;
+    bool open_ = false;
+};
+
+}  // namespace hrp::player
