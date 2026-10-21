@@ -146,6 +146,11 @@ add_executable(sp-engine-play tools/engine-play/main.cpp)
 target_link_libraries(sp-engine-play PRIVATE sp_core)
 
 add_executable(sp-gui WIN32 tools/gui/main.cpp)
+# 图标（Windows 资源）：tools/gui/sp-icon.ico 由 sp-icon.svg 的几何生成
+if(WIN32)
+    enable_language(RC)
+    target_sources(sp-gui PRIVATE tools/gui/sp-gui.rc)
+endif()
 target_link_libraries(sp-gui PRIVATE sp_core comctl32 gdi32 user32)
 # wWinMain 需要 -municode（MinGW）
 if(MINGW)

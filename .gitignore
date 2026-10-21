@@ -92,3 +92,6 @@ res/**/*.aiff
 
 # 规范/手册类 PDF 也只留在本地（2026-10-21：DoP 规范副本曾误入库）
 res/**/*.pdf
+
+# 图标源也只留本地（会另存为构建输入 tools/gui/sp-icon.svg）
+res/**/*.svg
