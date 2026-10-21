@@ -100,12 +100,18 @@ if (-not (Test-Path -LiteralPath $RealDsf)) {
 # 4. DSD + 软件音量：必须**明确失败**（2026-10-21，用户实测发现 DoP 被增益毁掉后补）
 #    为什么这是一条判据而不是"顺手支持"：DSD 的样值不是音频幅度 —— native 是 1 位流
 #    （改密度等于重调制），DoP 是打包后的 24 位字（乘增益会毁掉标记与载荷 ⇒ DAC 掉锁、间隔蜂鸣）。
-Step 'dsd + --gain must fail loudly (not silently corrupt the stream)' {
-    $out = & $Exe $sq --gain -12 --seconds 1 --yes 2>&1
-    $code = $LASTEXITCODE
-    AssertEq $code 2 'exit code (refusal)'
-    $txt = ($out | Out-String)
-    if ($txt -notmatch '不能用软件音量') { throw "refusal text missing; got: $txt" }
+#    语义（2026-10-21 用户口径）：**不退出**，而是**忽略 --gain 并自报**（保持直出）。
+#    判据因此做成设备无关：`--dsf-info --gain` 的 JSON 必须给出 gain_ignored=true；
+#    不带 --gain 时必须为 false（否则"忽略"就成了"总是忽略"，那也会掩盖问题）。
+Step 'dsd + --gain is IGNORED (reported, stream kept bit-exact)' {
+    $jg = Join-Path $ReportDir 'dsf_gain_ignored.json'
+    & $Exe --dsf-info $sq --gain -12 --json 2>&1 | Set-Content -LiteralPath $jg -Encoding utf8
+    $gj = Get-Content -LiteralPath $jg -Raw | ConvertFrom-Json
+    AssertEq $gj.gain_ignored 'True' 'gain_ignored with --gain -12'
+    $jn = Join-Path $ReportDir 'dsf_gain_none.json'
+    & $Exe --dsf-info $sq --json 2>&1 | Set-Content -LiteralPath $jn -Encoding utf8
+    $gn = Get-Content -LiteralPath $jn -Raw | ConvertFrom-Json
+    AssertEq $gn.gain_ignored 'False' 'gain_ignored without --gain'
 }
 
 Write-Output ''

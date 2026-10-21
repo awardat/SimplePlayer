@@ -526,6 +526,8 @@ int do_dsf_info(const Options& opt) {
                     static_cast<unsigned long long>(f.leftover_bytes),
                     static_cast<unsigned long long>(f.metadata_offset));
         std::printf(",\"dop_available\":%s", dop_ok ? "true" : "false");
+        // ★ DSD 会**忽略** --gain（真旁通）；这里把它做成机器可读，判据不需要设备 ★
+        std::printf(",\"gain_ignored\":%s", (opt.gain_db != 0.0) ? "true" : "false");
         if (dop_ok) {
             std::printf(",\"dop_carrier_rate\":%u,\"dop_total_frames\":%llu",
                         stream.carrier_rate(), static_cast<unsigned long long>(stream.total_frames()));
@@ -568,6 +570,10 @@ int do_dsf_info(const Options& opt) {
                     static_cast<unsigned long long>(f.metadata_offset));
     }
     std::printf("DoP 载体  : %s\n", dop_ok ? stream.note().c_str() : ("不可用 —— " + derr).c_str());
+    if (opt.gain_db != 0.0) {
+        std::printf("音量      : **播放时会被忽略**（%.1f dB）—— DSD 是 1 位流，软件音量需重调制，本项目不做\n",
+                    opt.gain_db);
+    }
     if (!opt.dump_dop.empty()) {
         std::printf("\n=== DoP 转储 ===\n");
         std::printf("输出      : %s\n", opt.dump_dop.c_str());
@@ -1320,22 +1326,20 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // ★ 音量对 DSD **明确失败**（2026-10-21，用户实测反馈后补）★
+    // ★ DSD 上**忽略**软件音量（2026-10-21 口径变更：直接退出不友好）★
     //   为什么不能"顺手乘一下"：DSD 是 **1 位流** —— native 的"样值"是 1 位（改密度等于重调制），
     //   DoP 的"样值"是**打包后的 24 位字**（最高字节是标记 + 低 16 位是载荷）。
     //   乘任何增益都会：
     //     · native：改变 1 位流密度 ⇒ 等价于重调制（SDM 的事，本项目明确不做）；
     //     · DoP：**毁掉标记与载荷** ⇒ DAC 立刻掉出 DoP 锁 ⇒ 听感"间隔的蜂鸣/噪声"（已实测）。
-    //   ⇒ 按不变量 2：要么等于源格式，要么**明确失败**。要调音量请在后端。
+    //   ⇒ 现在**不退出**，而是把增益置 0（真旁通）+ **明确自报**（不变量 3：忽略也要说出来）。
     if (src.kind() == "DSF/DoP" && opt.gain_db != 0.0) {
-        std::fprintf(stderr,
-                     "  ★ 拒绝：.dsf（DSD 1 位流）不能用软件音量（收到 --gain %.1f dB）✗\n"
-                     "    原因：DSD 的样值不是音频幅度 —— native 是 1 位流（改密度等于重调制），\n"
-                     "          DoP 是打包后的 24 位字（乘增益会毁掉标记与载荷 ⇒ DAC 掉锁、间隔蜂鸣）。\n"
-                     "    做 DSD 音量必须重调制（SDM），本项目**明确不做**。\n"
-                     "    ⇒ 请在**后端**（DAC / 前级 / 功放）调音量，或去掉 --gain。\n",
-                     opt.gain_db);
-        return 2;
+        std::printf(
+            "音量      : **已忽略** --gain %.1f dB —— DSD 是 1 位流，软件音量必须重调制（SDM），"
+            "本项目不做。\n"
+            "            保持**直出**（与源逐位相同）。要调音量请在后端（DAC / 前级 / 功放）。\n",
+            opt.gain_db);
+        opt.gain_db = 0.0;   // 真旁通：GainStage 不会被启用
     }
 
     // ★ 2026-10-20：`.dsf` 的**默认路径改成 native（ASIO）** ★
