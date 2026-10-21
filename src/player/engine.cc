@@ -5,20 +5,26 @@
 namespace hrp::player {
 
 bool Engine::prepare(std::size_t block_frames, std::string* error) {
-    if (block_frames == 0) {
-        if (error != nullptr) { *error = "块帧数必须为正"; }
-        return false;
-    }
     if (src_.channels() == 0) {
         if (error != nullptr) { *error = "源没有打开（channels == 0）"; }
         return false;
     }
-    block_ = block_frames;
+    // ★ 先开设备，再定块长 ★
+    //   WASAPI 独占要求"块帧数 = 设备周期的整数倍"，只有 open 之后才知道设备周期；
+    //   先按调用方给的块长去提交会直接失败（实测 96000 Hz / block=1920 ⇒ 第一块就失败）。
+    if (!sink_.open(src_.channels(), src_.rate(), error)) { return false; }
+    const std::size_t preferred = sink_.preferred_block();
+    if (preferred > 0) {
+        block_ = preferred;                       // 设备说了算
+    } else if (block_frames > 0) {
+        block_ = block_frames;
+    } else {
+        block_ = 1024;
+    }
     buf_ = hrp::dsp::ChannelBuffer(src_.channels(), block_);
     // 两段式：预读第一块（I/O 在这里发生，不在 tick 的拷贝里）
     src_.set_block_frames(block_);
     src_.prefetch();
-    if (!sink_.open(src_.channels(), src_.rate(), error)) { return false; }
     open_ = true;
     transport_.set_loaded(true);
     transport_.set_total_frames(static_cast<std::uint64_t>(src_.frame_count()));

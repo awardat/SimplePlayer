@@ -141,6 +141,10 @@ target_link_libraries(simpleplayer PRIVATE sp_core)
 # 判据
 # -----------------------------------------------------------------------------
 enable_testing()
+add_executable(sp-engine-play tools/engine-play/main.cpp)
+# Engine 接真设备的诊断工具（控制台）：打印每步结果与统计
+target_link_libraries(sp-engine-play PRIVATE sp_core)
+
 add_executable(sp-gui WIN32 tools/gui/main.cpp)
 target_link_libraries(sp-gui PRIVATE sp_core comctl32 gdi32 user32)
 # wWinMain 需要 -municode（MinGW）

@@ -23,6 +23,9 @@
 #include <hrp/engine.hpp>
 #include <hrp/player_source.hpp>
 #include <hrp/sink.hpp>
+// 仅为了让 WasapiSink（header-only）在这里**被编译一次**：它依赖 wasapi_pcm.hpp，
+// 若接口变动而没人包含它，编译器不会报错 —— 那种债不能在出包前才被发现。
+#include <hrp/wasapi_sink.hpp>
 
 namespace {
 

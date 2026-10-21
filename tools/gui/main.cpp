@@ -178,6 +178,10 @@ void refresh_transport_ui() {
     const bool paused = g.transport.paused();
     set_pressed(g.btn_play, playing || paused);
     set_pressed(g.btn_pause, paused);
+    // ★ 未在播放时 ❚❚ 与 ■ 不可按（Idle 下按暂停没有意义 ⇒ 置灰，而不是"按下去没反应"）★
+    const bool active = (playing || paused);
+    EnableWindow(g.btn_pause, active);
+    EnableWindow(g.btn_stop, active);
     if (g.transport.idle()) {
         set_status(L"停止（引擎未接通：第 2 片收尾后按钮才真正控制播放）");
     } else if (playing) {
@@ -324,10 +328,10 @@ VolGeom vol_geom(HWND h) {
     geo.scale.right = geo.scale.left + 30;
     geo.scale.top = geo.groove.top;
     geo.scale.bottom = geo.groove.bottom;
-    geo.box.left = geo.scale.right + 6;
+    geo.box.left = rc.left + pad;
     geo.box.right = rc.right - pad;
-    const int boxh = 34;
-    geo.box.top = rc.top + (rc.bottom - rc.top) / 2 - boxh / 2;
+    const int boxh = 30;
+    geo.box.top = rc.top + 24;
     geo.box.bottom = geo.box.top + boxh;
     if (geo.box.right < geo.box.left + 40) { geo.box.right = geo.box.left + 40; }
     return geo;
@@ -557,10 +561,9 @@ void layout(HWND hwnd) {
     const int h3 = H - y3b - row4_h - m;
     MoveWindow(g.list, m, y3b, W - 2 * m, h3 > 40 ? h3 : 40, TRUE);
 
-    // 第 4 行：状态栏（左：格式/时间；右：音量）
-    const int volbar_w = 120;
-    MoveWindow(g.status, m, H - row4_h - m / 2, W - 2 * m - volbar_w - 6, row4_h, TRUE);
-    MoveWindow(g.status_vol, W - m - volbar_w, H - row4_h - m / 2, volbar_w, row4_h, TRUE);
+    // 第 4 行：**整条状态栏**（用户口径：取消右下角音量格）
+    MoveWindow(g.status, m, H - row4_h - m / 2, W - 2 * m, row4_h, TRUE);
+    if (g.status_vol != nullptr) { ShowWindow(g.status_vol, SW_HIDE); }
 }
 
 // ---------- 列表列宽随窗口调整 ----------
@@ -685,6 +688,8 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // 但用户要求先看到"按下状态"的交互 ⇒ 按钮可用，状态栏如实写"引擎未接通"。
             for (HWND h : {g.btn_prev, g.btn_next}) { EnableWindow(h, FALSE); }
 
+            EnableWindow(g.btn_pause, FALSE);
+            EnableWindow(g.btn_stop, FALSE);
             DragAcceptFiles(hwnd, TRUE);
             rescan_devices();
             refresh_list();

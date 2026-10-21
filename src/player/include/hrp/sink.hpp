@@ -36,6 +36,13 @@ class Sink {
     virtual void close() {}
     // 写一段音频（`frames` 帧，`buf` 里是多声道**未交错**样值）
     virtual bool write(const hrp::dsp::ChannelBuffer& buf, std::size_t frames, std::string* error) = 0;
+    // 首选块长（帧）。**必须在 open() 之后**查询。
+    // ★ 为什么需要它 ★ WASAPI 独占下 `GetBuffer` 要求请求帧数是**设备周期的整数倍**，
+    //   任意块长（例如 rate/50）会直接失败 —— 实测 2026-10-21：96000 Hz 源、block=1920 ⇒
+    //   第一块 `GetBuffer` 就返回失败，现象是"播放瞬间结束、err 为空"（若不是先报错）。
+    //   返回 0 = 没有偏好（Engine 用调用方给的块长）。
+    [[nodiscard]] virtual std::size_t preferred_block() const { return 0; }
+
     // 写一段空闲帧（语义见文件头）
     virtual bool write_idle(std::size_t frames, std::string* error) {
         (void)frames;
