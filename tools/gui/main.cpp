@@ -21,6 +21,7 @@
 #endif
 
 #include <windows.h>
+#include <windowsx.h>
 #include <commctrl.h>
 
 #include <cmath>
@@ -226,8 +227,8 @@ void update_info_panels() {
         std::wstring s;
         s += L"曲目   " + t.playlist_no + L" / " + std::to_wstring(g.tracks.size()) + L"\r\n";
         s += L"曲目号 " + t.track_no + L"\r\n";
-        s += L"专辑   " + elide(t.album, 26) + L"\r\n";
-        s += L"歌曲   " + elide(t.title, 26) + L"\r\n";
+        s += L"专辑   " + elide(t.album, 34) + L"\r\n";
+        s += L"歌曲   " + elide(t.title, 34) + L"\r\n";
         s += L"艺术家 " + t.artist + L"\r\n";
         s += L"时长   " + t.duration;
         SetWindowTextW(g.info_track, s.c_str());
@@ -250,29 +251,109 @@ void update_info_panels() {
     set_status_vol();
 }
 
-// ---------- 音量控件（滚轮 + 自绘） ----------
+// ---------- 音量：**竖推子 + 数值框**（用户口径三选一之"推子"；旋钮版本换掉本段即可） ----------
+// 交互：滚轮 ±0.5 dB；按住推子拖动（0.1 dB 精度）；数值框只显示（不做键盘输入）。
+// DSD：整块变灰且**不接受任何输入**（1 位流没有软件音量）。
+constexpr double kGainMin = -60.0;
+constexpr double kGainMax = 6.0;
+
+struct VolGeom {
+    RECT groove;   // 推子槽（细长条）
+    RECT fader;    // 可点/可拖的区域（比槽宽，方便点中）
+    RECT box;      // 数值框
+    RECT scale;    // 刻度区
+};
+
+VolGeom vol_geom(HWND h) {
+    RECT rc{};
+    GetClientRect(h, &rc);
+    VolGeom geo{};
+    const int pad = 10;
+    geo.fader.left = rc.left + pad;
+    geo.fader.right = geo.fader.left + 40;
+    geo.fader.top = rc.top + 26;
+    geo.fader.bottom = rc.bottom - pad - 4;
+    const int cx = (geo.fader.left + geo.fader.right) / 2;
+    geo.groove.left = cx - 5;
+    geo.groove.right = cx + 5;
+    geo.groove.top = geo.fader.top + 8;
+    geo.groove.bottom = geo.fader.bottom - 8;
+    geo.scale.left = geo.fader.right + 2;
+    geo.scale.right = geo.scale.left + 30;
+    geo.scale.top = geo.groove.top;
+    geo.scale.bottom = geo.groove.bottom;
+    geo.box.left = geo.scale.right + 6;
+    geo.box.right = rc.right - pad;
+    const int boxh = 34;
+    geo.box.top = rc.top + (rc.bottom - rc.top) / 2 - boxh / 2;
+    geo.box.bottom = geo.box.top + boxh;
+    if (geo.box.right < geo.box.left + 40) { geo.box.right = geo.box.left + 40; }
+    return geo;
+}
+
+double gain_from_y(const VolGeom& gv, int y) {
+    const int top = gv.groove.top;
+    const int bot = gv.groove.bottom;
+    if (bot <= top) { return 0.0; }
+    double tt = static_cast<double>(bot - y) / static_cast<double>(bot - top);
+    if (tt < 0.0) { tt = 0.0; }
+    if (tt > 1.0) { tt = 1.0; }
+    return kGainMin + tt * (kGainMax - kGainMin);
+}
+
+int y_from_gain(const VolGeom& gv, double db) {
+    const double tt = (db - kGainMin) / (kGainMax - kGainMin);
+    return gv.groove.bottom - static_cast<int>(tt * static_cast<double>(gv.groove.bottom - gv.groove.top));
+}
+
+void apply_gain(double db, bool fine) {
+    if (g.dsd_now) { return; }                      // DSD：拒绝
+    double v = fine ? std::round(db * 10.0) / 10.0 : std::round(db * 2.0) / 2.0;
+    if (v > kGainMax) { v = kGainMax; }
+    if (v < kGainMin) { v = kGainMin; }
+    if (std::fabs(v) < 0.05) { v = 0.0; }           // 靠近 0 就吸附到 0（真旁通）
+    g.gain_db = v;
+    if (v == 0.0) {
+        set_status(L"音量 0 dB = **旁通**（不进入增益级，样值逐位不变）");
+    } else {
+        set_status(L"音量 " + num_w(v, 1) + L" dB（下一块生效；有效位损失 ≈ " +
+                   num_w(std::fabs(v) / 6.0206, 1) + L" 位）");
+    }
+    InvalidateRect(g.vol, nullptr, TRUE);
+    update_info_panels();
+    set_status_vol();
+}
+
 LRESULT CALLBACK vol_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    static bool dragging = false;
     switch (msg) {
         case WM_MOUSEWHEEL: {
+            if (g.dsd_now) { return 0; }
             const int delta = GET_WHEEL_DELTA_WPARAM(wp);
-            if (g.dsd_now) {                       // ★ 播放 DSD 时音量变灰、滚轮无效 ★
-                set_status(L"DSD 是 1 位流：软件音量需要重调制，本项目不做 ⇒ 请在后端调音量");
-                return 0;
+            apply_gain(g.gain_db + (delta > 0 ? 0.5 : -0.5), false);
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            if (g.dsd_now) { return 0; }
+            const VolGeom vg = vol_geom(h);
+            const int x = GET_X_LPARAM(lp);
+            const int y = GET_Y_LPARAM(lp);
+            POINT pt{x, y};
+            if (PtInRect(&vg.fader, pt) != 0 || PtInRect(&vg.box, pt) != 0) {
+                dragging = true;
+                SetCapture(h);
+                apply_gain(gain_from_y(vg, y), true);
             }
-            const double step = (delta > 0 ? 0.5 : -0.5) * (static_cast<double>(delta) / WHEEL_DELTA);
-            double v = g.gain_db + step;
-            if (v > 6.0) { v = 6.0; }
-            if (v < -60.0) { v = -60.0; }
-            g.gain_db = v;
-            if (g.gain_db == 0.0) {
-                set_status(L"音量 0 dB = **旁通**（不进入增益级，样值逐位不变）");
-            } else {
-                set_status(L"音量 " + num_w(g.gain_db, 1) + L" dB（下一块生效；有效位损失 ≈ " +
-                           num_w(std::fabs(g.gain_db) / 6.0206, 1) + L" 位）");
-            }
-            InvalidateRect(h, nullptr, TRUE);
-            update_info_panels();
-            set_status_vol();
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            if (!dragging || g.dsd_now) { return 0; }
+            const VolGeom vg = vol_geom(h);
+            apply_gain(gain_from_y(vg, GET_Y_LPARAM(lp)), true);
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            if (dragging) { dragging = false; ReleaseCapture(); }
             return 0;
         }
         case WM_PAINT: {
@@ -281,53 +362,89 @@ LRESULT CALLBACK vol_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             RECT rc{};
             GetClientRect(h, &rc);
             const bool dim = g.dsd_now;
-            // 底
-            HBRUSH bg = CreateSolidBrush(dim ? RGB(240, 240, 240) : RGB(250, 250, 250));
+            const VolGeom vg = vol_geom(h);
+
+            HBRUSH bg = CreateSolidBrush(dim ? RGB(243, 243, 243) : RGB(250, 250, 250));
             FillRect(dc, &rc, bg);
             DeleteObject(bg);
-            // 中间那条"刻度"
-            const int pad = 10;
-            const int bar_h = 10;
-            RECT bar{rc.left + pad, rc.top + (rc.bottom - rc.top) / 2, rc.right - pad,
-                     rc.top + (rc.bottom - rc.top) / 2 + bar_h};
-            HBRUSH empty = CreateSolidBrush(dim ? RGB(215, 215, 215) : RGB(225, 225, 225));
-            FillRect(dc, &bar, empty);
-            DeleteObject(empty);
-            if (!dim) {
-                // -60…+6 映射到宽度；0 dB 处画一条标记（旁通位置）
-                const double frac = (g.gain_db + 60.0) / 66.0;
-                RECT fillr = bar;
-                fillr.right = bar.left + static_cast<LONG>(static_cast<double>(bar.right - bar.left) * frac);
-                HBRUSH fg = CreateSolidBrush(RGB(70, 130, 200));
-                FillRect(dc, &fillr, fg);
-                DeleteObject(fg);
-                const double zero_frac = 60.0 / 66.0;
-                const int zx = bar.left + static_cast<int>(static_cast<double>(bar.right - bar.left) * zero_frac);
-                RECT zl{zx, bar.top - 4, zx + 1, bar.bottom + 4};
-                HBRUSH zb = CreateSolidBrush(RGB(40, 40, 40));
-                FillRect(dc, &zl, zb);
-                DeleteObject(zb);
-            }
-            // 文字
+
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, dim ? RGB(150, 150, 150) : RGB(20, 20, 20));
-            HFONT old = static_cast<HFONT>(SelectObject(dc, g.font));
-            std::wstring text;
-            if (dim) {
-                text = L"音量 —（DSD 不支持软件音量）";
-            } else {
-                text = L"音量  " + num_w(g.gain_db, 1) + L" dB";
-                if (g.gain_db == 0.0) { text += L"（旁通）"; }
+            // 标题
+            SetTextColor(dc, dim ? RGB(160, 160, 160) : RGB(60, 60, 60));
+            HFONT oldf = static_cast<HFONT>(SelectObject(dc, g.font));
+            RECT tr{rc.left + 10, rc.top + 4, rc.right - 6, rc.top + 22};
+            DrawTextW(dc, L"音量", -1, &tr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+
+            // 槽
+            HBRUSH groove = CreateSolidBrush(dim ? RGB(222, 222, 222) : RGB(226, 226, 226));
+            FillRect(dc, &vg.groove, groove);
+            DeleteObject(groove);
+
+            // 刻度（0 / -6 / -12 / -24 / -48）——只画短横线 + 只给 0 画长线
+            const int marks[5] = {0, -6, -12, -24, -48};
+            HPEN pen = CreatePen(PS_SOLID, 1, dim ? RGB(205, 205, 205) : RGB(170, 170, 170));
+            HGDIOBJ oldp = SelectObject(dc, pen);
+            for (const int mdb : marks) {
+                const int y = y_from_gain(vg, static_cast<double>(mdb));
+                MoveToEx(dc, vg.scale.left, y, nullptr);
+                LineTo(dc, vg.scale.left + (mdb == 0 ? 26 : 12), y);
             }
-            RECT tr = rc;
-            tr.left += pad;
-            tr.top = bar.bottom + 6;
-            DrawTextW(dc, text.c_str(), -1, &tr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-            RECT hr = rc;
-            hr.left += pad;
-            hr.bottom = bar.top - 6;
-            DrawTextW(dc, L"滚轮调节（0.5 dB/格）", -1, &hr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-            SelectObject(dc, old);
+            SelectObject(dc, oldp);
+            DeleteObject(pen);
+
+            // 0 dB 基准线（旁通位置）：横贯槽 + 稍长，便于对准
+            {
+                const int zy = y_from_gain(vg, 0.0);
+                HPEN zp = CreatePen(PS_SOLID, 1, dim ? RGB(200, 200, 200) : RGB(120, 120, 120));
+                HGDIOBJ oldzp = SelectObject(dc, zp);
+                MoveToEx(dc, vg.groove.left - 3, zy, nullptr);
+                LineTo(dc, vg.scale.left + 26, zy);
+                SelectObject(dc, oldzp);
+                DeleteObject(zp);
+            }
+
+            if (!dim) {
+                // 已填充部分（从底到当前值）
+                const int y = y_from_gain(vg, g.gain_db);
+                RECT filled = vg.groove;
+                filled.top = y;
+                HBRUSH fb = CreateSolidBrush(RGB(70, 130, 200));
+                FillRect(dc, &filled, fb);
+                DeleteObject(fb);
+                // 手柄
+                const int hh = 12;
+                RECT kd{vg.fader.left, y - hh / 2, vg.fader.right, y + hh / 2};
+                HBRUSH kb = CreateSolidBrush(RGB(245, 245, 245));
+                FillRect(dc, &kd, kb);
+                DeleteObject(kb);
+                FrameRect(dc, &kd, static_cast<HBRUSH>(GetStockObject(GRAY_BRUSH)));
+            }
+
+            // 数值框
+            HBRUSH bb = CreateSolidBrush(dim ? RGB(238, 238, 238) : RGB(255, 255, 255));
+            FillRect(dc, &vg.box, bb);
+            DeleteObject(bb);
+            FrameRect(dc, &vg.box, dim ? static_cast<HBRUSH>(GetStockObject(LTGRAY_BRUSH))
+                                       : static_cast<HBRUSH>(GetStockObject(GRAY_BRUSH)));
+            SetTextColor(dc, dim ? RGB(150, 150, 150) : RGB(20, 20, 20));
+            HFONT oldb = static_cast<HFONT>(SelectObject(dc, g.font_big));
+            std::wstring val = dim ? L"—" : num_w(g.gain_db, 1);
+            RECT vr = vg.box;
+            vr.right -= 30;
+            DrawTextW(dc, val.c_str(), -1, &vr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            RECT ur = vg.box;
+            ur.left = ur.right - 28;
+            SetTextColor(dc, dim ? RGB(170, 170, 170) : RGB(90, 90, 90));
+            DrawTextW(dc, L"dB", -1, &ur, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(dc, oldb);
+
+            // 底部说明
+            SetTextColor(dc, dim ? RGB(160, 160, 160) : RGB(110, 110, 110));
+            SelectObject(dc, g.font);
+            RECT hr{rc.left + 8, rc.bottom - 18, rc.right - 8, rc.bottom - 2};
+            DrawTextW(dc, dim ? L"DSD 不支持软件音量" : L"滚轮 ±0.5 dB", -1, &hr,
+                      DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(dc, oldf);
             EndPaint(h, &ps);
             return 0;
         }
@@ -366,12 +483,16 @@ void layout(HWND hwnd) {
     MoveWindow(g.combo, x, m, combo_w > 120 ? combo_w : 120, 220, TRUE);
     MoveWindow(g.btn_rescan, W - m - 58, m, 58, row1_h, TRUE);
 
-    // 第 2 行
+    // 第 2 行：**曲目信息最大**、播放信息固定宽、音量窄（用户口径 2026-10-21）
     const int y2 = m + row1_h + 6;
-    const int third = W / 3;
-    MoveWindow(g.info_track, m, y2, third - 2 * m, row2_h, TRUE);
-    MoveWindow(g.info_play, m + third, y2, third - 2 * m, row2_h, TRUE);
-    MoveWindow(g.vol, m + 2 * third, y2, W - (m + 2 * third) - m, row2_h, TRUE);
+    const int gap = 10;
+    const int vol_w = 172;
+    const int play_w = 340;
+    int track_w = W - 2 * m - vol_w - play_w - 2 * gap;
+    if (track_w < 220) { track_w = 220; }
+    MoveWindow(g.info_track, m, y2, track_w, row2_h, TRUE);
+    MoveWindow(g.info_play, m + track_w + gap, y2, play_w, row2_h, TRUE);
+    MoveWindow(g.vol, m + track_w + gap + play_w + gap, y2, vol_w, row2_h, TRUE);
 
     // 第 3 行：Playlist 标签 + 播放列表
     const int y3 = y2 + row2_h + 4;
@@ -381,9 +502,9 @@ void layout(HWND hwnd) {
     MoveWindow(g.list, m, y3b, W - 2 * m, h3 > 40 ? h3 : 40, TRUE);
 
     // 第 4 行：状态栏（左：格式/时间；右：音量）
-    const int vol_w = 110;
-    MoveWindow(g.status, m, H - row4_h - m / 2, W - 2 * m - vol_w - 6, row4_h, TRUE);
-    MoveWindow(g.status_vol, W - m - vol_w, H - row4_h - m / 2, vol_w, row4_h, TRUE);
+    const int volbar_w = 120;
+    MoveWindow(g.status, m, H - row4_h - m / 2, W - 2 * m - volbar_w - 6, row4_h, TRUE);
+    MoveWindow(g.status_vol, W - m - volbar_w, H - row4_h - m / 2, volbar_w, row4_h, TRUE);
 }
 
 // ---------- 列表列宽随窗口调整 ----------
