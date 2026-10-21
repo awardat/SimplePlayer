@@ -139,6 +139,12 @@ target_link_libraries(simpleplayer PRIVATE sp_core)
 # 判据
 # -----------------------------------------------------------------------------
 enable_testing()
+add_executable(sp-gui WIN32 tools/gui/main.cpp)
+target_link_libraries(sp-gui PRIVATE sp_core comctl32 gdi32 user32)
+# wWinMain 需要 -municode（MinGW）
+if(MINGW)
+    target_link_options(sp-gui PRIVATE -municode)
+endif()
 add_executable(sp-tests
     tests/test_main.cpp
     tests/test_filter_design.cpp
