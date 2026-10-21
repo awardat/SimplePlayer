@@ -126,6 +126,7 @@ void usage() {
         "  simpleplayer <文件> --asio [选项]       走 ASIO PCM\n"
         "  simpleplayer --list                    列出 WASAPI 渲染端点**与各自的独占格式**\n"
         "  simpleplayer --list --json             同上，机器可读（给 GUI / 脚本）\n"
+        "  simpleplayer --version                打印版本与**支持的格式**（分辨新旧二进制用）\n"
         "  simpleplayer --dsf-info <file>       解析 .dsf 并自报（不播放、不需要设备）\n"
         "  simpleplayer --dsf-info <file> --dump-dop <out> [--dump-frames N]\n"
                                           "把 DoP 流写出来（数字域判据，不需设备）\n"
@@ -803,9 +804,12 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
     popt.channels = static_cast<long>(channels);
     popt.max_frames = out_limit;
     popt.stall_ms = opt.stall_ms;
-    popt.dsd_probe = (src.kind() == "DSF/DoP");   // .dsf + --asio ⇒ 只做 DSD 能力探测
+    popt.dsd_probe = (src.kind() == "DSF/DoP" && !opt.dop);   // .dsf + --asio（未指定 --dop）⇒ 只做 DSD 能力探测
     // ★ M4：.dsf + --asio ⇒ 走 native DSD（类型 33 = MSB-first，本实现按此写；不是 33 会明确失败）★
-    if (src.kind() == "DSF/DoP") {
+    // ★ 2026-10-21：`.dsf + --dop + --asio` **不进** native 分支 —— 它走的是普通 ASIO PCM，
+    //   把 DoP 字当 176.4k/24 位 PCM 发出去。加这条路是因为用户反馈 **HQPlayer 在这张卡上 DoP 正常**，
+    //   而我们的 WASAPI DoP 出满幅噪声 ⇒ 需要一条"同一台设备、换一个 API"的对照实验来定位责任方 ★
+    if (src.kind() == "DSF/DoP" && !opt.dop) {
         hrp::io::DsfReader dsf;
         std::string derr;
         if (!dsf.open(opt.path, &derr)) {
@@ -1072,6 +1076,14 @@ int main(int argc, char** argv) {
         if (a == "--help" || a == "-h") {
             usage();
             return 0;
+        } else if (a == "--version" || a == "-V") {
+            // ★ 二进制自证身份（2026-10-21 加）★ 目的：一眼分清"这是不是支持 .dsf 的那一版"。
+            std::printf("SimplePlayer v0.4\n");
+            std::printf("  支持格式    : WAV（RIFF）、FLAC（fLaC）、DSF（DSD ）\n");
+            std::printf("  DSD 路径    : 默认 native（ASIO）；DoP 需 --dop（DoP over ASIO 用 --dop --asio）\n");
+            std::printf("  构建        : %s %s\n", __DATE__, __TIME__);
+            std::printf("  二进制大小  : 见文件属性；与包内 SHA256SUMS.txt 对照即可确认是不是同一个包\n");
+            return 0;
         } else if (a == "--list") {
             opt.list = true;
 } else if (a == "--dsf-info" && i + 1 < argc) {
@@ -1183,7 +1195,11 @@ int main(int argc, char** argv) {
     };
 
     // ---- ① 解析文件（重活前置）----
-    std::printf("=== SimplePlayer（M2）===\n");
+    // ★ 横幅要能自证身份（2026-10-21 修）★ 原来这里写死 "M2"，于是**M4 之后的二进制**
+    //   和旧二进制在输出上分不出来 —— 用户把旧 exe 拷到另一台机器，看到的还是"M2"。
+    //   现在写出：支持哪些格式 + 构建日期。进一步确认用 `--version`。
+    std::printf("=== SimplePlayer v0.4（WAV/FLAC/DSF；DSD 默认 native）===\n");
+    std::printf("构建      : %s %s\n", __DATE__, __TIME__);
     std::printf("源文件    : %s\n", opt.path.c_str());
     std::fflush(stdout);
     StagedSource src;
