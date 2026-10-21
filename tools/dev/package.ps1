@@ -198,7 +198,7 @@ if (-not $SkipBuild) {
 # ---- 2. copy executables ----
 Say "[2/6] copy executables"
 New-Item -ItemType Directory -Force -Path (Join-Path $rel '判据') | Out-Null
-$exes = @('simpleplayer.exe', 'sp-null.exe', 'sp-tests.exe', 'sp-resample.exe')
+$exes = @('simpleplayer.exe', 'sp-gui.exe', 'sp-null.exe', 'sp-tests.exe', 'sp-resample.exe')
 foreach ($e in $exes) {
     $src = Join-Path $repo ("build\bin\" + $e)
     if (-not (Test-Path -LiteralPath $src)) { Die "missing build output: $src" }
@@ -220,7 +220,17 @@ if ($NoStrip) {
         $after = (Get-Item -LiteralPath $p).Length
         Say ("      {0,-18} {1,12:N0} -> {2,10:N0} bytes  ({3:P1} smaller)" -f $e, $before, $after, (1 - ($after / $before)))
     }
+    # sp-gui.exe 的 smoke：非空 + PE 头（GUI 不跑 --help，见下）
+    $gui = Join-Path $rel 'sp-gui.exe'
+    if (-not (Test-Path -LiteralPath $gui)) { Die 'missing sp-gui.exe in package' }
+    $gbytes = [System.IO.File]::ReadAllBytes($gui)
+    if ($gbytes.Length -lt 100000) { Die ("sp-gui.exe looks truncated: {0} bytes" -f $gbytes.Length) }
+    if ($gbytes[0] -ne 0x4D -or $gbytes[1] -ne 0x5A) { Die 'sp-gui.exe is not a PE image (no MZ)' }
+    Say ("      smoke test sp-gui.exe: {0:N0} bytes, PE header OK" -f $gbytes.Length)
+
     # smoke test: the stripped binaries must still run
+    # ★ sp-gui.exe 不在这个循环里 ★ 它是 GUI（-mwindows），没有 --help、也没有控制台输出；
+    #   启动它来"测一下"会让打包脚本等一个窗口。它的 smoke 判据是：文件非空 + PE 头完好（下面单独查）。
     foreach ($e in @('simpleplayer.exe', 'sp-null.exe', 'sp-resample.exe')) {
         $null = & (Join-Path $rel $e) --help 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0) { Die "stripped $e does not run (--help exit $LASTEXITCODE)" }
