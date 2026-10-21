@@ -91,6 +91,11 @@ struct Options {
     //   旧仓库在同款卡上也记录了同一现象（docs/HRPlayer-DSD输出-DoP与ASIO.md）。
     //   把"会出满幅噪声"的路径设成默认，等于违反不变量 2（要么等于源格式，要么明确失败）。
     bool dop = false;
+    // ★ DoP 容器对齐（2026-10-21 实验开关）★ left = 默认（PCM 惯例：24 位有效在 32 位容器高位，
+    //   标记落在次低字节）；right = 24 位字放最低 24 位（标记落在最低字节）。
+    //   为什么要有：两块卡（MUSILAND / TOPPING）在 left 下 DoP 都不被识别（面板停在 176.4k PCM），
+    //   而同一台设备用 HQP 能 DoP ⇒ 把"对齐"这条变量单独试出来。
+    std::string dop_align = "left";
     bool dry_run = false;
     bool yes = false;
     bool strict_format = false;
@@ -136,6 +141,8 @@ void usage() {
         "  --asio               用 ASIO 输出（而不是 WASAPI 独占）\n"
         "  --dop                对 .dsf 用 DoP（WASAPI）。**默认是 native（ASIO）**；\n"
         "                       本机实测 DoP 不被识别 ⇒ 会出满幅噪声（旧仓库同款卡结论一致）\n"
+        "  --dop-align <左/右>  DoP 的 24 位字在 32 位容器里怎么摆：left（默认）| right\n"
+        "                       right = 放最低 24 位（标记落在最低字节）—— 某些设备只认这个\n"
         "  --driver <名>        ASIO 驱动（注册表键名或 CLSID；默认第一个）\n"
         "  --device <id>        WASAPI 端点（默认系统默认）\n"
         "  --buffer-ms <n>      WASAPI 独占缓冲时长（默认 40 ms）\n"
@@ -1160,6 +1167,12 @@ int main(int argc, char** argv) {
             opt.asio = true;
         } else if (a == "--dop") {
             opt.dop = true;
+        } else if (a == "--dop-align") {
+            opt.dop_align = next(i, "--dop-align");
+            if (opt.dop_align != "left" && opt.dop_align != "right") {
+                std::fprintf(stderr, "  --dop-align 只接受 left / right（收到 %s）\n", opt.dop_align.c_str());
+                return 2;
+            }
         } else if (a == "--driver") {
             opt.asio_driver = next(i, "--driver");
         } else if (a == "--report") {
@@ -1550,6 +1563,12 @@ int main(int argc, char** argv) {
             return src.idle_frames(buf, n);
         });
         std::printf("空闲帧    : DoP 合法空帧（载荷 0x6969 + 标记接续，不用裸 0）\n");
+        if (opt.dop_align == "right") {
+            out.set_dop_right_align(true);
+            std::printf("DoP 对齐  : **right**（24 位字放 32 位容器最低 24 位 ⇒ 标记在最低字节）\n");
+        } else {
+            std::printf("DoP 对齐  : left（PCM 惯例：24 位有效在 32 位容器高位 ⇒ 标记在次低字节）\n");
+        }
     }
     const hrp::io::OutputConfig& neg = out.negotiated();
     std::printf("设备      : %s（独占模式）\n",

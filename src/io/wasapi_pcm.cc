@@ -186,7 +186,8 @@ void describe(const WAVEFORMATEX* f, unsigned& channels, unsigned& rate, unsigne
 // double（平面）→ 交错设备缓冲。量化规则在 <hrp/pcm_format.hpp>（有单测钉住"有效位左对齐"）。
 // 本函数**没有增益参数**：本项目默认路径零处理（不变量 1）。
 void write_interleaved(const hrp::dsp::ChannelBuffer& buf, std::size_t frames, unsigned channels,
-                       unsigned bits, bool is_float, unsigned valid_bits, std::uint8_t* dst) {
+                       unsigned bits, bool is_float, unsigned valid_bits, std::uint8_t* dst,
+                       bool dop_right = false) {
     const std::size_t bps = bits / 8u;
     for (std::size_t i = 0; i < frames; ++i) {
         for (unsigned ch = 0; ch < channels; ++ch) {
@@ -204,11 +205,23 @@ void write_interleaved(const hrp::dsp::ChannelBuffer& buf, std::size_t frames, u
                 p[1] = static_cast<std::uint8_t>((s >> 8) & 0xFF);
                 p[2] = static_cast<std::uint8_t>((s >> 16) & 0xFF);
             } else if (valid_bits == 24) {
-                // ★ 24 位有效 / 32 位容器：必须左对齐、低 8 位为 0 ★
-                // 写满 32 位不符合 wValidBitsPerSample 的约定；驱动严格解释时那些位就是噪声
-                // —— 听感像失真，而流层指标（时长/欠载/无削波）全都正常，抓不到。
-                const auto s = static_cast<std::int32_t>(hrp::io::quantize_sample(x, 32, 24));
-                std::memcpy(p, &s, 4);
+                if (dop_right) {
+                    // ★ DoP **右对齐**（2026-10-21 实验开关）★
+                    //   24 位 DoP 字放进 32 位字的**最低 24 位**、最高 8 位填 0
+                    //   ⇒ 标记落在**最低字节**。有些 DAC 只在最低字节里找 0x05/0xFA；
+                    //   按 PCM 惯例左对齐时标记在次低字节，它就找不到 ⇒ 当 PCM 播 ⇒ 噪声。
+                    const auto u = static_cast<std::uint32_t>(hrp::io::quantize_sample(x, 24)) & 0xFFFFFFu;
+                    p[0] = static_cast<std::uint8_t>(u & 0xFFu);
+                    p[1] = static_cast<std::uint8_t>((u >> 8) & 0xFFu);
+                    p[2] = static_cast<std::uint8_t>((u >> 16) & 0xFFu);
+                    p[3] = 0;
+                } else {
+                    // ★ 24 位有效 / 32 位容器：左对齐、低 8 位为 0 ★（PCM 的约定）
+                    // 写满 32 位不符合 wValidBitsPerSample 的约定；驱动严格解释时那些位就是噪声
+                    // —— 听感像失真，而流层指标（时长/欠载/无削波）全都正常，抓不到。
+                    const auto s = static_cast<std::int32_t>(hrp::io::quantize_sample(x, 32, 24));
+                    std::memcpy(p, &s, 4);
+                }
             } else {
                 const auto s = static_cast<std::int32_t>(hrp::io::quantize_sample(x, 32));
                 std::memcpy(p, &s, 4);
@@ -874,7 +887,7 @@ std::size_t WasapiOutput::fill_idle_bytes(std::uint8_t* data, std::size_t frames
     hrp::dsp::ChannelBuffer buf(ch, frames);
     const std::size_t got = idle_(buf, frames);
     const std::size_t n = (got < frames) ? got : frames;
-    write_interleaved(buf, n, ch, bits, is_float, valid, data);
+    write_interleaved(buf, n, ch, bits, is_float, valid, data, dop_right_align_);
     if (n < frames) {
         std::memset(data + n * stride, 0, (frames - n) * stride);
     }
@@ -932,7 +945,7 @@ bool WasapiOutput::submit(const hrp::dsp::ChannelBuffer& buf, std::size_t frames
         return false;
     }
     write_interleaved(buf, want, negotiated_.channels, negotiated_.bits, negotiated_.is_float,
-                      negotiated_.valid_bits, data);
+                      negotiated_.valid_bits, data, dop_right_align_);
 
     // ★ 内容转储（SP_DUMP_PCM）★ 把**真正送给设备的字节**存下来。
     // 为什么需要：流层指标（时长/欠载/无削波）全绿也可能**内容是错的**。
