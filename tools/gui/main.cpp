@@ -1438,6 +1438,27 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_KEYDOWN: {
+            if (wp == VK_RETURN) {
+                if (g.sel < 0 || g.releasing) { return 0; }
+                std::wstring why;
+                if (g.pb && switch_track_inplace(g.sel, &why)) {
+                    SetTimer(hwnd, 1, 100, nullptr);
+                    refresh_transport_ui();
+                } else if (g.pb) {
+                    stop_playback();
+                    g.pending_index = g.sel;
+                    set_status(L"切曲：正在释放设备（约 4 秒）…");
+                    SetTimer(hwnd, 1, 250, nullptr);
+                    refresh_transport_ui();
+                } else if (!start_track(g.sel, &why)) {
+                    set_status(L"无法播放：" + why);
+                } else {
+                    g.transport.set_loaded(true);
+                    SetTimer(hwnd, 1, 100, nullptr);
+                    refresh_transport_ui();
+                }
+                return 0;
+            }
             // ★ 空格：未播放 ⇒ 开始；播放中 ⇒ 暂停；暂停 ⇒ 恢复（用户口径 2026-10-21）★
             if (wp == VK_SPACE) {
                 on_space_key(hwnd);
@@ -1552,10 +1573,27 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     ListView_SetItemState(g.list, act->iItem, LVIS_SELECTED | LVIS_FOCUSED,
                                           LVIS_SELECTED | LVIS_FOCUSED);
                     if (g.releasing) { set_status(L"设备正在释放中（约 4 秒），请稍候…"); return 0; }
-                    stop_playback();
+                    // ★ 正在播放时切曲：先试**就地切换**（不释放设备）★
+                    //   以前这里直接 stop_playback() 再 start_track() ——
+                    //   stop 把设备交给了后台线程释放，start 却在同一毫秒去抢同一个独占端点
+                    //   ⇒ 必然失败，而且可能把端点留在"半开"状态（退出重进仍被占用）。
                     std::wstring why;
-                    if (!start_track(act->iItem, &why)) { set_status(L"无法播放：" + why); }
-                    else {
+                    if (g.pb && switch_track_inplace(act->iItem, &why)) {
+                        g.sel = act->iItem;
+                        ListView_SetItemState(g.list, act->iItem, LVIS_SELECTED | LVIS_FOCUSED,
+                                              LVIS_SELECTED | LVIS_FOCUSED);
+                        SetTimer(g.hwnd, 1, 100, nullptr);
+                        refresh_transport_ui();
+                    } else if (g.pb) {
+                        // 不能就地切（格式变了 / DSD / ASIO）⇒ 释放后由定时器起播
+                        stop_playback();
+                        g.pending_index = act->iItem;
+                        set_status(L"切曲：正在释放设备（约 4 秒）…");
+                        SetTimer(g.hwnd, 1, 250, nullptr);
+                        refresh_transport_ui();
+                    } else if (!start_track(act->iItem, &why)) {
+                        set_status(L"无法播放：" + why);
+                    } else {
                         g.transport.set_loaded(true);
                         SetTimer(g.hwnd, 1, 100, nullptr);
                         refresh_transport_ui();
@@ -1603,8 +1641,10 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DESTROY: {
             KillTimer(hwnd, 1);
             if (g.pb) { stop_playback(); }
-            // 等释放（≤6 s）：不等的话进程退出时可能卡在驱动里
-            for (int i = 0; i < 60 && !g.released->load(); ++i) { ::Sleep(100); }
+            // ★ 等释放**真的**完成（最多 20 s）★
+            //   不等就退出，进程结束时设备可能仍被驱动占着 —— 现象就是"退出再进仍报端点被占用"。
+            //   实测：WASAPI 释放要 ≈4 s，留 5 倍余量。
+            for (int i = 0; i < 200 && !g.released->load(); ++i) { ::Sleep(100); }
             state_save();      // ★ 退出保存（不含暂停状态）★
             PostQuitMessage(0);
             return 0;
