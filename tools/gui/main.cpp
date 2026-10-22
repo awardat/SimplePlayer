@@ -172,6 +172,33 @@ struct App {
 
 App g;
 
+// ---------- 配色与区域（用户口径 2026-10-22：播放列表以外全部浅灰底，区域之间用细线框）----------
+// 为什么 240：按钮面子（COLOR_BTNFACE）与 STATIC 的默认底**本来**就是 240 —— 这样面板底、
+// 按钮底、标签底三者天然同色，只需要把**窗口底**也刷成 240，再加 1 px 细线框即可；
+// 若取别的值（例如 243），按钮会像"贴"在面板上的浅色补丁。
+constexpr COLORREF kPanelBg = RGB(240, 240, 240);
+constexpr COLORREF kPanelLine = RGB(186, 186, 186);
+// 格子内边距：子控件缩进 pad px，这 pad px 的灰就是"面板里的留白"，最外 1 px 给线框。
+//   实测（2026-10-22）：pad=1 时字紧贴线框，看着像没画完的框；3 px 才像"面板"。
+constexpr int kPanelPad = 3;
+HBRUSH panel_brush() {
+    static HBRUSH b = ::CreateSolidBrush(kPanelBg);
+    return b;
+}
+HBRUSH panel_line_brush() {
+    static HBRUSH b = ::CreateSolidBrush(kPanelLine);
+    return b;
+}
+// 每个"非播放列表"区域的**格子**（不含 1 px 边框）；子控件放在格子里缩进 1 px，边框才看得见。
+struct Regions {
+    RECT toolbar{};
+    RECT track{};
+    RECT play{};
+    RECT vol{};
+    RECT status{};
+};
+Regions g_regions;
+
 // 前向声明（on_space_key 等交互函数定义在前，界面刷新/列表函数在后）
 void update_info_panels();
 void refresh_list();
@@ -999,8 +1026,9 @@ LRESULT CALLBACK vol_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             const bool dim = g.dsd_now;
             const VolGeom vg = vol_geom(h);
 
-            // ★ 背景跟父窗口一致 ★ 之前写死 250/243，和窗口的 COLOR_WINDOW 不同 ⇒ 一眼看出色差
-            FillRect(dc, &rc, ::GetSysColorBrush(COLOR_WINDOW));
+            // ★ 底跟面板一致 ★ 以前写死 250/243，和窗口的 COLOR_WINDOW 不同 ⇒ 一眼看出色差
+            //   2026-10-22 起非播放列表区域统一 kPanelBg（240），这里直接用它，不要再写魔法数
+            FillRect(dc, &rc, panel_brush());
 
             SetBkMode(dc, TRANSPARENT);
             // 标题
@@ -1094,15 +1122,46 @@ void layout(HWND hwnd) {
     const int W = rc.right - rc.left;
     const int H = rc.bottom - rc.top;
     const int m = 8;
-    const int row1_h = 30;
+    // ★ 第 1 行的"控件带"高度跟着下拉框的真实高度走 ★
+    //   实测（2026-10-22，GetComboBoxInfo）：按钮 30 px、下拉框闭合框 20 px（rcItem T3 B17）。
+    //   下拉框高度是**字体推出来的**，不是我们给的（CreateWindow 传 200 也没用）——
+    //   所以在放大字体/高 DPI 的机器上它会变高，甚至超过 30 px。
+    //   取 max(30, 下拉框高) 保证"永远不比下拉框矮"，再按各自高度居中，两种方向都不会错位。
+    auto combo_closed_height = [](HWND h) -> int {
+        COMBOBOXINFO ci{};
+        ci.cbSize = sizeof(ci);
+        if (::GetComboBoxInfo(h, &ci) == FALSE) { return 20; }
+        const int hh = ci.rcItem.top + ci.rcItem.bottom;   // 闭合框上下边框对称
+        return (hh > 0) ? hh : 20;
+    };
+    const int chan_h = combo_closed_height(g.src);   // 三个下拉框同字体 ⇒ 同高
+    const int row1_inner = (chan_h > 30) ? chan_h : 30;
+    const int row1_h = row1_inner + 2 * kPanelPad;   // 格子 = 控件带 + 上下留白
     const int row2_h = 158;
     const int row4_h = 22;
 
-    // 第 1 行：播放控制 + 设备下拉 + 刷新
-    int x = m;
+    // 子控件放进格子时四周缩进：1 px 给线框，其余是留白（见 kPanelPad 注释）
+    auto inner = [](const RECT& c) {
+        RECT r{c.left + kPanelPad, c.top + kPanelPad, c.right - kPanelPad, c.bottom - kPanelPad};
+        return r;
+    };
+
+    // ---- 第 1 行格子：播放控制 + 设备下拉 + 刷新 + 位深 + SRC ----
+    g_regions.toolbar = RECT{m, m, W - m, m + row1_h};
+    const RECT tb = inner(g_regions.toolbar);
+
+    // ★ 纵向居中（用户口径 2026-10-22）★
+    //   实测（2026-10-22，GetComboBoxInfo）：按钮 30 px、下拉框闭合框 20 px，
+    //   原来两者 top 对齐 ⇒ 下拉框中心比按钮中心高 5 px ≈ 30 的 17%，
+    //   正是用户说的"下拉框比按钮和文字高了百分之十几"。现在按各自真实高度算偏移。
+    auto center_y = [&](int ctrl_h) {
+        return tb.top + (tb.bottom - tb.top - ctrl_h) / 2;
+    };
+
+    int x = tb.left + 4;
     const int bw = 34;
     auto place_btn = [&](HWND h) {
-        MoveWindow(h, x, m, bw, row1_h, TRUE);
+        MoveWindow(h, x, tb.top, bw, row1_inner, TRUE);
         x += bw + 4;
     };
     place_btn(g.btn_prev);
@@ -1113,46 +1172,66 @@ void layout(HWND hwnd) {
     // 最右：SRC（短）—— 用户口径：这一条缩短放右边
     const int src_w = 104;
     const int src_label_w = 36;
-    MoveWindow(g.label_src, W - m - src_w - src_label_w - 4, m + 6, src_label_w, 20, TRUE);
-    MoveWindow(g.src, W - m - src_w, m, src_w, 200, TRUE);
+    const int src_x = tb.right - src_w;
+    const int combo_y = center_y(chan_h);
+    MoveWindow(g.label_src, src_x - src_label_w - 2, tb.top, src_label_w, row1_inner, TRUE);
+    MoveWindow(g.src, src_x, combo_y, src_w, 200, TRUE);
     // 位深下拉（紧靠 SRC 左侧；用户口径：和 SRC 排在一起）
     const int bits_w = 76;
     const int bits_label_w = 38;
-    const int bits_x = W - m - src_w - src_label_w - 4 - 8 - bits_w;
-    MoveWindow(g.label_bits, bits_x - bits_label_w - 2, m + 6, bits_label_w, 20, TRUE);
-    MoveWindow(g.bits, bits_x, m, bits_w, 200, TRUE);
-    // 刷新按钮再往左让位
+    const int bits_x = src_x - src_label_w - 2 - 8 - bits_w;
+    MoveWindow(g.label_bits, bits_x - bits_label_w - 2, tb.top, bits_label_w, row1_inner, TRUE);
+    MoveWindow(g.bits, bits_x, combo_y, bits_w, 200, TRUE);
 
     // 刷新按钮（在 SRC 左边）
-    MoveWindow(g.btn_rescan, bits_x - bits_label_w - 2 - 8 - 58, m, 58, row1_h, TRUE);
+    const int rescan_x = bits_x - bits_label_w - 2 - 8 - 58;
+    MoveWindow(g.btn_rescan, rescan_x, tb.top, 58, row1_inner, TRUE);
     // "Output:" 标签 + 设备下拉（吃掉中间的全部宽度）
     const int label_w = 52;
-    MoveWindow(g.label_out, x + 4, m + 6, label_w, 20, TRUE);
+    MoveWindow(g.label_out, x + 4, tb.top, label_w, row1_inner, TRUE);
     x += label_w + 6;
-    const int combo_right = bits_x - bits_label_w - 2 - 8 - 58 - 8;
+    const int combo_right = rescan_x - 8;
     const int combo_w = combo_right - x;
-    MoveWindow(g.combo, x, m, combo_w > 120 ? combo_w : 120, 220, TRUE);
+    MoveWindow(g.combo, x, combo_y, combo_w > 120 ? combo_w : 120,
+               static_cast<int>(chan_h + 10 * 18), TRUE);
 
-    // 第 2 行：**曲目信息最大**、播放信息固定宽、音量窄（用户口径 2026-10-21）
+    // ---- 第 2 行：**曲目信息最大**、播放信息固定宽、音量窄（用户口径 2026-10-21）----
     const int y2 = m + row1_h + 6;
     const int gap = 10;
     const int vol_w = 172;
-    const int play_w = 340;
+    // ★ 播放信息面板的宽度按**最长的一行**定（2026-10-22 实测，不是估的）★
+    //   用 GDI 量 "输出   WASAPI 独占（DSD 走 DoP，176.4k 载体）"（Microsoft YaHei UI 12pt）
+    //   = **387.9 px**；原来固定 340 ⇒ 这一行一直折行，"载体）"单独跑到下一行、后面各行错位。
+    //   现在给 416（扣除内边距后约 402 px），最长行留 ~14 px 余量。
+    const int play_w = 416;
     int track_w = W - 2 * m - vol_w - play_w - 2 * gap;
     if (track_w < 220) { track_w = 220; }
-    MoveWindow(g.info_track, m, y2, track_w, row2_h, TRUE);
-    MoveWindow(g.info_play, m + track_w + gap, y2, play_w, row2_h, TRUE);
-    MoveWindow(g.vol, m + track_w + gap + play_w + gap, y2, vol_w, row2_h, TRUE);
+    g_regions.track = RECT{m, y2, m + track_w, y2 + row2_h};
+    g_regions.play = RECT{m + track_w + gap, y2, m + track_w + gap + play_w, y2 + row2_h};
+    g_regions.vol = RECT{m + track_w + gap + play_w + gap, y2,
+                         m + track_w + gap + play_w + gap + vol_w, y2 + row2_h};
+    const RECT rt = inner(g_regions.track);
+    const RECT rp = inner(g_regions.play);
+    const RECT rv = inner(g_regions.vol);
+    // 两个信息面板是纯文字：再多让 4 px，否则第一行字贴在线框上看着像没画完
+    const int tp = 4;
+    MoveWindow(g.info_track, rt.left + tp, rt.top + tp, rt.right - rt.left - 2 * tp,
+               rt.bottom - rt.top - 2 * tp, TRUE);
+    MoveWindow(g.info_play, rp.left + tp, rp.top + tp, rp.right - rp.left - 2 * tp,
+               rp.bottom - rp.top - 2 * tp, TRUE);
+    MoveWindow(g.vol, rv.left, rv.top, rv.right - rv.left, rv.bottom - rv.top, TRUE);
 
-    // 第 3 行：Playlist 标签 + 播放列表
+    // ---- 第 3 行：Playlist 标签 + 播放列表（列表保持原样的白底 + 凹陷边框）----
     const int y3 = y2 + row2_h + 4;
-    MoveWindow(g.label_play, m, y3, 120, 18, TRUE);
+    MoveWindow(g.label_play, m + 2, y3, 120, 18, TRUE);
     const int y3b = y3 + 20;
-    const int h3 = H - y3b - row4_h - m;
+    const int h3 = H - y3b - row4_h - m - 2;
     MoveWindow(g.list, m, y3b, W - 2 * m, h3 > 40 ? h3 : 40, TRUE);
 
-    // 第 4 行：**整条状态栏**（用户口径：取消右下角音量格）
-    MoveWindow(g.status, m, H - row4_h - m / 2, W - 2 * m, row4_h, TRUE);
+    // ---- 第 4 行：**整条状态栏**（用户口径：取消右下角音量格）----
+    g_regions.status = RECT{m, H - row4_h - m / 2 - 1, W - m, H - m / 2 - 1};
+    const RECT rs = inner(g_regions.status);
+    MoveWindow(g.status, rs.left, rs.top, rs.right - rs.left, rs.bottom - rs.top, TRUE);
     if (g.status_vol != nullptr) { ShowWindow(g.status_vol, SW_HIDE); }
 }
 
@@ -1173,6 +1252,43 @@ void size_columns() {
 
 LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        // ★ 浅灰底 + 区域细线框（用户口径 2026-10-22）★
+        //   为什么在 WM_ERASEBKGND 里整窗刷灰：面板、按钮、标签本来就都是 240 灰（见 kPanelBg 注释），
+        //   唯一"白"的是窗口底；只要把窗口底也刷成 240，剩下的工作就只是画 1 px 框。
+        //   返回 1 = 已经擦干净，系统别再刷一次（少一次闪烁）。
+        case WM_ERASEBKGND: {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            FillRect(reinterpret_cast<HDC>(wp), &rc, panel_brush());
+            return 1;
+        }
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+            // 背景也在这里刷一遍：WM_ERASEBKGND 只在"真的擦背景"时来，PrintWindow / WM_PRINTCLIENT
+            // 这类路径不会来 —— 只靠擦背景会出现"某个路径下窗口一片白"的偶发现象。
+            RECT client{};
+            GetClientRect(hwnd, &client);
+            FillRect(dc, &client, panel_brush());
+            // 只画"格子边框"：子控件已经缩进 kPanelPad，最外那 1 px 缝就是线框的位置。
+            // 播放列表**不画**（它自带 WS_EX_CLIENTEDGE 的凹陷边，且保持白底 —— 用户口径里它是例外）。
+            const RECT* cells[5] = {&g_regions.toolbar, &g_regions.track, &g_regions.play,
+                                    &g_regions.vol, &g_regions.status};
+            for (const RECT* c : cells) {
+                if (c->right <= c->left || c->bottom <= c->top) { continue; }
+                RECT r = *c;
+                FrameRect(dc, &r, panel_line_brush());
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        // 标签/信息/状态栏都是 STATIC：让它们的底跟面板一致，并且文字背景透明（否则字周围一圈白）
+        case WM_CTLCOLORSTATIC: {
+            HDC dc = reinterpret_cast<HDC>(wp);
+            SetBkColor(dc, kPanelBg);
+            SetBkMode(dc, TRANSPARENT);
+            return reinterpret_cast<LRESULT>(panel_brush());
+        }
         case WM_CREATE: {
             g.hwnd = hwnd;
             g.font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
@@ -1242,10 +1358,10 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                              reinterpret_cast<LPARAM>(&col));
             }
 
-            g.label_out = CreateWindowW(L"STATIC", L"Output:", WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 10, 10,
-                                         hwnd, nullptr, nullptr, nullptr);
-            g.label_src = CreateWindowW(L"STATIC", L"SRC:", WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 10, 10,
-                                         hwnd, nullptr, nullptr, nullptr);
+            g.label_out = CreateWindowW(L"STATIC", L"Output:", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
+                                         0, 0, 10, 10, hwnd, nullptr, nullptr, nullptr);
+            g.label_src = CreateWindowW(L"STATIC", L"SRC:", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
+                                         0, 0, 10, 10, hwnd, nullptr, nullptr, nullptr);
             g.bits = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0,
                                    10, 200, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_COMBO_BITS)),
                                    nullptr, nullptr);
@@ -1254,8 +1370,8 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 for (const wchar_t* m : modes) { SendMessageW(g.bits, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(m)); }
                 SendMessageW(g.bits, CB_SETCURSEL, 0, 0);
             }
-            g.label_bits = CreateWindowW(L"STATIC", L"位深:", WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 10, 10,
-                                          hwnd, nullptr, nullptr, nullptr);
+            g.label_bits = CreateWindowW(L"STATIC", L"位深:", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
+                                         0, 0, 10, 10, hwnd, nullptr, nullptr, nullptr);
             g.src = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0,
                                   10, 200, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_COMBO_SRC)),
                                   nullptr, nullptr);
@@ -1266,9 +1382,10 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 SendMessageW(g.src, CB_SETCURSEL, 0, 0);
             }
-            g.label_play = CreateWindowW(L"STATIC", L"Playlist", WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 10, 10,
-                                          hwnd, nullptr, nullptr, nullptr);
-            g.status = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_SUNKEN, 0, 0, 10, 10,
+            g.label_play = CreateWindowW(L"STATIC", L"Playlist", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
+                                          0, 0, 10, 10, hwnd, nullptr, nullptr, nullptr);
+            // 状态栏：原来带 SS_SUNKEN，现在区域格子自己有一圈细线框 ⇒ 去掉凹陷边，避免双层线
+            g.status = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 10, 10,
                                       hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_STATUS)), nullptr,
                                       nullptr);
             // 状态栏右半：音量（foobar 把它放在状态栏右侧）
@@ -1673,13 +1790,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
     wc.hInstance = inst;
     wc.lpszClassName = L"SimplePlayerGui";
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.hbrBackground = nullptr;   // 背景在 WM_ERASEBKGND 里自己刷（面板灰），别让系统再刷一次白底
     RegisterClassW(&wc);
 
     HWND hwnd = CreateWindowExW(0, L"SimplePlayerGui",
                                 L"SimplePlayer（M5）",
-                                WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1180, 720, nullptr, nullptr,
-                                inst, nullptr);
+                                // ★ 必须带 WS_CLIPCHILDREN ★（2026-10-22 实测事故）
+                                //   父窗口在 WM_PAINT 里刷背景时，若没有这个样式，GDI **不**把子控件所在
+                                //   区域排除掉 ⇒ 背景把 STATIC 的文字盖掉，而 STATIC 只在被 invalidate
+                                //   时重画，于是"状态栏文字消失、其它面板文字时有时无"。
+                                //   加了这个样式后父窗口只画到子控件之外，闪烁也少。
+                                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1180,
+                                720, nullptr, nullptr, inst, nullptr);
     if (hwnd == nullptr) { return 1; }
 
     // 命令行上的文件进播放列表（标签由 add_track 读）
