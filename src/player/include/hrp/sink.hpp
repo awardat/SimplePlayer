@@ -33,6 +33,11 @@ class Sink {
 
     // 打开设备并（在实现里）完成协商。channels/rate 是**源**的几何。
     virtual bool open(unsigned channels, unsigned rate, std::string* error) = 0;
+    // 硬停流：**只让设备停止消费**，不释放资源。
+    // ★ 为什么需要它 ★ 独占模式下 `GetBuffer` 在没有空间时会**无限阻塞**；
+    //   不先停流就去 join 工作线程，join 永远不返回（实测：按停止后界面卡住）。
+    virtual void halt() {}
+
     virtual void close() {}
     // 写一段音频（`frames` 帧，`buf` 里是多声道**未交错**样值）
     virtual bool write(const hrp::dsp::ChannelBuffer& buf, std::size_t frames, std::string* error) = 0;

@@ -24,9 +24,12 @@
 #include <windowsx.h>
 #include <commctrl.h>
 
+#include <atomic>
 #include <cmath>
 #include <fstream>
 #include <iterator>
+#include <memory>
+#include <thread>
 #include <cwchar>
 #include <cwctype>
 #include <string>
@@ -34,7 +37,10 @@
 
 #include <hrp/asio_info.hpp>
 #include <hrp/playlist_scan.hpp>
+#include <hrp/engine.hpp>
+#include <hrp/player_source.hpp>
 #include <hrp/state_store.hpp>
+#include <hrp/wasapi_sink.hpp>
 #include <hrp/transport.hpp>
 #include <hrp/utf8_path.hpp>
 #include <hrp/wasapi_pcm.hpp>
@@ -107,6 +113,23 @@ struct App {
     // 播放状态：**交给 hrp::player::Transport**（语义只有一份，GUI 不自己实现）
     //   Playing ⇒ ▶ 显示按下；Paused ⇒ ▶ 与 ❚❚ **都**显示按下；从 Paused 按 ▶ 或 ❚❚ 都恢复。
     hrp::player::Transport transport;
+
+    // ---- 播放（工作线程）----
+    //   ★ 为什么必须工作线程 ★ Sink 每块要等设备周期（实测 500 ms），在 GUI 线程里等就冻界面。
+    //   跨线程只通过**原子量**交换；引擎对象只在工作线程里 tick，stop 时 join 后再销毁。
+    std::unique_ptr<hrp::player::Source> player_src;
+    std::unique_ptr<hrp::player::WasapiSink> player_sink;
+    std::unique_ptr<hrp::player::Engine> player_eng;
+    std::thread worker;
+    std::atomic<bool> worker_stop{false};
+    std::atomic<bool> pause_req{false};
+    std::atomic<bool> worker_done{false};
+    std::atomic<bool> stop_done{false};
+    std::thread stopper;
+    std::atomic<std::uint64_t> stat_written{0};
+    std::atomic<std::uint64_t> stat_idle{0};
+    std::atomic<std::uint64_t> stat_pos{0};
+    std::atomic<unsigned> player_rate{0};
     std::wstring now_playing; // 当前曲目的标题（播放信息行用）
     std::wstring status_text;
 };
@@ -119,6 +142,9 @@ void refresh_list();
 void add_track(const std::wstring& path);
 void state_save();
 void state_load();
+bool start_track(int index, std::wstring* why);
+void stop_playback();
+void worker_loop();
 
 // ---------- 小工具 ----------
 std::wstring num_w(double v, int decimals) {
@@ -193,11 +219,11 @@ void refresh_transport_ui() {
     EnableWindow(g.btn_pause, active);
     EnableWindow(g.btn_stop, active);
     if (g.transport.idle()) {
-        set_status(L"停止（引擎未接通：第 2 片收尾后按钮才真正控制播放）");
+        set_status(L"停止");
     } else if (playing) {
-        set_status(L"播放中（界面状态；引擎未接通）—— 按 ❚❚ 暂停，按 ■ 停止");
+        set_status(L"播放中");
     } else {
-        set_status(L"已暂停（界面状态；引擎未接通，恢复语义 = A：保持设备、吐空闲帧）");
+        set_status(L"已暂停（设备保持打开、吐空闲帧；按 ▶ 或 ❚❚ 恢复）");
     }
 }
 
@@ -216,14 +242,16 @@ void on_space_key(HWND hwnd) {
             return;
         }
     }
-    std::string err;
-    if (g.transport.idle()) {
-        g.transport.set_loaded(true);
-        if (!g.transport.play(&err)) { set_status(L"无法播放：" + utf8_to_wide(err)); return; }
-    } else if (!g.transport.pause(&err)) {
-        set_status(L"无法暂停/恢复：" + utf8_to_wide(err));
+    if (g.player_eng) {
+        // 已在播放：空格 = 暂停 / 恢复（交给工作线程落地）
+        g.pause_req.store(!g.pause_req.load());
+        refresh_transport_ui();
         return;
     }
+    std::wstring why;
+    if (!start_track(g.sel, &why)) { set_status(L"无法播放：" + why); return; }
+    g.transport.set_loaded(true);
+    SetTimer(g.hwnd, 1, 100, nullptr);
     refresh_transport_ui();
 }
 
@@ -332,6 +360,104 @@ void update_info_panels() {
     InvalidateRect(g.vol, nullptr, TRUE);
     set_status_vol();
 }
+
+// ---------- 播放线程 ----------
+void worker_loop() {
+    while (!g.worker_stop.load(std::memory_order_relaxed)) {
+        if (g.player_eng == nullptr) { break; }
+        // 暂停请求在**工作线程**里落地（避免和 tick 抢 Transport/PauseGate）
+        const bool want_pause = g.pause_req.load(std::memory_order_relaxed);
+        std::string err;
+        if (want_pause && !g.player_eng->transport().paused()) {
+            (void)g.player_eng->pause(&err);
+        } else if (!want_pause && g.player_eng->transport().paused()) {
+            (void)g.player_eng->pause(&err);      // 再按一次 = 恢复（Transport 的语义）
+        }
+        if (!g.player_eng->tick(&err)) {
+            if (!err.empty()) { set_status(L"播放失败：" + utf8_to_wide(err)); }
+            g.worker_done.store(true);
+            break;
+        }
+        const hrp::player::EngineStats& st = g.player_eng->stats();
+        g.stat_written.store(st.written_frames);
+        g.stat_idle.store(st.idle_frames);
+        g.stat_pos.store(g.player_eng->transport().position_frames());
+    }
+}
+
+// 启动某首曲目（PCM only；DSD 需要 ASIO 分支，未接）
+bool start_track(int index, std::wstring* why) {
+    if (index < 0 || index >= static_cast<int>(g.tracks.size())) {
+        *why = L"没有选中的曲目";
+        return false;
+    }
+    const Track& tr = g.tracks[static_cast<std::size_t>(index)];
+    if (tr.is_dsd) {
+        *why = L"DSD 需要 ASIO 分支（尚未接到 GUI）";
+        return false;
+    }
+    std::string err;
+    auto src = std::make_unique<hrp::player::Source>();
+    if (!src->open(hrp::core::wide_to_utf8(tr.path.c_str()), &err)) {
+        *why = L"打不开：" + utf8_to_wide(err);
+        return false;
+    }
+    std::string dev;
+    const int di = static_cast<int>(SendMessageW(g.combo, CB_GETCURSEL, 0, 0));
+    if (di >= 0 && di < static_cast<int>(g.devices.size())) {
+        const DeviceEntry& d = g.devices[static_cast<std::size_t>(di)];
+        if (d.asio) {
+            *why = L"该输出是 ASIO（尚未接到 GUI）；请选 WASAPI 端点";
+            return false;
+        }
+        dev = hrp::core::wide_to_utf8(d.id.c_str());
+    }
+    // 缓冲 100 ms：块小、停止/暂停更跟手（用户按下去就该有反应）。
+    // 500 ms 时停止要等最长 2 s 的设备事件，实测"按了停止状态栏还显示播放中"。
+    auto sink = std::make_unique<hrp::player::WasapiSink>(dev, 100, src->bits());
+    auto eng = std::make_unique<hrp::player::Engine>(*src, *sink);
+    if (!eng->prepare(0, &err)) {                 // 0 = 让设备报首选块长（独占硬要求）
+        *why = L"设备准备失败：" + utf8_to_wide(err);
+        return false;
+    }
+    eng->set_gain(g.gain_db);
+    if (!eng->play(&err)) {
+        *why = L"无法播放：" + utf8_to_wide(err);
+        return false;
+    }
+    g.player_rate.store(src->rate());
+    g.stat_written.store(0);
+    g.stat_idle.store(0);
+    g.stat_pos.store(0);
+    g.worker_done.store(false);
+    g.worker_stop.store(false);
+    g.pause_req.store(false);
+    g.player_src = std::move(src);
+    g.player_sink = std::move(sink);
+    g.player_eng = std::move(eng);
+    g.transport = g.player_eng->transport();
+    if (g.worker.joinable()) { g.worker.join(); }
+    g.worker = std::thread(worker_loop);
+    return true;
+}
+
+// 停止：**先硬停流，再 join**。
+//   顺序是关键：`halt()` 让设备停止消费 ⇒ 工作线程里被阻塞的 `GetBuffer` 立刻返回
+//   ⇒ join 能在毫秒级完成。反过来（先 join）就会卡死（实测 2026-10-22）。
+void stop_playback() {
+    g.worker_stop.store(true);
+    g.pause_req.store(false);
+    if (g.player_sink) { g.player_sink->halt(); }
+    if (g.worker.joinable()) { g.worker.join(); }
+    if (g.player_eng) { g.player_eng->stop(); }
+    g.player_eng.reset();
+    g.player_sink.reset();
+    g.player_src.reset();
+    g.transport.set_loaded(false);
+    g.transport.stop();
+}
+
+void stop_playback_async() { stop_playback(); }
 
 // ---------- 状态持久化（退出保存、启动恢复）----------
 // 位置：**exe 同目录** `sp-gui-state.txt`（便携、无需权限；%APPDATA% 反而要多一层错误处理）。
@@ -823,6 +949,28 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             size_columns();
             return 0;
         }
+        case WM_TIMER: {
+            // GUI 只做**显示**：统计全来自工作线程发布的原子量，界面线程不碰引擎。
+            if (wp != 1) { return 0; }
+            if (g.worker_done.load()) {
+                set_status(L"曲终（排空中）…");
+                stop_playback_async();
+                return 0;
+            }
+            const std::uint64_t written = g.stat_written.load();
+            const std::uint64_t idle = g.stat_idle.load();
+            const unsigned rate = g.player_rate.load();
+            const double pos = rate == 0 ? 0.0 : static_cast<double>(g.stat_pos.load()) / static_cast<double>(rate);
+            if (g.pause_req.load()) {
+                set_status(L"已暂停（设备保持打开、吐空闲帧）｜已送出 " + std::to_wstring(written) +
+                           L" 帧（" + num_w(pos, 1) + L" 秒）｜空闲 " + std::to_wstring(idle) + L" 帧");
+            } else {
+                set_status(L"播放中｜已送出 " + std::to_wstring(written) + L" 帧（" + num_w(pos, 1) +
+                           L" 秒）｜空闲 " + std::to_wstring(idle) + L" 帧");
+            }
+            update_info_panels();
+            return 0;
+        }
         case WM_KEYDOWN: {
             // ★ 空格：未播放 ⇒ 开始；播放中 ⇒ 暂停；暂停 ⇒ 恢复（用户口径 2026-10-21）★
             if (wp == VK_SPACE) {
@@ -838,19 +986,24 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (id == ID_BTN_PLAY || id == ID_BTN_PAUSE) {
-                // 状态迁移交给 Transport（两个键都能从暂停恢复；没装载时明确失败）
-                std::string terr;
-                const bool ok = (id == ID_BTN_PLAY) ? g.transport.play(&terr) : g.transport.pause(&terr);
-                if (!ok) {
-                    set_status(L"无法" + std::wstring(id == ID_BTN_PLAY ? L"播放" : L"暂停") + L"：" +
-                               utf8_to_wide(terr));
+                // ★ 真播放：首次按播放建引擎并起工作线程；之后 ▶/❚❚ 都是"暂停 ↔ 恢复" ★
+                if (!g.player_eng) {
+                    std::wstring why;
+                    if (!start_track(g.sel, &why)) { set_status(L"无法播放：" + why); return 0; }
+                    g.transport.set_loaded(true);
+                    SetTimer(hwnd, 1, 100, nullptr);   // 界面刷新（工作线程发布原子统计）
                 } else {
-                    refresh_transport_ui();
+                    g.pause_req.store(!g.pause_req.load());   // 由工作线程落地
                 }
+                refresh_transport_ui();
                 return 0;
             }
             if (id == ID_BTN_STOP) {
-                g.transport.stop();
+                // ★ 先让界面**立刻**有反馈 ★ 停止要排空设备缓冲（实测可达数百 ms），
+                //   不先说一声，用户会以为按钮没生效。
+                stop_playback_async();
+                KillTimer(hwnd, 1);
+                set_status(L"停止");
                 refresh_transport_ui();
                 return 0;
             }
@@ -882,11 +1035,15 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     g.sel = act->iItem;
                     ListView_SetItemState(g.list, act->iItem, LVIS_SELECTED | LVIS_FOCUSED,
                                           LVIS_SELECTED | LVIS_FOCUSED);
-                    g.transport.set_loaded(true);
+                    stop_playback();
+                    std::wstring why;
+                    if (!start_track(act->iItem, &why)) { set_status(L"无法播放：" + why); }
+                    else {
+                        g.transport.set_loaded(true);
+                        SetTimer(g.hwnd, 1, 100, nullptr);
+                        refresh_transport_ui();
+                    }
                     update_info_panels();
-                    std::string err;
-                    if (!g.transport.play(&err)) { set_status(L"无法播放：" + utf8_to_wide(err)); }
-                    else { refresh_transport_ui(); }
                 }
                 return 0;
             }
@@ -927,6 +1084,8 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_DESTROY: {
+            KillTimer(hwnd, 1);
+            stop_playback();
             state_save();      // ★ 退出保存（不含暂停状态）★
             PostQuitMessage(0);
             return 0;

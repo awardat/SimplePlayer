@@ -63,7 +63,16 @@ class WasapiSink : public Sink {
         return true;
     }
 
-    void close() override { out_.close(); }
+    void halt() override { out_.stop(); }
+
+    void close() override {
+        // ★ 停止时**不排空** ★
+        //   2026-10-22 实测：`close()` 内部等缓冲排空，GUI 停止按下去 1 秒以上没反应
+        //   （帧数冻住、状态栏还显示"播放中"）。用户按停止的语义是"现在停"，
+        //   不是"把缓冲放完"——先 `stop()` 硬停，再 `close()` 释放。
+        out_.stop();
+        out_.close();
+    }
 
     bool write(const hrp::dsp::ChannelBuffer& buf, std::size_t frames, std::string* error) override {
         // ★ 提交前必须**等设备腾出空间** ★
@@ -75,7 +84,7 @@ class WasapiSink : public Sink {
         //   独占模式下 `writable_frames()` 恒等于整块（见 wasapi_pcm.cc 的注释），
         //   真正表示"设备消费了一块"的是 `wait_for_space()` 的 WAAI 事件。
         //   不在这里等，就会"提交飞快、实际没播"（实测：1 秒写出 50 秒音频）。
-        const std::size_t woke = out_.wait_for_space(2000);
+        const std::size_t woke = out_.wait_for_space(120);
         if (woke == 0 && !out_.is_open()) {
             if (error != nullptr) { *error = "WASAPI 设备已关闭（等待设备周期时）"; }
             return false;
@@ -91,6 +100,15 @@ class WasapiSink : public Sink {
     [[nodiscard]] std::size_t preferred_block() const override { return out_.buffer_frames(); }
 
     bool write_idle(std::size_t frames, std::string* error) override {
+        // ★ 空闲帧同样要等设备周期 ★
+        //   2026-10-22 实测：只有 `write()` 等、`write_idle()` 不等时，暂停期间工作线程会**空转**——
+        //   1.6 秒里提交了 68165 块 × 48000 帧（空闲统计涨到 32.7 亿），CPU 空烧、停止也变慢。
+        //   空闲帧和音频帧在设备看起来是同一件事，节奏必须一样。
+        const std::size_t woke = out_.wait_for_space(120);
+        if (woke == 0 && !out_.is_open()) {
+            if (error != nullptr) { *error = "WASAPI 设备已关闭（空闲帧等待设备周期时）"; }
+            return false;
+        }
         if (!out_.submit_silence(frames)) {
             if (error != nullptr) { *error = "WASAPI 静音提交失败"; }
             return false;
