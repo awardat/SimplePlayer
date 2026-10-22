@@ -91,11 +91,21 @@ inline double to_double(const std::string& s, double fallback) {
 [[nodiscard]] inline UiState state_parse(const std::string& text) {
     UiState s;
     std::size_t pos = 0;
+    // ★ 记事本/其它编辑器存出来的 CRLF 与 UTF-8 BOM 都要吃掉（2026-10-22 实测事故）★
+    //   我们的写入是 LF；但这份文件在发布说明里写明"可手改"。用户用记事本保存会变成 CRLF，
+    //   于是 `track=` 的值尾部多一个 '\r' ⇒ 打开文件失败，而报错里那个字符**看不见**
+    //   （实测：GUI 报"打不开：…\\x.wav"，文件明明能播）。
+    //   顺带吃掉首行 BOM，免得第一个键变成 "\xEF\xBB\xBFversion"。
+    if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
+        static_cast<unsigned char>(text[1]) == 0xBB && static_cast<unsigned char>(text[2]) == 0xBF) {
+        pos = 3;
+    }
     while (pos <= text.size()) {
         const std::size_t nl = text.find('\n', pos);
-        const std::string line =
+        std::string line =
             (nl == std::string::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
         pos = (nl == std::string::npos) ? text.size() + 1 : nl + 1;
+        if (!line.empty() && line.back() == '\r') { line.pop_back(); }   // CRLF ⇒ LF
         if (line.empty()) { continue; }
         const std::size_t eq = line.find('=');
         if (eq == std::string::npos) { continue; }

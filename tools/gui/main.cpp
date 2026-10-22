@@ -617,7 +617,7 @@ bool switch_track_inplace(int index, std::wstring* why) {
     std::string err;
     auto src = std::make_unique<hrp::player::Source>();
     if (!src->open(hrp::core::wide_to_utf8(tr.path.c_str()), &err)) {
-        *why = L"打不开：" + utf8_to_wide(err);
+        *why = utf8_to_wide(err);      // err 自带"打不开：<路径>"，别再套一层前缀
         return false;
     }
     // 停当前 worker（不等设备释放）
@@ -665,7 +665,7 @@ bool start_track(int index, std::wstring* why) {
     std::string err;
     auto src = std::make_unique<hrp::player::Source>();
     if (!src->open(hrp::core::wide_to_utf8(tr.path.c_str()), &err)) {
-        *why = L"打不开：" + utf8_to_wide(err);
+        *why = utf8_to_wide(err);      // err 自带"打不开：<路径>"，别再套一层前缀
         return false;
     }
     std::string dev;
@@ -1564,8 +1564,14 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_NOTIFY: {
             const auto* n = reinterpret_cast<const NMHDR*>(lp);
-            if (n != nullptr && n->idFrom == ID_LIST &&
-                (n->code == NM_DBLCLK || n->code == LVN_ITEMACTIVATE)) {
+            // ★ 只认 NM_DBLCLK，**不要**再收 LVN_ITEMACTIVATE ★
+            //   实测（2026-10-22，临时探针把通知码写进窗口标题）：一条 WM_LBUTTONDBLCLK
+            //   会让列表控件连发**两条**通知 —— t=4 ms `code=-3`（NM_DBLCLK）、
+            //   t=54 ms `code=-114`（LVN_ITEMACTIVATE）。原来两个都收 ⇒ 整个双击分支跑两遍：
+            //   第一遍起播、第二遍发现 g.pb 已在播放 ⇒ 走"不能就地切"的释放分支
+            //   ⇒ 每次双击 DSD 曲目都要先空等驱动 4 秒（用户看到"设备正在释放中…"）。
+            //   键盘回车在 WM_KEYDOWN 里单独处理，所以丢掉 LVN_ITEMACTIVATE 不损失功能。
+            if (n != nullptr && n->idFrom == ID_LIST && n->code == NM_DBLCLK) {
                 // ★ 双击 = 播放该曲目（用户口径：不管是否在播放状态）★
                 const auto* act = reinterpret_cast<const NMITEMACTIVATE*>(lp);
                 if (act->iItem >= 0) {

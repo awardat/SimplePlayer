@@ -86,3 +86,35 @@ HRP_TEST(state_missing_fields_get_defaults) {
     HRP_CHECK_EQ(only_tracks.tracks.size(), 2u);
     HRP_CHECK_EQ(only_tracks.last_index, -1);
 }
+
+// ⑤ ★ 记事本存出来的 CRLF + UTF-8 BOM 必须照吃（2026-10-22 实测事故）★
+//    我们写的是 LF；但发布说明写明这份 .cfg "可手改"。用户用记事本保存就变 CRLF，
+//    于是 `track=` 的值尾部多一个看不见的 '\r' ⇒ 文件打不开，而 GUI 只报
+//    "打不开：D:\…\x.wav"，看上去文件明明存在（实测就是这样误判了半天）。
+HRP_TEST(state_accepts_crlf_and_bom) {
+    const std::string crlf =
+        "version=1\r\n"
+        "gain_db=-6.50\r\n"
+        "src_tier=1\r\n"
+        "last_index=1\r\n"
+        "track=C:\\a\\one.flac\r\n"
+        "track=C:\\a\\two.wav\r\n";
+    const hrp::player::UiState s = hrp::player::state_parse(crlf);
+    HRP_CHECK_EQ(s.tracks.size(), 2u);
+    HRP_CHECK_EQ(s.tracks[0], std::string("C:\\a\\one.flac"));   // ★ 不许带 '\r' ★
+    HRP_CHECK_EQ(s.tracks[1], std::string("C:\\a\\two.wav"));
+    HRP_CHECK_EQ(s.last_index, 1);
+    HRP_CHECK(s.gain_db == -6.5);
+    HRP_CHECK_EQ(s.src_tier, 1);
+
+    // BOM 在最前面（记事本"UTF-8 with BOM"）时，第一个键仍必须被认出来
+    const std::string bom = "\xEF\xBB\xBFgain_db=-3.00\n";
+    const hrp::player::UiState b = hrp::player::state_parse(bom);
+    HRP_CHECK(b.gain_db == -3.0);
+
+    // device 行带 '\t' 分隔 id 时，CRLF 也不能污染 id
+    const std::string dev = "device=喇叭\t{0.0.0.1}\r\n";
+    const hrp::player::UiState d = hrp::player::state_parse(dev);
+    HRP_CHECK_EQ(d.device_label, std::string("喇叭"));
+    HRP_CHECK_EQ(d.device_id, std::string("{0.0.0.1}"));
+}
