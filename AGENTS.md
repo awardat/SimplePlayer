@@ -85,10 +85,10 @@
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build
 ctest --test-dir build --output-on-failure
-.\build\bin\sp-tests.exe        # 202 个用例；期望 "用例 202 个，失败 0 个"
+.\build\bin\sp-tests.exe        # 203 个用例；期望 "用例 203 个，失败 0 个"
 ```
 
-当前基线（2026-10-22 实测）：**零警告、用例 202 个 / 失败 0 个 / 断言失败 0 处、ctest 1/1**。破了它就说明改动有问题。
+当前基线（2026-10-22 实测）：**零警告、用例 203 个 / 失败 0 个 / 断言失败 0 处、ctest 1/1**。破了它就说明改动有问题。
 
 ## 5. 环境与约定
 
