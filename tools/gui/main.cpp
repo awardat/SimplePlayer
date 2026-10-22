@@ -1,4 +1,4 @@
-// SimplePlayer GUI —— M5 的壳（第 1 片：布局 + 设备列表 + 音量控件 + 播放列表 + 状态栏）
+// SimplePlayer GUI —— M5（界面 + 播放：WASAPI 与 ASIO 两条路径）
 //
 // ★ 纪律（AGENTS §1）★：GUI **只是壳** —— 不得含任何音频/DSP 逻辑。
 //   本文件只做：Windows 控件、布局、把用户动作变成"命令"（下一片接到引擎）。
@@ -6,7 +6,7 @@
 //
 // 依赖：user32 / gdi32 / comctl32（全是系统 DLL），**没有第三方库**。
 //
-// 第 1 片的范围（明确不做的）：
+// 明确不做的：
 //   · 不播放（播放键置灰）：引擎抽取（把 tools/player 的取数/协商逻辑变成库）是下一片；
 //   · 不读标签：曲目号/专辑/歌曲先用**文件名与目录名**推，列名照最终样子摆好；
 //   · 时长未知（要解码才知道）⇒ 显示 "—"。
@@ -45,6 +45,7 @@
 #include <hrp/player_source.hpp>
 #include <hrp/wasapi_sink.hpp>
 #include <hrp/state_store.hpp>
+#include <hrp/tags.hpp>
 #include <hrp/transport.hpp>
 #include <hrp/utf8_path.hpp>
 #include <hrp/wasapi_pcm.hpp>
@@ -67,7 +68,7 @@ constexpr int ID_INFO_TRACK = 1009;
 constexpr int ID_INFO_PLAY = 1010;
 constexpr int ID_STATUS = 1011;
 
-// 一行的曲目（第 1 片由文件名推，下一片换成标签读取）
+// 一行的曲目（标签读不到时回退文件名）
 struct Track {
     std::wstring path;
     std::wstring playlist_no;   // 列表里的排序号
@@ -217,7 +218,7 @@ bool ends_with_dsf(const std::wstring& path) {
     return tail == L".dsf";
 }
 
-// 文件名开头的数字 ⇒ 曲目号（只是第 1 片的占位；标签读取在下一片）
+// 文件名开头的数字 ⇒ 曲目号（仅在没有标签时兜底）
 std::wstring leading_number(const std::wstring& s) {
     std::size_t i = 0;
     while (i < s.size() && s[i] == L' ') { ++i; }
@@ -234,7 +235,7 @@ void set_pressed(HWND h, bool on) {
     InvalidateRect(h, nullptr, TRUE);
 }
 
-// 播放状态 → 两个键的按下样子 + 状态栏（**不假装在放**：引擎未接通时如实说明）
+// 播放状态 → 两个键的按下样子 + 状态栏
 void refresh_transport_ui() {
     const bool playing = g.transport.playing();
     const bool paused = g.transport.paused();
@@ -308,7 +309,7 @@ void rescan_devices() {
         SendMessageW(g.combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(d.label.c_str()));
     }
     if (!g.devices.empty()) { SendMessageW(g.combo, CB_SETCURSEL, 0, 0); }
-    set_status(L"设备 " + std::to_wstring(g.devices.size()) + L" 个 | 播放未接通（第 1 片）");
+    set_status(L"设备 " + std::to_wstring(g.devices.size()) + L" 个 | 就绪");
 }
 
 // ---------- 播放列表 ----------
@@ -317,12 +318,25 @@ void add_track(const std::wstring& path) {
     t.path = path;
     t.playlist_no = std::to_wstring(g.tracks.size() + 1);
     const std::wstring name = stem(path);
-    t.track_no = leading_number(name);
-    t.duration = L"—";
-    t.album = parent_name(path);
-    t.title = name;
-    t.artist = L"—";
     t.is_dsd = ends_with_dsf(path);
+
+    // ★ 先读标签，读不到再回退到文件名/目录名 ★（标签坏了不该让曲目进不了列表）
+    hrp::player::Tags tags;
+    const bool has_tags = hrp::player::read_tags(hrp::core::wide_to_utf8(path.c_str()), &tags);
+
+    t.title = tags.title.empty() ? name : utf8_to_wide(tags.title);
+    t.artist = tags.artist.empty() ? std::wstring(L"—") : utf8_to_wide(tags.artist);
+    t.album = tags.album.empty() ? parent_name(path) : utf8_to_wide(tags.album);
+    t.track_no = tags.track_no.empty() ? leading_number(name) : utf8_to_wide(tags.track_no);
+    if (tags.seconds > 0.0) {
+        const int total = static_cast<int>(tags.seconds + 0.5);
+        wchar_t buf[32] = {};
+        std::swprintf(buf, 32, L"%d:%02d", total / 60, total % 60);
+        t.duration = buf;
+    } else {
+        t.duration = L"—";
+    }
+    (void)has_tags;
     g.tracks.push_back(t);
 }
 
@@ -367,7 +381,7 @@ void update_info_panels() {
         p += L"格式   " + std::wstring(t.is_dsd ? L"DSF（DSD 原样直送）" : L"PCM") + L"\r\n";
         p += L"输出   " + std::wstring(t.is_dsd ? L"ASIO（native DSD）" : L"WASAPI 独占") + L"\r\n";
         p += L"时间   00:00 / —:—\r\n";
-        p += L"状态   未播放（第 1 片：引擎未接通）\r\n";
+        p += L"状态   未播放\r\n";
         p += L"音量   " + (t.is_dsd ? std::wstring(L"—（DSD 不支持软件音量）")
                                     : (num_w(g.gain_db, 1) + L" dB" + (g.gain_db == 0.0 ? L"（旁通）" : L"")));
         SetWindowTextW(g.info_play, p.c_str());
@@ -1102,8 +1116,8 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g.font), TRUE);
             }
 
-            // 第 1 片：播放控制**未接通**（引擎未抽出）。
-            // 但用户要求先看到"按下状态"的交互 ⇒ 按钮可用，状态栏如实写"引擎未接通"。
+            // 播放控制：
+            // 三个键都可用；❚❚/■ 在未播放时由 refresh_transport_ui 置灰。
             for (HWND h : {g.btn_prev, g.btn_next}) { EnableWindow(h, FALSE); }
 
             EnableWindow(g.btn_pause, FALSE);
@@ -1353,12 +1367,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
     RegisterClassW(&wc);
 
     HWND hwnd = CreateWindowExW(0, L"SimplePlayerGui",
-                                L"SimplePlayer（M5 第 1 片：界面骨架；播放未接通）",
+                                L"SimplePlayer（M5）",
                                 WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1180, 720, nullptr, nullptr,
                                 inst, nullptr);
     if (hwnd == nullptr) { return 1; }
 
-    // 命令行上的文件进播放列表（第 1 片只填文件名推出来的字段）
+    // 命令行上的文件进播放列表（标签由 add_track 读）
     if (cmdline != nullptr && cmdline[0] != L'\0') {
         std::wstring all(cmdline);
         std::size_t i = 0;
