@@ -99,6 +99,11 @@ struct Playback {
     std::atomic<std::uint64_t> idle{0};
     std::atomic<std::uint64_t> pos{0};
     std::atomic<unsigned> rate{0};
+    // 源格式 → 实际输出格式（行 2 要显示 "16 / 44.1k -> 16 / 176.4k" 这类）
+    unsigned src_bits = 0;
+    unsigned src_rate = 0;
+    unsigned out_bits = 0;
+    unsigned out_rate = 0;
     double total_seconds = 0.0;      // 曲目总时长（秒；0 = 未知）
     std::atomic<double> pos_seconds{0.0};   // 已播秒数
     // ASIO 模式（设备自己驱动，与 WASAPI 的 tick 驱动并存）
@@ -403,6 +408,20 @@ void update_info_panels() {
         p += L"格式   " + std::wstring(t.is_dsd ? L"DSF（DSD 原样直送）" : L"PCM") + L"\r\n";
         p += L"输出   " + output_mode_text(t.is_dsd) + L"\r\n";
         {
+            // 源 → 现（例如 16 / 44.1k -> 16 / 44.1k）
+            auto fmt = [](unsigned bits, unsigned rate) {
+                wchar_t buf[48] = {};
+                std::swprintf(buf, 48, L"%u / %.1fk", bits, static_cast<double>(rate) / 1000.0);
+                return std::wstring(buf);
+            };
+            if (g.pb) {
+                p += L"采样   " + fmt(g.pb->src_bits, g.pb->src_rate) + L" -> " +
+                     fmt(g.pb->out_bits, g.pb->out_rate) + L"\r\n";
+            } else {
+                p += L"采样   " + fmt(t.is_dsd ? 1u : 16u, 44100u) + L" -> （未播放）\r\n";
+            }
+        }
+        {
             const double cur = g.pb ? g.pb->pos_seconds.load() : 0.0;
             const double tot = g.pb ? g.pb->total_seconds : 0.0;
             p += L"时间   " + mmss(g.pb ? cur : 0.0) + L" / " +
@@ -614,6 +633,10 @@ bool start_track(int index, std::wstring* why) {
             pb->native_dsd = true;
             pb->driver = dev;
             pb->rate.store(dsf->format().dsd_rate);
+            pb->src_bits = 1;
+            pb->src_rate = dsf->format().dsd_rate;
+            pb->out_bits = 1;
+            pb->out_rate = dsf->format().dsd_rate;
             pb->total_seconds = dsf->format().seconds();
             pb->dsf = std::move(dsf);
             g.transport.set_total_frames(pb->dsf->format().sample_count);
@@ -625,6 +648,10 @@ bool start_track(int index, std::wstring* why) {
         pb->use_asio = true;
         pb->driver = dev;
         pb->rate.store(src->rate());
+        pb->src_bits = src->bits();
+        pb->src_rate = src->rate();
+        pb->out_bits = 32;                    // ASIO 路径固定 ASIOSTInt32LSB（实测回读）
+        pb->out_rate = src->rate();
         pb->total_seconds = src->rate() == 0 ? 0.0
                                              : static_cast<double>(src->frame_count()) / static_cast<double>(src->rate());
         // ★ 必须给 Source 设块长并预读 ★
@@ -654,6 +681,13 @@ bool start_track(int index, std::wstring* why) {
         return false;
     }
     pb->rate.store(src->rate());
+    pb->src_bits = src->bits();
+    pb->src_rate = src->rate();
+    {
+        const hrp::io::OutputConfig& neg = pb->sink->output().negotiated();
+        pb->out_bits = neg.bits;
+        pb->out_rate = neg.sample_rate;
+    }
     pb->total_seconds = src->rate() == 0 ? 0.0
                                          : static_cast<double>(src->frame_count()) / static_cast<double>(src->rate());
     // ★ DSD 走 DoP（WASAPI 24 位载体）：暂停/预填必须是**合法 DoP 空帧** ★
@@ -681,10 +715,15 @@ void stop_playback() {
     raw->stop.store(true);
     raw->pause.store(false);
     std::thread([raw, flag]() {
+        // ★ 必须在这个线程里初始化 COM ★
+        //   实测（2026-10-22）：不初始化就释放 IAudioClient，会留下没真正关掉的端点 ——
+        //   表现是"停止一分钟后双击别的曲目 → 端点被别的程序占用"。
+        const HRESULT hr = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         // 只碰 raw 与 flag（捕获的副本）：线程里**不读任何全局**
         if (raw->worker.joinable()) { raw->worker.join(); }
         if (raw->eng) { raw->eng->stop(); }   // ← ≈4 s（驱动边界，见计划 §10.20）
         delete raw;
+        if (SUCCEEDED(hr)) { ::CoUninitialize(); }
         flag->store(true);
     }).detach();
     g.releasing = true;
@@ -775,13 +814,15 @@ VolGeom vol_geom(HWND h) {
     VolGeom geo{};
     const int pad = 10;
     const int title_h = 20;      // "音量"标题
-    const int box_h = 30;        // 数值框
+    const int box_h = 24;        // 数值框（用户口径：不要太大，别挤掉推子）
     const int foot_h = 18;       // 底部提示
     const int gap = 6;
 
     // 数值框：标题之下、推子之上（**不重叠**）
     geo.box.left = rc.left + pad;
     geo.box.right = rc.right - pad;
+    // 数值框**最宽 110 px**：再宽就只是空白，却把推子的高度挤掉
+    if (geo.box.right - geo.box.left > 110) { geo.box.right = geo.box.left + 110; }
     geo.box.top = rc.top + title_h + 2;
     geo.box.bottom = geo.box.top + box_h;
 
@@ -885,9 +926,8 @@ LRESULT CALLBACK vol_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             const bool dim = g.dsd_now;
             const VolGeom vg = vol_geom(h);
 
-            HBRUSH bg = CreateSolidBrush(dim ? RGB(243, 243, 243) : RGB(250, 250, 250));
-            FillRect(dc, &rc, bg);
-            DeleteObject(bg);
+            // ★ 背景跟父窗口一致 ★ 之前写死 250/243，和窗口的 COLOR_WINDOW 不同 ⇒ 一眼看出色差
+            FillRect(dc, &rc, ::GetSysColorBrush(COLOR_WINDOW));
 
             SetBkMode(dc, TRANSPARENT);
             // 标题
@@ -1095,6 +1135,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             // 音量：自绘窗口 + 滚轮
             WNDCLASSW vc{};
+            vc.style = CS_DBLCLKS;      // ★ 没有它系统根本不发 WM_LBUTTONDBLCLK ⇒ 双击回零永远不触发
             vc.lpfnWndProc = vol_proc;
             vc.hInstance = GetModuleHandleW(nullptr);
             vc.lpszClassName = L"SpVolumeBox";
@@ -1215,17 +1256,23 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (!g.pb) { KillTimer(hwnd, 1); return 0; }
             if (g.pb->done.load()) {
-                // ★ 先把 ASIO 的结果/错误记下来再收尾 ★ 否则被"停止"覆盖，什么都看不到
+                // ★ 先把结果/错误记下来再收尾 ★ 否则被后续状态覆盖，什么都看不到
                 std::wstring last;
                 {
                     std::lock_guard<std::mutex> lk(g.pb->info_mu);
                     last = g.pb->info;
                 }
                 KillTimer(hwnd, 1);
+                // ★ 曲终自动前进到下一曲 ★（用户口径）：先排队，释放完成后由释放分支起播
+                const int n = static_cast<int>(g.tracks.size());
+                if (n > 0) {
+                    const int idx = (g.sel < 0) ? 0 : (g.sel + 1) % n;
+                    g.pending_index = idx;
+                }
                 stop_playback();
                 SetTimer(hwnd, 1, 250, nullptr);
-                set_status(last.empty() ? std::wstring(L"曲终（设备释放中）")
-                                        : (L"曲终：" + last));
+                set_status(last.empty() ? std::wstring(L"曲终：正在切到下一曲…")
+                                        : (L"曲终：" + last + L"｜正在切到下一曲…"));
                 return 0;
             }
             if (g.pb->native_dsd) {
