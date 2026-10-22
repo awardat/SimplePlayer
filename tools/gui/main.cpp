@@ -39,6 +39,7 @@
 #include <hrp/asio_info.hpp>
 #include <hrp/asio_pcm.hpp>
 #include <hrp/gain_stage.hpp>
+#include <hrp/dsf_reader.hpp>
 #include <hrp/engine.hpp>
 #include <hrp/playlist_scan.hpp>
 #include <hrp/player_source.hpp>
@@ -101,6 +102,9 @@ struct Playback {
     bool use_asio = false;
     std::string driver;
     hrp::dsp::GainStage gain;
+    // native DSD（ASIO 类型 33）：字节流，不是 double 样值
+    std::unique_ptr<hrp::io::DsfReader> dsf;
+    bool native_dsd = false;
     std::mutex info_mu;
     std::wstring info;                 // 最近一次自报/错误（供状态栏显示）
 
@@ -165,6 +169,8 @@ struct Playback;
 bool start_track(int index, std::wstring* why);
 void stop_playback();
 void worker_loop(Playback* p);
+void worker_asio(Playback* p);
+void worker_dsd_native(Playback* p);
 
 // ---------- 小工具 ----------
 std::wstring num_w(double v, int decimals) {
@@ -466,6 +472,67 @@ void worker_asio(Playback* p) {
     p->done.store(true);
 }
 
+// native DSD（ASIO）：设备自驱，pull 交的是**每通道字节**（LSB-first ⇒ 按类型 33 反转成 MSB-first）。
+//   口径来自真机实测：driver 在 DSD 模式下 1 样本 = 1 DSD 位，载体率 176400 ⇒ 每秒每通道 352800 字节。
+void worker_dsd_native(Playback* p) {
+    const unsigned ch = p->dsf->format().channels;
+    const std::size_t kRaw = static_cast<std::size_t>(ch) * 65536;
+    std::vector<std::uint8_t> raw(kRaw, 0);
+
+    hrp::io::asio::DsdNativeOptions opt;
+    opt.driver = p->driver;
+    opt.rate = 176400.0;
+    opt.channels = static_cast<long>(ch);
+    opt.max_frames = p->dsf->format().sample_count / 8;   // 每通道字节数上限（1 字节 = 8 位）
+    opt.pull = [p, ch, &raw](std::uint8_t* const* dst, std::size_t frames) -> std::size_t {
+        if (p->stop.load()) { return 0; }
+        if (p->pause.load()) {
+            // 暂停（语义 A）：吐**DSD 静音**（0x69），不推进源。0xAA 会响，这是实测结论。
+            for (unsigned c = 0; c < ch; ++c) { std::memset(dst[c], 0x69, frames); }
+            return frames;
+        }
+        if (raw.size() < static_cast<std::size_t>(ch) * frames) {
+            raw.assign(static_cast<std::size_t>(ch) * frames, 0);
+        }
+        const std::size_t got = p->dsf->read(raw.data(), frames);
+        if (got == 0) { return 0; }
+        for (unsigned c = 0; c < ch; ++c) {
+            std::memcpy(dst[c], raw.data() + static_cast<std::size_t>(c) * frames, got);
+            hrp::io::dsf_reverse_bits(dst[c], got);   // LSB-first → MSB-first（类型 33）
+        }
+        p->written += got;
+        return got;
+    };
+    opt.on_step = [p](const std::string& s) {
+        std::lock_guard<std::mutex> lk(p->info_mu);
+        p->info = L"ASIO native DSD [步骤] " + utf8_to_wide(s);
+    };
+    opt.should_stop = [p]() { return p->stop.load(); };
+    // 收尾目标：默认端点的混音率（实测值，不是猜的）
+    std::string eerr;
+    const std::vector<hrp::io::AudioEndpointInfo> eps = hrp::io::enumerate_endpoints(&eerr);
+    for (const hrp::io::AudioEndpointInfo& e : eps) {
+        if (e.is_default && e.mix_rate != 0) {
+            opt.restore_rate = static_cast<double>(e.mix_rate);
+            break;
+        }
+    }
+
+    const hrp::io::asio::DsdNativeResult r = hrp::io::asio::play_dsd_native(opt);
+    std::wstring msg = L"DSD native";
+    if (!r.ok) {
+        msg += L" 失败：" + utf8_to_wide(r.error);
+    } else {
+        msg += L" 结束：驱动 " + utf8_to_wide(r.driver_name) + L"｜DSD 率 " + num_w(r.actual_rate, 0);
+        if (!r.note.empty()) { msg += L"｜" + utf8_to_wide(r.note); }
+    }
+    {
+        std::lock_guard<std::mutex> lk(p->info_mu);
+        p->info = msg;
+    }
+    p->done.store(true);
+}
+
 bool start_track(int index, std::wstring* why) {
     if (index < 0 || index >= static_cast<int>(g.tracks.size())) {
         *why = L"没有选中的曲目";
@@ -489,9 +556,23 @@ bool start_track(int index, std::wstring* why) {
 
     // ★ ASIO：设备自己驱动（play_pcm 的 fill 回调）★
     if (use_asio) {
+        // ★ DSD + ASIO ⇒ native DSD（类型 33，字节流）★
         if (src->is_dsd()) {
-            *why = L"ASIO 下播放 DSD 需要 native DSD 路径（尚未接到 GUI）；DoP 请选 WASAPI 端点";
-            return false;
+            auto dsf = std::make_unique<hrp::io::DsfReader>();
+            if (!dsf->open(hrp::core::wide_to_utf8(tr.path.c_str()), &err)) {
+                *why = L"DSF 打开失败：" + utf8_to_wide(err);
+                return false;
+            }
+            auto pb = std::make_unique<Playback>();
+            pb->use_asio = true;
+            pb->native_dsd = true;
+            pb->driver = dev;
+            pb->rate.store(dsf->format().dsd_rate);
+            pb->dsf = std::move(dsf);
+            g.transport.set_total_frames(pb->dsf->format().sample_count);
+            pb->worker = std::thread(worker_dsd_native, pb.get());
+            g.pb = std::move(pb);
+            return true;
         }
         auto pb = std::make_unique<Playback>();
         pb->use_asio = true;
@@ -1076,6 +1157,25 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SetTimer(hwnd, 1, 250, nullptr);
                 set_status(last.empty() ? std::wstring(L"曲终（设备释放中）")
                                         : (L"曲终：" + last));
+                return 0;
+            }
+            if (g.pb->native_dsd) {
+                std::wstring extra;
+                {
+                    std::lock_guard<std::mutex> lk(g.pb->info_mu);
+                    extra = g.pb->info;
+                }
+                const std::uint64_t bytes = g.pb->written.load();
+                // 每通道字节 / (DSD 位率 / 8) = 秒
+                const double secs = g.pb->rate.load() == 0
+                                        ? 0.0
+                                        : static_cast<double>(bytes) / (static_cast<double>(g.pb->rate.load()) / 8.0);
+                std::wstring s = L"DSD native 播放中｜已送出 " + std::to_wstring(bytes) + L" 字节/通道（" +
+                                 num_w(secs, 1) + L" 秒）";
+                if (g.pb->pause.load()) { s += L"（已暂停：吐 0x69 静音）"; }
+                if (!extra.empty()) { s += L"｜" + extra; }
+                set_status(s);
+                update_info_panels();
                 return 0;
             }
             if (g.pb->use_asio) {
