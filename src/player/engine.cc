@@ -31,6 +31,28 @@ bool Engine::prepare(std::size_t block_frames, std::string* error) {
     return true;
 }
 
+bool Engine::prepare_reuse(std::string* error) {
+    if (src_.channels() == 0) {
+        if (error != nullptr) { *error = "源没有打开（channels == 0）"; }
+        return false;
+    }
+    if (!sink_.is_reusable_for(src_.channels(), src_.rate())) {
+        if (error != nullptr) { *error = "设备格式与源不匹配，不能复用（需要重新协商）"; }
+        return false;
+    }
+    const std::size_t preferred = sink_.preferred_block();
+    block_ = (preferred > 0) ? preferred : (block_ > 0 ? block_ : 1024);
+    buf_ = hrp::dsp::ChannelBuffer(src_.channels(), block_);
+    src_.set_block_frames(block_);
+    src_.prefetch();
+    // 位置/统计从零起算（新曲目）
+    transport_ = Transport();
+    open_ = true;
+    transport_.set_loaded(true);
+    transport_.set_total_frames(static_cast<std::uint64_t>(src_.frame_count()));
+    return true;
+}
+
 bool Engine::play(std::string* error) {
     if (!open_) {
         if (error != nullptr) { *error = "还没 prepare"; }

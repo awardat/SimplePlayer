@@ -40,6 +40,11 @@ class Engine {
     bool prepare(std::size_t block_frames, std::string* error);
 
     // 播放控制（转发给 Transport，但**额外**要求已 prepare）
+    // ★ 复用**已经打开**的设备 ★（曲目之间无缝切换用：不 close、不重新协商）
+    //   调用方保证：同一个 Sink 已经 open 且格式未变（率/通道相同）。
+    //   与 prepare() 的区别只有一条：**不调用 sink_.open()** —— 那正是 4 秒释放的来源。
+    bool prepare_reuse(std::string* error);
+
     bool play(std::string* error);
     bool pause(std::string* error);
     void stop() noexcept;

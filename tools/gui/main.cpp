@@ -62,6 +62,7 @@ constexpr int ID_BTN_NEXT = 1005;
 constexpr int ID_BTN_RESCAN = 1006;
 constexpr int ID_COMBO_SRC = 1012;
 constexpr int ID_BTN_PAUSE = 1013;
+constexpr int ID_COMBO_BITS = 1014;
 constexpr int ID_VOL = 1007;
 constexpr int ID_LIST = 1008;
 constexpr int ID_INFO_TRACK = 1009;
@@ -131,6 +132,8 @@ struct App {
     HWND btn_pause = nullptr;
     HWND btn_next = nullptr;
     HWND btn_rescan = nullptr;
+    HWND bits = nullptr;
+    HWND label_bits = nullptr;
     HWND src = nullptr;
     HWND label_src = nullptr;
     HWND vol = nullptr;
@@ -149,7 +152,8 @@ struct App {
     std::vector<Track> tracks;
     int sel = -1;            // 当前选中行
     double gain_db = 0.0;    // 界面音量（-60…+6 dB）
-    int src_tier = 0;        // 0=off 1=2x 2=4x 3=8x 4=16x 5=auto（**只存选择**；真正升频在引擎里做）
+    int src_tier = 0;
+    int bits_mode = 0;          // 0=auto(32→24→16) / 16 / 24 / 32        // 0=off 1=2x 2=4x 3=8x 4=16x 5=auto（**只存选择**；真正升频在引擎里做）
     bool dsd_now = false;    // 当前曲目是 DSD ⇒ 音量变灰
     // 播放状态：**交给 hrp::player::Transport**（语义只有一份，GUI 不自己实现）
     //   Playing ⇒ ▶ 显示按下；Paused ⇒ ▶ 与 ❚❚ **都**显示按下；从 Paused 按 ▶ 或 ❚❚ 都恢复。
@@ -416,7 +420,9 @@ void update_info_panels() {
             };
             if (g.pb) {
                 p += L"采样   " + fmt(g.pb->src_bits, g.pb->src_rate) + L" -> " +
-                     fmt(g.pb->out_bits, g.pb->out_rate) + L"\r\n";
+                     fmt(g.pb->out_bits, g.pb->out_rate) +
+                     (g.bits_mode == 0 ? L"（auto）" : (L"（指定 " + std::to_wstring(g.bits_mode) + L" 位）")) +
+                     L"\r\n";
             } else {
                 p += L"采样   " + fmt(t.is_dsd ? 1u : 16u, 44100u) + L" -> （未播放）\r\n";
             }
@@ -598,6 +604,58 @@ void worker_dsd_native(Playback* p) {
     p->done.store(true);
 }
 
+// ★ 无间隙切曲（不释放设备）★
+//   条件：当前 WASAPI、未在释放中、新曲目格式与已开设备一致（率/通道）。
+//   做法：停 worker → 换 Source → prepare_reuse（**不 open**）→ 重新起 worker。
+//   这样避开 4 秒释放，古典多轨可以连着放。
+bool switch_track_inplace(int index, std::wstring* why) {
+    if (!g.pb || g.pb->use_asio || g.releasing) { return false; }
+    if (index < 0 || index >= static_cast<int>(g.tracks.size())) { return false; }
+    const Track& tr = g.tracks[static_cast<std::size_t>(index)];
+    if (tr.is_dsd) { return false; }                    // DSD 走 DoP/native，格式不同步，交给释放路径
+
+    std::string err;
+    auto src = std::make_unique<hrp::player::Source>();
+    if (!src->open(hrp::core::wide_to_utf8(tr.path.c_str()), &err)) {
+        *why = L"打不开：" + utf8_to_wide(err);
+        return false;
+    }
+    // 停当前 worker（不等设备释放）
+    g.pb->stop.store(true);
+    if (g.pb->worker.joinable()) { g.pb->worker.join(); }
+    g.pb->stop.store(false);
+    g.pb->pause.store(false);
+
+    if (!g.pb->sink->is_reusable_for(src->channels(), src->rate())) {
+        return false;                                   // 格式不同：让调用方走释放路径
+    }
+    auto eng = std::make_unique<hrp::player::Engine>(*src, *g.pb->sink);
+    if (!eng->prepare_reuse(&err)) {
+        *why = L"复用设备失败：" + utf8_to_wide(err);
+        return false;
+    }
+    eng->set_gain(g.gain_db);
+    if (!eng->play(&err)) {
+        *why = L"无法播放：" + utf8_to_wide(err);
+        return false;
+    }
+    g.pb->src = std::move(src);
+    g.pb->eng = std::move(eng);
+    g.pb->written.store(0);
+    g.pb->idle.store(0);
+    g.pb->pos.store(0);
+    g.pb->pos_seconds.store(0.0);
+    g.pb->done.store(false);
+    g.pb->src_bits = g.pb->src->bits();
+    g.pb->src_rate = g.pb->src->rate();
+    g.pb->total_seconds = g.pb->src->rate() == 0
+                              ? 0.0
+                              : static_cast<double>(g.pb->src->frame_count()) / static_cast<double>(g.pb->src->rate());
+    g.pb->worker = std::thread(worker_loop, g.pb.get());
+    g.transport = g.pb->eng->transport();
+    return true;
+}
+
 bool start_track(int index, std::wstring* why) {
     if (index < 0 || index >= static_cast<int>(g.tracks.size())) {
         *why = L"没有选中的曲目";
@@ -669,7 +727,7 @@ bool start_track(int index, std::wstring* why) {
     }
 
     auto pb = std::make_unique<Playback>();
-    pb->sink = std::make_unique<hrp::player::WasapiSink>(dev, 100, src->bits());
+    pb->sink = std::make_unique<hrp::player::WasapiSink>(dev, 100, static_cast<unsigned>(g.bits_mode), src->bits());
     pb->eng = std::make_unique<hrp::player::Engine>(*src, *pb->sink);
     if (!pb->eng->prepare(0, &err)) {
         *why = L"设备准备失败：" + utf8_to_wide(err);
@@ -752,6 +810,7 @@ void state_save() {
     }
     s.gain_db = g.gain_db;
     s.src_tier = g.src_tier;
+    s.bits_mode = g.bits_mode;
     s.last_index = g.sel;
     if (g.sel >= 0 && g.sel < static_cast<int>(g.tracks.size())) {
         s.last_path = hrp::core::wide_to_utf8(g.tracks[static_cast<std::size_t>(g.sel)].path.c_str());
@@ -781,8 +840,13 @@ void state_load() {
     // 音量 / SRC
     g.gain_db = s.gain_db;
     g.src_tier = s.src_tier;
+    g.bits_mode = s.bits_mode;
     if (s.src_tier >= 0 && s.src_tier < 6) {
         SendMessageW(g.src, CB_SETCURSEL, static_cast<WPARAM>(s.src_tier), 0);
+    }
+    {
+        const int k = (s.bits_mode == 16) ? 1 : (s.bits_mode == 24) ? 2 : (s.bits_mode == 32) ? 3 : 0;
+        if (g.bits != nullptr) { SendMessageW(g.bits, CB_SETCURSEL, static_cast<WPARAM>(k), 0); }
     }
     // 最后曲目（选中；**不恢复暂停/播放**）
     if (s.last_index >= 0 && s.last_index < static_cast<int>(g.tracks.size())) {
@@ -1042,13 +1106,21 @@ void layout(HWND hwnd) {
     const int src_label_w = 36;
     MoveWindow(g.label_src, W - m - src_w - src_label_w - 4, m + 6, src_label_w, 20, TRUE);
     MoveWindow(g.src, W - m - src_w, m, src_w, 200, TRUE);
+    // 位深下拉（紧靠 SRC 左侧；用户口径：和 SRC 排在一起）
+    const int bits_w = 76;
+    const int bits_label_w = 38;
+    const int bits_x = W - m - src_w - src_label_w - 4 - 8 - bits_w;
+    MoveWindow(g.label_bits, bits_x - bits_label_w - 2, m + 6, bits_label_w, 20, TRUE);
+    MoveWindow(g.bits, bits_x, m, bits_w, 200, TRUE);
+    // 刷新按钮再往左让位
+
     // 刷新按钮（在 SRC 左边）
-    MoveWindow(g.btn_rescan, W - m - src_w - src_label_w - 4 - 8 - 58, m, 58, row1_h, TRUE);
+    MoveWindow(g.btn_rescan, bits_x - bits_label_w - 2 - 8 - 58, m, 58, row1_h, TRUE);
     // "Output:" 标签 + 设备下拉（吃掉中间的全部宽度）
     const int label_w = 52;
     MoveWindow(g.label_out, x + 4, m + 6, label_w, 20, TRUE);
     x += label_w + 6;
-    const int combo_right = W - m - src_w - src_label_w - 4 - 8 - 58 - 8;
+    const int combo_right = bits_x - bits_label_w - 2 - 8 - 58 - 8;
     const int combo_w = combo_right - x;
     MoveWindow(g.combo, x, m, combo_w > 120 ? combo_w : 120, 220, TRUE);
 
@@ -1165,6 +1237,16 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                          hwnd, nullptr, nullptr, nullptr);
             g.label_src = CreateWindowW(L"STATIC", L"SRC:", WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 10, 10,
                                          hwnd, nullptr, nullptr, nullptr);
+            g.bits = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0,
+                                   10, 200, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_COMBO_BITS)),
+                                   nullptr, nullptr);
+            {
+                const wchar_t* modes[4] = {L"auto", L"16", L"24", L"32"};
+                for (const wchar_t* m : modes) { SendMessageW(g.bits, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(m)); }
+                SendMessageW(g.bits, CB_SETCURSEL, 0, 0);
+            }
+            g.label_bits = CreateWindowW(L"STATIC", L"位深:", WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 10, 10,
+                                          hwnd, nullptr, nullptr, nullptr);
             g.src = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0,
                                   10, 200, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_COMBO_SRC)),
                                   nullptr, nullptr);
@@ -1184,13 +1266,13 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.status_vol = CreateWindowW(L"STATIC", L"0.0 dB 旁通", WS_CHILD | WS_VISIBLE | SS_RIGHT, 0, 0, 10, 10,
                                           hwnd, nullptr, nullptr, nullptr);
 
-            for (HWND h : {g.label_out, g.label_src, g.label_play, g.status, g.status_vol}) {
+            for (HWND h : {g.label_out, g.label_src, g.label_bits, g.label_play, g.status, g.status_vol}) {
                 SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g.font), TRUE);
             }
             for (HWND h : {g.info_track, g.info_play}) {
                 SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g.font_big), TRUE);
             }
-            for (HWND h : {g.btn_prev, g.btn_play, g.btn_pause, g.btn_stop, g.btn_next, g.btn_rescan, g.combo, g.src}) {
+            for (HWND h : {g.btn_prev, g.btn_play, g.btn_pause, g.btn_stop, g.btn_next, g.btn_rescan, g.combo, g.src, g.bits}) {
                 SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g.font), TRUE);
             }
 
@@ -1267,6 +1349,15 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 const int n = static_cast<int>(g.tracks.size());
                 if (n > 0) {
                     const int idx = (g.sel < 0) ? 0 : (g.sel + 1) % n;
+                    std::wstring w2;
+                    if (switch_track_inplace(idx, &w2)) {
+                        g.sel = idx;
+                        ListView_SetItemState(g.list, idx, LVIS_SELECTED | LVIS_FOCUSED,
+                                              LVIS_SELECTED | LVIS_FOCUSED);
+                        update_info_panels();
+                        refresh_transport_ui();
+                        return 0;
+                    }
                     g.pending_index = idx;
                 }
                 stop_playback();
@@ -1377,8 +1468,17 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 int idx = (g.sel < 0) ? 0 : g.sel;
                 idx = (id == ID_BTN_NEXT) ? (idx + 1) % n : (idx - 1 + n) % n;
                 if (g.pb) {
-                    // ★ 切曲要**先释放**设备（WASAPI 释放 ≈4 s）★
-                    //   所以排队：释放完成后由定时器起播。直接 stop→start 会撞上"设备仍在释放"。
+                    // ★ 先试**无间隙切曲**（不释放设备）★ 能复用就立刻起播，古典多轨可连放
+                    std::wstring w2;
+                    if (switch_track_inplace(idx, &w2)) {
+                        g.sel = idx;
+                        ListView_SetItemState(g.list, idx, LVIS_SELECTED | LVIS_FOCUSED,
+                                              LVIS_SELECTED | LVIS_FOCUSED);
+                        update_info_panels();
+                        refresh_transport_ui();
+                        return 0;
+                    }
+                    // 不能复用（格式变了/DSD/ASIO）⇒ 老路：释放后排队起播
                     stop_playback();
                     g.pending_index = idx;
                     set_status(L"切曲：正在释放设备（约 4 秒）…");
@@ -1404,6 +1504,14 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     else { SetTimer(hwnd, 1, 250, nullptr); }   // 倒计时刷新
                     refresh_transport_ui();
                 }
+                return 0;
+            }
+            if (id == ID_COMBO_BITS && HIWORD(wp) == CBN_SELCHANGE) {
+                const int k = static_cast<int>(SendMessageW(g.bits, CB_GETCURSEL, 0, 0));
+                g.bits_mode = (k == 1) ? 16 : (k == 2) ? 24 : (k == 3) ? 32 : 0;
+                set_status(g.bits_mode == 0 ? L"位深：auto（从上往下请求 32→24→16）"
+                                            : (L"位深：" + std::to_wstring(g.bits_mode) +
+                                               L" 位（设备不接受就明确失败，不静默降级）"));
                 return 0;
             }
             if (id == ID_COMBO_SRC && HIWORD(wp) == CBN_SELCHANGE) {

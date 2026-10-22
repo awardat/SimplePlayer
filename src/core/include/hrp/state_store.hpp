@@ -31,6 +31,7 @@ struct UiState {
     std::string device_id;
     double gain_db = 0.0;
     int src_tier = 0;
+    int bits_mode = 0;      // 0=auto(32→24→16)；16/24/32=指定
     int last_index = -1;              // -1 = 没有
     std::string last_path;
     std::vector<std::string> tracks;   // 播放列表（顺序即列表顺序）
@@ -75,6 +76,7 @@ inline double to_double(const std::string& s, double fallback) {
     out += '\n';
     out += "gain_db=" + state_detail::fmt_double(s.gain_db) + "\n";
     out += "src_tier=" + std::to_string(s.src_tier) + "\n";
+    out += "bits_mode=" + std::to_string(s.bits_mode) + "\n";
     out += "last_index=" + std::to_string(s.last_index) + "\n";
     out += "last_path=" + s.last_path + "\n";
     for (const std::string& t : s.tracks) {
@@ -111,6 +113,8 @@ inline double to_double(const std::string& s, double fallback) {
             s.gain_db = state_detail::to_double(val, 0.0);
         } else if (key == "src_tier") {
             s.src_tier = state_detail::to_int(val, 0);
+        } else if (key == "bits_mode") {
+            s.bits_mode = state_detail::to_int(val, 0);
         } else if (key == "last_index") {
             s.last_index = state_detail::to_int(val, -1);
         } else if (key == "last_path") {

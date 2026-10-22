@@ -61,6 +61,13 @@ class Sink {
     //   返回 0 = 没有偏好（Engine 用调用方给的块长）。
     [[nodiscard]] virtual std::size_t preferred_block() const { return 0; }
 
+    // 这个 Sink 能否直接复用于 (channels, rate)？—— 不能就得重新协商（那要释放设备）。
+    [[nodiscard]] virtual bool is_reusable_for(unsigned channels, unsigned rate) const {
+        (void)channels;
+        (void)rate;
+        return false;
+    }
+
     // 写一段空闲帧（语义见文件头）
     virtual bool write_idle(std::size_t frames, std::string* error) {
         (void)frames;

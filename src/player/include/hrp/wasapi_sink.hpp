@@ -25,9 +25,10 @@ class WasapiSink : public Sink {
   public:
     // `src_bits` 是**源的位深**：它只是协商的**首选**，实际容器/有效位由 choose_output_format 决定
     // （并会通过 `note()` 如实自报降级原因）。
+    // `bits_mode`：0 = auto（**从上往下**请求 32→24→16）；16/24/32 = 只认那一个
     explicit WasapiSink(std::string device_id = std::string(), unsigned buffer_ms = 500,
-                        unsigned src_bits = 24)
-        : device_id_(std::move(device_id)), buffer_ms_(buffer_ms), src_bits_(src_bits) {}
+                        unsigned bits_mode = 0, unsigned src_bits = 24)   // 默认 auto（32→24→16）
+        : device_id_(std::move(device_id)), buffer_ms_(buffer_ms), bits_mode_(bits_mode), src_bits_(src_bits) {}
 
     // 设备打开 + 协商（`channels`/`rate` 来自源）
     bool open(unsigned channels, unsigned rate, std::string* error) override {
@@ -40,16 +41,54 @@ class WasapiSink : public Sink {
         //   直接传"源位深"会在 96k/24 这种端点上被拒（0x88890008），而该端点其实接受
         //   96k/16、96k/32、96k/32(v24)。CLI 一直用的是 choose_output_format，GUI 这条新路径
         //   漏了它 —— 现象就是"设备拒绝该独占格式"。降级只改容器/有效位，**不改率、不改通道**。
-        cfg.bits = src_bits_;
-        const hrp::io::ChosenOutput chosen = hrp::io::choose_output_format(cfg);
-        if (!chosen.ok) {
+        // ★ 位深策略（用户口径）★
+        //   auto：**从上往下**请求 32 → 24 → 16，第一个被接受的赢；
+        //   显式 16/24/32：**只认那一个**，设备不接受就明确失败（不静默降级 —— 不变量 2）。
+        const unsigned ladder_auto[3] = {32, 24, 16};
+        bool opened = false;
+        std::string last_err;
+        if (bits_mode_ == 0) {
+            for (const unsigned want_bits : ladder_auto) {
+                cfg.bits = want_bits;
+                cfg.valid_bits = (want_bits == 32) ? 24u : 0u;   // 32 位优先"容器 32 + 24 有效"
+                const hrp::io::ChosenOutput ch = hrp::io::choose_output_format(cfg);
+                if (!ch.ok) { last_err = ch.error; continue; }
+                if (!out_.open(ch.config, error)) { last_err = (error != nullptr) ? *error : "open 失败"; continue; }
+                cfg = ch.config;
+                note_ = ch.note;
+                opened = true;
+                break;
+            }
+        } else {
+            cfg.bits = bits_mode_;
+            cfg.valid_bits = 0;
+            const hrp::io::ChosenOutput ch = hrp::io::choose_output_format(cfg);
+            if (!ch.ok) {
+                if (error != nullptr) {
+                    *error = "该端点在独占模式下不接受 " + std::to_string(bits_mode_) +
+                             " 位容器（" + ch.error + "）；请改选 auto 或用 --list 查支持的格式";
+                }
+                return false;
+            }
+            // 显式档**不允许降级**：协商结果必须就是我们要求的位深
+            if (ch.config.bits != bits_mode_) {
+                if (error != nullptr) {
+                    *error = "设备只接受 " + std::to_string(ch.config.bits) + " 位容器，而选的是 " +
+                             std::to_string(bits_mode_) + " 位 ⇒ 明确失败（不静默降级）";
+                }
+                return false;
+            }
+            cfg = ch.config;
+            note_ = ch.note;
+            if (!out_.open(cfg, error)) { return false; }
+            opened = true;
+        }
+        if (!opened) {
             if (error != nullptr) {
-                *error = "该端点在独占模式下不接受任何候选格式（" + chosen.error + "）；用 --list 查支持的格式";
+                *error = "该端点在独占模式下不接受 32/24/16 任何容器（" + last_err + "）；用 --list 查支持的格式";
             }
             return false;
         }
-        cfg = chosen.config;
-        note_ = chosen.note;
         if (!out_.open(cfg, error)) { return false; }
         // ★ 预填 **然后必须 start()** ★
         //   只 prefill 不 start 的后果（2026-10-21 实测）：设备不消费，但 `GetBuffer` 照样
@@ -93,6 +132,12 @@ class WasapiSink : public Sink {
 
     void set_cancel(const std::atomic<bool>* cancel) override { cancel_ = cancel; }
 
+    [[nodiscard]] bool is_reusable_for(unsigned channels, unsigned rate) const override {
+        if (!out_.is_open()) { return false; }
+        const hrp::io::OutputConfig& neg = out_.negotiated();
+        return neg.channels == channels && neg.sample_rate == rate;
+    }
+
     // ★ DoP 的空闲帧不能是裸 0 ★
     //   DoP 的字是"标记 + 16 位 DSD 载荷"，写裸 0 会让标记相位断掉（规范：缺 1 个标记就掉回 PCM）。
     //   把源提供的合法空帧（载荷 0x6969、标记接续）接给 WasapiOutput 的预填/排空/暂停路径。
@@ -121,6 +166,7 @@ class WasapiSink : public Sink {
     hrp::io::WasapiOutput out_;
     std::string device_id_;
     unsigned buffer_ms_ = 500;
+    unsigned bits_mode_ = 0;   // 0=auto(32→24→16)；16/24/32=只认那一个
     unsigned src_bits_ = 24;
     std::string note_;
     const std::atomic<bool>* cancel_ = nullptr;
