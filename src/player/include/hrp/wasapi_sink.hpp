@@ -93,6 +93,11 @@ class WasapiSink : public Sink {
 
     void set_cancel(const std::atomic<bool>* cancel) override { cancel_ = cancel; }
 
+    // ★ DoP 的空闲帧不能是裸 0 ★
+    //   DoP 的字是"标记 + 16 位 DSD 载荷"，写裸 0 会让标记相位断掉（规范：缺 1 个标记就掉回 PCM）。
+    //   把源提供的合法空帧（载荷 0x6969、标记接续）接给 WasapiOutput 的预填/排空/暂停路径。
+    void set_idle(hrp::io::WasapiOutput::IdleFn fn) { out_.set_idle(std::move(fn)); }
+
     // 等设备周期事件（**可取消**）：等到 = 可以写；取消/超时 = 这一轮别写
     [[nodiscard]] bool wait_ready(unsigned timeout_ms) override {
         if (!out_.is_open()) { return false; }

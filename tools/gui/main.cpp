@@ -397,10 +397,6 @@ bool start_track(int index, std::wstring* why) {
         return false;
     }
     const Track& tr = g.tracks[static_cast<std::size_t>(index)];
-    if (tr.is_dsd) {
-        *why = L"DSD 需要 ASIO 分支（尚未接到 GUI）";
-        return false;
-    }
     std::string err;
     auto src = std::make_unique<hrp::player::Source>();
     if (!src->open(hrp::core::wide_to_utf8(tr.path.c_str()), &err)) {
@@ -430,6 +426,14 @@ bool start_track(int index, std::wstring* why) {
         return false;
     }
     pb->rate.store(src->rate());
+    // ★ DSD 走 DoP（WASAPI 24 位载体）：暂停/预填必须是**合法 DoP 空帧** ★
+    //   捕获裸指针是安全的：两者同属一个 Playback，且 sink 先于 src 析构（见结构体声明顺序）。
+    if (src->is_dsd()) {
+        hrp::player::Source* raw_src = src.get();
+        pb->sink->set_idle([raw_src](hrp::dsp::ChannelBuffer& buf, std::size_t n) {
+            return raw_src->idle_frames(buf, n);
+        });
+    }
     pb->src = std::move(src);
     pb->sink->set_cancel(&pb->stop);          // 取消标志指向**这个对象**的成员
     pb->worker = std::thread(worker_loop, pb.get());
