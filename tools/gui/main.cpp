@@ -798,7 +798,7 @@ std::string state_path() {
     std::wstring p(buf, n);
     const std::size_t slash = p.find_last_of(L'\\');
     if (slash != std::wstring::npos) { p = p.substr(0, slash + 1); }
-    return hrp::core::wide_to_utf8((p + L"sp-gui-state.txt").c_str());
+    return hrp::core::wide_to_utf8((p + L"sp-gui.cfg").c_str());
 }
 
 void state_save() {
@@ -822,7 +822,14 @@ void state_save() {
 
 void state_load() {
     std::ifstream in(state_path(), std::ios::binary);
-    if (!in) { return; }
+    if (!in) {
+        // 兼容旧名（升级用户）——读得到就照常恢复，下次保存自然写成 .cfg
+        std::string old_path = state_path();
+        const std::size_t dot = old_path.find_last_of('.');
+        if (dot != std::string::npos) { old_path = old_path.substr(0, dot) + "-state.txt"; }
+        in.open(old_path, std::ios::binary);
+        if (!in) { return; }
+    }
     std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     const hrp::player::UiState s = hrp::player::state_parse(text);
     // 播放列表
@@ -876,38 +883,40 @@ VolGeom vol_geom(HWND h) {
     RECT rc{};
     GetClientRect(h, &rc);
     VolGeom geo{};
-    const int pad = 10;
-    const int title_h = 20;      // "音量"标题
-    const int box_h = 24;        // 数值框（用户口径：不要太大，别挤掉推子）
-    const int foot_h = 18;       // 底部提示
-    const int gap = 6;
+    const int pad = 8;
+    const int title_h = 16;      // "音量"标题
+    const int foot_h = 14;       // 底部提示（滚轮 ±0.5 dB）
 
-    // 数值框：标题之下、推子之上（**不重叠**）
-    geo.box.left = rc.left + pad;
-    geo.box.right = rc.right - pad;
-    // 数值框**最宽 110 px**：再宽就只是空白，却把推子的高度挤掉
-    if (geo.box.right - geo.box.left > 110) { geo.box.right = geo.box.left + 110; }
-    geo.box.top = rc.top + title_h + 2;
-    geo.box.bottom = geo.box.top + box_h;
-
-    // 推子：数值框之下、底部提示之上；空间不足时优先保住推子
+    // ★ 布局：左列 = 推子（**占满**标题与底注之间的全部高度），右侧 = 数值框 ★
+    //   之前把数值框放在推子**上方**，纵向空间被它吃掉一大截 ⇒ 推子只剩一小段。
+    //   现在数值框挪到右侧，推子拿到整列高度。
     geo.fader.left = rc.left + pad;
-    geo.fader.right = geo.fader.left + 40;
-    geo.fader.top = geo.box.bottom + gap;
-    geo.fader.bottom = rc.bottom - foot_h - pad + 4;
+    geo.fader.right = geo.fader.left + 44;
+    geo.fader.top = rc.top + title_h + 2;
+    geo.fader.bottom = rc.bottom - foot_h - pad;
     if (geo.fader.bottom - geo.fader.top < 40) { geo.fader.bottom = geo.fader.top + 40; }
 
     const int cx = (geo.fader.left + geo.fader.right) / 2;
     geo.groove.left = cx - 5;
     geo.groove.right = cx + 5;
-    geo.groove.top = geo.fader.top + 8;
-    geo.groove.bottom = geo.fader.bottom - 8;
+    geo.groove.top = geo.fader.top + 6;
+    geo.groove.bottom = geo.fader.bottom - 6;
     if (geo.groove.bottom <= geo.groove.top) { geo.groove.bottom = geo.groove.top + 1; }
+
     geo.scale.left = geo.fader.right + 2;
-    geo.scale.right = geo.scale.left + 30;
+    geo.scale.right = geo.scale.left + 26;
     geo.scale.top = geo.groove.top;
     geo.scale.bottom = geo.groove.bottom;
+
+    // 数值框：右侧，纵向居中，高 22、宽最多 88
+    const int box_h = 22;
+    geo.box.left = geo.scale.right + 6;
+    geo.box.right = rc.right - pad;
+    if (geo.box.right - geo.box.left > 88) { geo.box.right = geo.box.left + 88; }
     if (geo.box.right < geo.box.left + 40) { geo.box.right = geo.box.left + 40; }
+    const int fader_mid = (rc.top + title_h + rc.bottom - foot_h) / 2;
+    geo.box.top = fader_mid - box_h / 2;
+    geo.box.bottom = geo.box.top + box_h;
     return geo;
 }
 
