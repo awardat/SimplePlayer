@@ -25,6 +25,8 @@
 #include <commctrl.h>
 
 #include <cmath>
+#include <fstream>
+#include <iterator>
 #include <cwchar>
 #include <cwctype>
 #include <string>
@@ -32,6 +34,7 @@
 
 #include <hrp/asio_info.hpp>
 #include <hrp/playlist_scan.hpp>
+#include <hrp/state_store.hpp>
 #include <hrp/transport.hpp>
 #include <hrp/utf8_path.hpp>
 #include <hrp/wasapi_pcm.hpp>
@@ -109,6 +112,13 @@ struct App {
 };
 
 App g;
+
+// 前向声明（on_space_key 等交互函数定义在前，界面刷新/列表函数在后）
+void update_info_panels();
+void refresh_list();
+void add_track(const std::wstring& path);
+void state_save();
+void state_load();
 
 // ---------- 小工具 ----------
 std::wstring num_w(double v, int decimals) {
@@ -194,7 +204,18 @@ void refresh_transport_ui() {
 // ★ 空格：未播放 ⇒ 开始；播放中 ⇒ 暂停；暂停 ⇒ 恢复（用户口径 2026-10-21）★
 void on_space_key(HWND hwnd) {
     (void)hwnd;
-    if (g.sel < 0) { set_status(L"没有选中的曲目（空格需要先选一首）"); return; }
+    if (g.sel < 0) {
+        // 列表为空/没选中：如果列表里有曲目，选第 1 首再播
+        if (!g.tracks.empty()) {
+            g.sel = 0;
+            ListView_SetItemState(g.list, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+            g.transport.set_loaded(true);
+            update_info_panels();
+        } else {
+            set_status(L"播放列表是空的（空格需要至少一首曲目）");
+            return;
+        }
+    }
     std::string err;
     if (g.transport.idle()) {
         g.transport.set_loaded(true);
@@ -310,6 +331,70 @@ void update_info_panels() {
     }
     InvalidateRect(g.vol, nullptr, TRUE);
     set_status_vol();
+}
+
+// ---------- 状态持久化（退出保存、启动恢复）----------
+// 位置：**exe 同目录** `sp-gui-state.txt`（便携、无需权限；%APPDATA% 反而要多一层错误处理）。
+// ★ 不保存暂停状态 ★ —— UiState 里没有该字段（见 src/core/include/hrp/state_store.hpp）。
+std::string state_path() {
+    wchar_t buf[MAX_PATH] = {};
+    const DWORD n = ::GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    std::wstring p(buf, n);
+    const std::size_t slash = p.find_last_of(L'\\');
+    if (slash != std::wstring::npos) { p = p.substr(0, slash + 1); }
+    return hrp::core::wide_to_utf8((p + L"sp-gui-state.txt").c_str());
+}
+
+void state_save() {
+    hrp::player::UiState s;
+    const int di = static_cast<int>(SendMessageW(g.combo, CB_GETCURSEL, 0, 0));
+    if (di >= 0 && di < static_cast<int>(g.devices.size())) {
+        s.device_label = hrp::core::wide_to_utf8(g.devices[static_cast<std::size_t>(di)].label.c_str());
+        s.device_id = hrp::core::wide_to_utf8(g.devices[static_cast<std::size_t>(di)].id.c_str());
+    }
+    s.gain_db = g.gain_db;
+    s.src_tier = g.src_tier;
+    s.last_index = g.sel;
+    if (g.sel >= 0 && g.sel < static_cast<int>(g.tracks.size())) {
+        s.last_path = hrp::core::wide_to_utf8(g.tracks[static_cast<std::size_t>(g.sel)].path.c_str());
+    }
+    for (const Track& tr : g.tracks) { s.tracks.push_back(hrp::core::wide_to_utf8(tr.path.c_str())); }
+    std::ofstream out(state_path(), std::ios::binary | std::ios::trunc);
+    if (out) { out << hrp::player::state_serialize(s); }
+}
+
+void state_load() {
+    std::ifstream in(state_path(), std::ios::binary);
+    if (!in) { return; }
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const hrp::player::UiState s = hrp::player::state_parse(text);
+    // 播放列表
+    for (const std::string& p : s.tracks) { add_track(utf8_to_wide(p)); }
+    refresh_list();
+    // 声卡（按 label 匹配；找不到就保持默认并说明）
+    if (!s.device_label.empty()) {
+        for (std::size_t i = 0; i < g.devices.size(); ++i) {
+            if (hrp::core::wide_to_utf8(g.devices[i].label.c_str()) == s.device_label) {
+                SendMessageW(g.combo, CB_SETCURSEL, static_cast<WPARAM>(i), 0);
+                break;
+            }
+        }
+    }
+    // 音量 / SRC
+    g.gain_db = s.gain_db;
+    g.src_tier = s.src_tier;
+    if (s.src_tier >= 0 && s.src_tier < 6) {
+        SendMessageW(g.src, CB_SETCURSEL, static_cast<WPARAM>(s.src_tier), 0);
+    }
+    // 最后曲目（选中；**不恢复暂停/播放**）
+    if (s.last_index >= 0 && s.last_index < static_cast<int>(g.tracks.size())) {
+        g.sel = s.last_index;
+        ListView_SetItemState(g.list, s.last_index, LVIS_SELECTED | LVIS_FOCUSED,
+                              LVIS_SELECTED | LVIS_FOCUSED);
+        g.transport.set_loaded(true);
+    }
+    update_info_panels();
+    InvalidateRect(g.vol, nullptr, TRUE);
 }
 
 // ---------- 音量：**竖推子 + 数值框**（用户口径三选一之"推子"；旋钮版本换掉本段即可） ----------
@@ -789,6 +874,22 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_NOTIFY: {
             const auto* n = reinterpret_cast<const NMHDR*>(lp);
+            if (n != nullptr && n->idFrom == ID_LIST &&
+                (n->code == NM_DBLCLK || n->code == LVN_ITEMACTIVATE)) {
+                // ★ 双击 = 播放该曲目（用户口径：不管是否在播放状态）★
+                const auto* act = reinterpret_cast<const NMITEMACTIVATE*>(lp);
+                if (act->iItem >= 0) {
+                    g.sel = act->iItem;
+                    ListView_SetItemState(g.list, act->iItem, LVIS_SELECTED | LVIS_FOCUSED,
+                                          LVIS_SELECTED | LVIS_FOCUSED);
+                    g.transport.set_loaded(true);
+                    update_info_panels();
+                    std::string err;
+                    if (!g.transport.play(&err)) { set_status(L"无法播放：" + utf8_to_wide(err)); }
+                    else { refresh_transport_ui(); }
+                }
+                return 0;
+            }
             if (n != nullptr && n->idFrom == ID_LIST && n->code == LVN_ITEMCHANGED) {
                 const auto* nv = reinterpret_cast<const NMLISTVIEW*>(lp);
                 if ((nv->uChanged & LVIF_STATE) != 0u && (nv->uNewState & LVIS_SELECTED) != 0u) {
@@ -826,6 +927,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_DESTROY: {
+            state_save();      // ★ 退出保存（不含暂停状态）★
             PostQuitMessage(0);
             return 0;
         }
@@ -882,6 +984,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
         }
     }
 
+    // 载入上次状态（若命令行已给文件，则播放列表以命令行为准，只恢复设备/音量/SRC/选中）
+    state_load();
     ShowWindow(hwnd, show);
     UpdateWindow(hwnd);
 
