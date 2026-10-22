@@ -837,6 +837,48 @@ std::size_t WasapiOutput::writable_frames() {
 #endif
 }
 
+std::size_t WasapiOutput::wait_for_space_or_cancel(unsigned timeout_ms,
+                                                   const std::atomic<bool>* cancel) {
+#ifdef _WIN32
+    if (!is_open()) {
+        return 0;
+    }
+    const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+    cancel_requested_ = false;
+    for (;;) {
+        if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) {
+            cancel_requested_ = true;
+            ++stats_.cancelled;
+            return 0;
+        }
+        const ULONGLONG now = ::GetTickCount64();
+        if (now >= deadline) {
+            ++stats_.timeouts;
+            last_wait_result_ = WAIT_TIMEOUT;
+            return 0;
+        }
+        // 每次最多等 20 ms：够省 CPU，又能让"取消"在 ~20 ms 内生效
+        const ULONGLONG remaining = deadline - now;
+        const DWORD slice = static_cast<DWORD>(remaining < 20 ? remaining : 20);
+        const DWORD w = ::WaitForSingleObject(impl_->event, slice);
+        last_wait_result_ = w;
+        if (w == WAIT_OBJECT_0) {
+            ++stats_.wakes;
+            const std::size_t space = writable_frames();
+            if (space == 0) {
+                ++stats_.no_space;
+            }
+            return space;
+        }
+        // WAIT_TIMEOUT 的切片：继续循环（顺便再检查一次取消）
+    }
+#else
+    (void)timeout_ms;
+    (void)cancel;
+    return 0;
+#endif
+}
+
 std::size_t WasapiOutput::wait_for_space(unsigned timeout_ms) {
 #ifdef _WIN32
     if (!is_open()) {

@@ -26,6 +26,7 @@
 // ② 路径走**宽字符**（旧代码用 `GetEnvironmentVariableA` / `CreateFileA`，非 ASCII 路径会失败）。
 // 而且它**必须自报**（写在哪、多少字节、失败原因）—— 静默的转储等于没有转储。
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -159,6 +160,13 @@ public:
 
     // 等待设备腾出空间；返回可写帧数（0 = 超时或失败）
     std::size_t wait_for_space(unsigned timeout_ms);
+
+    // ★ 可取消的等待（2026-10-22）★
+    // 为什么需要它：独占模式下 `GetBuffer` 会**无限阻塞**，而 `IAudioClient::Stop()` **不能**解除
+    // 已阻塞的调用 ⇒ 播放线程 join 不回来，界面卡在"播放中"（实测）。
+    // 这里把"等设备事件"拆成**短等 + 检查取消标志**：取消一置位，几十毫秒内返回 0。
+    // 返回 0 有两种含义：超时 / 被取消 —— 用 `cancel_requested()` 区分。
+    std::size_t wait_for_space_or_cancel(unsigned timeout_ms, const std::atomic<bool>* cancel);
     // 当前真正可写的帧数（不阻塞）
     [[nodiscard]] std::size_t writable_frames();
 
@@ -177,6 +185,7 @@ public:
         std::uint64_t timeouts = 0;        // 等待超时次数（欠载的直接证据）
         std::uint64_t wakes = 0;           // 被设备唤醒次数
         std::uint64_t no_space = 0;        // 唤醒后仍无空间（设备不消费的典型征兆）
+    std::uint64_t cancelled = 0;       // 等待被取消次数（停止时应有）
         std::uint64_t discontinuities = 0; // 共享模式的欠载计数（本仓库只做独占，保留字段供将来）
         // ★ 提交失败必须被看见 ★：`GetBuffer` 失败时数据**没有**送出去。
         // 以前它是静默 `return`（不记任何东西），于是"送到设备的字节"会悄悄少一截 ——
@@ -194,6 +203,8 @@ public:
     [[nodiscard]] const std::string& diagnostics() const noexcept { return diagnostics_; }
     // 最近一次 WaitForSingleObject 的返回码（WAIT_TIMEOUT = 0x102）
     [[nodiscard]] unsigned last_wait_result() const noexcept { return last_wait_result_; }
+    // 上一次 wait_for_space_or_cancel 是否**因为取消**而返回（false = 超时）
+    [[nodiscard]] bool cancel_requested() const noexcept { return cancel_requested_; }
 
 private:
     // 把"空闲帧"写进设备字节缓冲（预填与收尾排空共用）。返回实际写入帧数。
@@ -205,6 +216,7 @@ private:
     double device_period_ms_ = 0.0;
     Stats stats_{};
     unsigned last_wait_result_ = 0;
+    bool cancel_requested_ = false;
     std::string diagnostics_;
     IdleFn idle_{};   // 设了就代替"裸 0"来生成预填/排空帧
 };

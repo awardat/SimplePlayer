@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -43,6 +44,9 @@ class Sink {
     // 为什么加它（而不是让 write 自己等）：Engine 必须**在取源之前**知道设备能不能收 ——
     // 先取再发现写不出去，就只能把这一块丢掉（丢样），或者自己缓存（复杂且容易算错位置）。
     // 语义：最多等 `timeout_ms`；返回 false = 这一轮没空间，调用方**什么都别做**，下轮再试。
+    // 取消标志：实现应把它传给底层的"可取消等待"；置位后 wait_ready 应在几十毫秒内返回 false
+    virtual void set_cancel(const std::atomic<bool>* cancel) { (void)cancel; }
+
     [[nodiscard]] virtual bool wait_ready(unsigned timeout_ms) {
         (void)timeout_ms;
         return true;

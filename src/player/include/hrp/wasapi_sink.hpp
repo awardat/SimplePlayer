@@ -91,10 +91,12 @@ class WasapiSink : public Sink {
 
     [[nodiscard]] std::size_t preferred_block() const override { return out_.buffer_frames(); }
 
-    // 等设备周期事件：等到 = 可以写；超时/设备关了 = 这一轮别写
+    void set_cancel(const std::atomic<bool>* cancel) override { cancel_ = cancel; }
+
+    // 等设备周期事件（**可取消**）：等到 = 可以写；取消/超时 = 这一轮别写
     [[nodiscard]] bool wait_ready(unsigned timeout_ms) override {
         if (!out_.is_open()) { return false; }
-        return out_.wait_for_space(timeout_ms) != 0;
+        return out_.wait_for_space_or_cancel(timeout_ms, cancel_) != 0;
     }
 
     bool write_idle(std::size_t frames, std::string* error) override {
@@ -116,6 +118,7 @@ class WasapiSink : public Sink {
     unsigned buffer_ms_ = 500;
     unsigned src_bits_ = 24;
     std::string note_;
+    const std::atomic<bool>* cancel_ = nullptr;
 };
 
 }  // namespace hrp::player
