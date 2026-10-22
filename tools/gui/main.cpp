@@ -24,7 +24,10 @@
 #include <windowsx.h>
 #include <commctrl.h>
 
+#include <atomic>
 #include <cmath>
+#include <memory>
+#include <thread>
 #include <fstream>
 #include <iterator>
 #include <cwchar>
@@ -33,7 +36,10 @@
 #include <vector>
 
 #include <hrp/asio_info.hpp>
+#include <hrp/engine.hpp>
 #include <hrp/playlist_scan.hpp>
+#include <hrp/player_source.hpp>
+#include <hrp/wasapi_sink.hpp>
 #include <hrp/state_store.hpp>
 #include <hrp/transport.hpp>
 #include <hrp/utf8_path.hpp>
@@ -75,6 +81,26 @@ struct DeviceEntry {
     bool asio = false;
 };
 
+// ---------- 播放：所有权集中在一个对象里 ----------
+struct Playback {
+    std::unique_ptr<hrp::player::Source> src;
+    std::unique_ptr<hrp::player::WasapiSink> sink;
+    std::unique_ptr<hrp::player::Engine> eng;
+    std::thread worker;
+    std::atomic<bool> stop{false};
+    std::atomic<bool> pause{false};
+    std::atomic<bool> done{false};
+    std::atomic<std::uint64_t> written{0};
+    std::atomic<std::uint64_t> idle{0};
+    std::atomic<std::uint64_t> pos{0};
+    std::atomic<unsigned> rate{0};
+
+    ~Playback() {
+        stop.store(true);
+        if (worker.joinable()) { worker.join(); }
+    }
+};
+
 struct App {
     HWND hwnd = nullptr;
     HWND combo = nullptr;
@@ -107,6 +133,13 @@ struct App {
     // 播放状态：**交给 hrp::player::Transport**（语义只有一份，GUI 不自己实现）
     //   Playing ⇒ ▶ 显示按下；Paused ⇒ ▶ 与 ❚❚ **都**显示按下；从 Paused 按 ▶ 或 ❚❚ 都恢复。
     hrp::player::Transport transport;
+
+    // ★ 播放的全部所有权集中在一个 Playback 里 ★
+    //   停止时把整个对象**移交**给后台线程释放（这台驱动释放要 ≈4 s，见计划 §10.20），
+    //   界面立刻可用；释放期间播放键锁定并显示倒计时。
+    std::unique_ptr<Playback> pb;
+    std::shared_ptr<std::atomic<bool>> released = std::make_shared<std::atomic<bool>>(true);
+    bool releasing = false;
     std::wstring now_playing; // 当前曲目的标题（播放信息行用）
     std::wstring status_text;
 };
@@ -119,6 +152,10 @@ void refresh_list();
 void add_track(const std::wstring& path);
 void state_save();
 void state_load();
+struct Playback;
+bool start_track(int index, std::wstring* why);
+void stop_playback();
+void worker_loop(Playback* p);
 
 // ---------- 小工具 ----------
 std::wstring num_w(double v, int decimals) {
@@ -190,14 +227,15 @@ void refresh_transport_ui() {
     set_pressed(g.btn_pause, paused);
     // ★ 未在播放时 ❚❚ 与 ■ 不可按（Idle 下按暂停没有意义 ⇒ 置灰，而不是"按下去没反应"）★
     const bool active = (playing || paused);
+    EnableWindow(g.btn_play, g.releasing ? FALSE : TRUE);
     EnableWindow(g.btn_pause, active);
     EnableWindow(g.btn_stop, active);
     if (g.transport.idle()) {
-        set_status(L"停止（引擎未接通：第 2 片收尾后按钮才真正控制播放）");
+        set_status(g.releasing ? L"停止（设备释放中…）" : L"停止");
     } else if (playing) {
-        set_status(L"播放中（界面状态；引擎未接通）—— 按 ❚❚ 暂停，按 ■ 停止");
+        set_status(L"播放中");
     } else {
-        set_status(L"已暂停（界面状态；引擎未接通，恢复语义 = A：保持设备、吐空闲帧）");
+        set_status(L"已暂停（设备保持打开、吐空闲帧；按 ▶ 或 ❚❚ 恢复）");
     }
 }
 
@@ -216,14 +254,16 @@ void on_space_key(HWND hwnd) {
             return;
         }
     }
-    std::string err;
-    if (g.transport.idle()) {
-        g.transport.set_loaded(true);
-        if (!g.transport.play(&err)) { set_status(L"无法播放：" + utf8_to_wide(err)); return; }
-    } else if (!g.transport.pause(&err)) {
-        set_status(L"无法暂停/恢复：" + utf8_to_wide(err));
+    if (g.releasing) { set_status(L"设备正在释放中（约 4 秒），请稍候…"); return; }
+    if (g.pb) {
+        g.pb->pause.store(!g.pb->pause.load());
+        refresh_transport_ui();
         return;
     }
+    std::wstring why;
+    if (!start_track(g.sel, &why)) { set_status(L"无法播放：" + why); return; }
+    g.transport.set_loaded(true);
+    SetTimer(g.hwnd, 1, 100, nullptr);
     refresh_transport_ui();
 }
 
@@ -331,6 +371,91 @@ void update_info_panels() {
     }
     InvalidateRect(g.vol, nullptr, TRUE);
     set_status_vol();
+}
+
+// 工作线程：只碰自己这个 Playback（**不读任何全局**），这样才能安全整体移交
+void worker_loop(Playback* p) {
+    while (!p->stop.load(std::memory_order_relaxed)) {
+        if (p->eng == nullptr) { break; }
+        const bool want_pause = p->pause.load(std::memory_order_relaxed);
+        std::string err;
+        if (want_pause != p->eng->transport().paused()) { (void)p->eng->pause(&err); }
+        if (!p->eng->tick(&err)) {
+            p->done.store(true);
+            break;
+        }
+        const hrp::player::EngineStats& st = p->eng->stats();
+        p->written.store(st.written_frames);
+        p->idle.store(st.idle_frames);
+        p->pos.store(p->eng->transport().position_frames());
+    }
+}
+
+bool start_track(int index, std::wstring* why) {
+    if (index < 0 || index >= static_cast<int>(g.tracks.size())) {
+        *why = L"没有选中的曲目";
+        return false;
+    }
+    const Track& tr = g.tracks[static_cast<std::size_t>(index)];
+    if (tr.is_dsd) {
+        *why = L"DSD 需要 ASIO 分支（尚未接到 GUI）";
+        return false;
+    }
+    std::string err;
+    auto src = std::make_unique<hrp::player::Source>();
+    if (!src->open(hrp::core::wide_to_utf8(tr.path.c_str()), &err)) {
+        *why = L"打不开：" + utf8_to_wide(err);
+        return false;
+    }
+    std::string dev;
+    const int di = static_cast<int>(SendMessageW(g.combo, CB_GETCURSEL, 0, 0));
+    if (di >= 0 && di < static_cast<int>(g.devices.size())) {
+        const DeviceEntry& d = g.devices[static_cast<std::size_t>(di)];
+        if (d.asio) {
+            *why = L"该输出是 ASIO（尚未接到 GUI）；请选 WASAPI 端点";
+            return false;
+        }
+        dev = hrp::core::wide_to_utf8(d.id.c_str());
+    }
+    auto pb = std::make_unique<Playback>();
+    pb->sink = std::make_unique<hrp::player::WasapiSink>(dev, 100, src->bits());
+    pb->eng = std::make_unique<hrp::player::Engine>(*src, *pb->sink);
+    if (!pb->eng->prepare(0, &err)) {
+        *why = L"设备准备失败：" + utf8_to_wide(err);
+        return false;
+    }
+    pb->eng->set_gain(g.gain_db);
+    if (!pb->eng->play(&err)) {
+        *why = L"无法播放：" + utf8_to_wide(err);
+        return false;
+    }
+    pb->rate.store(src->rate());
+    pb->src = std::move(src);
+    pb->sink->set_cancel(&pb->stop);          // 取消标志指向**这个对象**的成员
+    pb->worker = std::thread(worker_loop, pb.get());
+    g.transport = pb->eng->transport();
+    g.pb = std::move(pb);
+    return true;
+}
+
+// 停止：整对象移交后台线程释放。界面立刻"停止"，播放键等 `released` 变真才解锁。
+void stop_playback() {
+    if (!g.pb) { return; }
+    auto flag = g.released;
+    flag->store(false);
+    auto* raw = g.pb.release();
+    raw->stop.store(true);
+    raw->pause.store(false);
+    std::thread([raw, flag]() {
+        // 只碰 raw 与 flag（捕获的副本）：线程里**不读任何全局**
+        if (raw->worker.joinable()) { raw->worker.join(); }
+        if (raw->eng) { raw->eng->stop(); }   // ← ≈4 s（驱动边界，见计划 §10.20）
+        delete raw;
+        flag->store(true);
+    }).detach();
+    g.releasing = true;
+    g.transport.set_loaded(false);
+    g.transport.stop();
 }
 
 // ---------- 状态持久化（退出保存、启动恢复）----------
@@ -823,6 +948,41 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             size_columns();
             return 0;
         }
+        case WM_TIMER: {
+            if (wp != 1) { return 0; }
+            // 释放中：显示倒计时，完成后解锁播放键
+            if (g.releasing) {
+                if (g.released->load()) {
+                    g.releasing = false;
+                    KillTimer(hwnd, 1);
+                    EnableWindow(g.btn_play, TRUE);
+                    set_status(L"停止（设备已释放）");
+                    refresh_transport_ui();
+                }
+                return 0;
+            }
+            if (!g.pb) { KillTimer(hwnd, 1); return 0; }
+            if (g.pb->done.load()) {
+                KillTimer(hwnd, 1);
+                stop_playback();
+                SetTimer(hwnd, 1, 250, nullptr);      // 接着跑倒计时
+                set_status(L"曲终（设备释放中）");
+                refresh_transport_ui();
+                return 0;
+            }
+            const std::uint64_t wr = g.pb->written.load();
+            const unsigned rt = g.pb->rate.load();
+            const double pos = rt == 0 ? 0.0 : static_cast<double>(g.pb->pos.load()) / static_cast<double>(rt);
+            if (g.pb->pause.load()) {
+                set_status(L"已暂停（设备保持打开、吐空闲帧）｜已送出 " + std::to_wstring(wr) +
+                           L" 帧（" + num_w(pos, 1) + L" 秒）｜空闲 " +
+                           std::to_wstring(g.pb->idle.load()) + L" 帧");
+            } else {
+                set_status(L"播放中｜已送出 " + std::to_wstring(wr) + L" 帧（" + num_w(pos, 1) + L" 秒）");
+            }
+            update_info_panels();
+            return 0;
+        }
         case WM_KEYDOWN: {
             // ★ 空格：未播放 ⇒ 开始；播放中 ⇒ 暂停；暂停 ⇒ 恢复（用户口径 2026-10-21）★
             if (wp == VK_SPACE) {
@@ -838,20 +998,29 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (id == ID_BTN_PLAY || id == ID_BTN_PAUSE) {
-                // 状态迁移交给 Transport（两个键都能从暂停恢复；没装载时明确失败）
-                std::string terr;
-                const bool ok = (id == ID_BTN_PLAY) ? g.transport.play(&terr) : g.transport.pause(&terr);
-                if (!ok) {
-                    set_status(L"无法" + std::wstring(id == ID_BTN_PLAY ? L"播放" : L"暂停") + L"：" +
-                               utf8_to_wide(terr));
-                } else {
-                    refresh_transport_ui();
+                if (g.releasing) {
+                    set_status(L"设备正在释放中（驱动需要约 4 秒），请稍候…");
+                    return 0;
                 }
+                if (!g.pb) {
+                    std::wstring why;
+                    if (!start_track(g.sel, &why)) { set_status(L"无法播放：" + why); return 0; }
+                    g.transport.set_loaded(true);
+                    SetTimer(hwnd, 1, 100, nullptr);
+                } else {
+                    g.pb->pause.store(!g.pb->pause.load());
+                }
+                refresh_transport_ui();
                 return 0;
             }
             if (id == ID_BTN_STOP) {
-                g.transport.stop();
-                refresh_transport_ui();
+                if (g.pb) {
+                    stop_playback();
+                    set_status(L"停止（设备释放中，播放键暂锁）");
+                    if (!g.releasing) { KillTimer(hwnd, 1); }
+                    else { SetTimer(hwnd, 1, 250, nullptr); }   // 倒计时刷新
+                    refresh_transport_ui();
+                }
                 return 0;
             }
             if (id == ID_COMBO_SRC && HIWORD(wp) == CBN_SELCHANGE) {
@@ -882,11 +1051,16 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     g.sel = act->iItem;
                     ListView_SetItemState(g.list, act->iItem, LVIS_SELECTED | LVIS_FOCUSED,
                                           LVIS_SELECTED | LVIS_FOCUSED);
-                    g.transport.set_loaded(true);
+                    if (g.releasing) { set_status(L"设备正在释放中（约 4 秒），请稍候…"); return 0; }
+                    stop_playback();
+                    std::wstring why;
+                    if (!start_track(act->iItem, &why)) { set_status(L"无法播放：" + why); }
+                    else {
+                        g.transport.set_loaded(true);
+                        SetTimer(g.hwnd, 1, 100, nullptr);
+                        refresh_transport_ui();
+                    }
                     update_info_panels();
-                    std::string err;
-                    if (!g.transport.play(&err)) { set_status(L"无法播放：" + utf8_to_wide(err)); }
-                    else { refresh_transport_ui(); }
                 }
                 return 0;
             }
@@ -927,6 +1101,10 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_DESTROY: {
+            KillTimer(hwnd, 1);
+            if (g.pb) { stop_playback(); }
+            // 等释放（≤6 s）：不等的话进程退出时可能卡在驱动里
+            for (int i = 0; i < 60 && !g.released->load(); ++i) { ::Sleep(100); }
             state_save();      // ★ 退出保存（不含暂停状态）★
             PostQuitMessage(0);
             return 0;
