@@ -67,7 +67,18 @@ int main(int argc, char** argv) {
         if (!terr.empty()) { std::printf("失败: %s\n", terr.c_str()); return 1; }
         if (!more) { std::printf("曲终（第 %zu 次 tick）\n", t); break; }
     }
-    eng.stop();
+    // ★ 分段计时：停止到底卡在哪一步 ★
+    const auto t_stop0 = std::chrono::steady_clock::now();
+    // 分段计时：**先 stop 再 close**（与 Engine::stop 的路径一致）。
+    // 实测（2026-10-22）：这台驱动上 `IAudioClient::Stop()` 要 **≈4.0 s**；
+    // 跳过它直接 `close()` 也要 **≈4.0 s** —— 说明代价在"释放/排空"本身，换个入口躲不掉。
+    sink.halt();
+    const auto t_halt = std::chrono::steady_clock::now();
+    eng.stop();                                    // Engine::stop → sink.close()
+    const auto t_close = std::chrono::steady_clock::now();
+    std::printf("  停止耗时: halt %.1f ms + close %.1f ms\n",
+                std::chrono::duration<double, std::milli>(t_halt - t_stop0).count(),
+                std::chrono::duration<double, std::milli>(t_close - t_halt).count());
     std::printf("统计: 写出 %llu 帧、空闲 %llu 帧、饿死 %llu、暂停/恢复 %llu/%llu\n",
                 static_cast<unsigned long long>(eng.stats().written_frames),
                 static_cast<unsigned long long>(eng.stats().idle_frames),
