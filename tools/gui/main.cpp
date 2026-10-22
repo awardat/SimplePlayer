@@ -99,6 +99,8 @@ struct Playback {
     std::atomic<std::uint64_t> idle{0};
     std::atomic<std::uint64_t> pos{0};
     std::atomic<unsigned> rate{0};
+    double total_seconds = 0.0;      // 曲目总时长（秒；0 = 未知）
+    std::atomic<double> pos_seconds{0.0};   // 已播秒数
     // ASIO 模式（设备自己驱动，与 WASAPI 的 tick 驱动并存）
     bool use_asio = false;
     std::string driver;
@@ -154,6 +156,7 @@ struct App {
     std::unique_ptr<Playback> pb;
     std::shared_ptr<std::atomic<bool>> released = std::make_shared<std::atomic<bool>>(true);
     bool releasing = false;
+    int pending_index = -1;          // 释放完成后要起播的曲目（切曲排队）
     std::wstring now_playing; // 当前曲目的标题（播放信息行用）
     std::wstring status_text;
 };
@@ -178,6 +181,25 @@ std::wstring num_w(double v, int decimals) {
     wchar_t buf[64] = {};
     std::swprintf(buf, 64, L"%.*f", decimals, v);
     return buf;
+}
+
+// 秒 → mm:ss（负值/未知给 --:--）
+std::wstring mmss(double secs) {
+    if (secs < 0.0) { return L"--:--"; }
+    const int total = static_cast<int>(secs + 0.5);
+    wchar_t buf[32] = {};
+    std::swprintf(buf, 32, L"%d:%02d", total / 60, total % 60);
+    return buf;
+}
+
+// 当前输出方式（用户口径：**界面上不提供 native/DoP 选择** —— 由设备类型决定）
+std::wstring output_mode_text(bool is_dsd) {
+    const int di = static_cast<int>(SendMessageW(g.combo, CB_GETCURSEL, 0, 0));
+    const bool asio = (di >= 0 && di < static_cast<int>(g.devices.size()) &&
+                       g.devices[static_cast<std::size_t>(di)].asio);
+    if (!is_dsd) { return asio ? L"ASIO（PCM）" : L"WASAPI 独占（PCM）"; }
+    // DSD：**不提供选择**，按设备类型自动决定
+    return asio ? L"ASIO（DSD native，类型 33）" : L"WASAPI 独占（DSD 走 DoP，176.4k 载体）";
 }
 
 void set_status(const std::wstring& s) {
@@ -379,9 +401,19 @@ void update_info_panels() {
 
         std::wstring p;
         p += L"格式   " + std::wstring(t.is_dsd ? L"DSF（DSD 原样直送）" : L"PCM") + L"\r\n";
-        p += L"输出   " + std::wstring(t.is_dsd ? L"ASIO（native DSD）" : L"WASAPI 独占") + L"\r\n";
-        p += L"时间   00:00 / —:—\r\n";
-        p += L"状态   未播放\r\n";
+        p += L"输出   " + output_mode_text(t.is_dsd) + L"\r\n";
+        {
+            const double cur = g.pb ? g.pb->pos_seconds.load() : 0.0;
+            const double tot = g.pb ? g.pb->total_seconds : 0.0;
+            p += L"时间   " + mmss(g.pb ? cur : 0.0) + L" / " +
+                 (tot > 0.0 ? mmss(tot) : std::wstring(L"--:--")) + L"\r\n";
+        }
+        {
+            std::wstring st = L"未播放";
+            if (g.releasing) { st = L"设备释放中…"; }
+            else if (g.pb) { st = g.pb->pause.load() ? L"已暂停" : L"播放中"; }
+            p += L"状态   " + st + L"\r\n";
+        }
         p += L"音量   " + (t.is_dsd ? std::wstring(L"—（DSD 不支持软件音量）")
                                     : (num_w(g.gain_db, 1) + L" dB" + (g.gain_db == 0.0 ? L"（旁通）" : L"")));
         SetWindowTextW(g.info_play, p.c_str());
@@ -582,6 +614,7 @@ bool start_track(int index, std::wstring* why) {
             pb->native_dsd = true;
             pb->driver = dev;
             pb->rate.store(dsf->format().dsd_rate);
+            pb->total_seconds = dsf->format().seconds();
             pb->dsf = std::move(dsf);
             g.transport.set_total_frames(pb->dsf->format().sample_count);
             pb->worker = std::thread(worker_dsd_native, pb.get());
@@ -592,6 +625,8 @@ bool start_track(int index, std::wstring* why) {
         pb->use_asio = true;
         pb->driver = dev;
         pb->rate.store(src->rate());
+        pb->total_seconds = src->rate() == 0 ? 0.0
+                                             : static_cast<double>(src->frame_count()) / static_cast<double>(src->rate());
         // ★ 必须给 Source 设块长并预读 ★
         //   WASAPI 那条是 Engine::prepare() 做的；ASIO 这条自己驱动，漏了这一步就会：
         //   block_frames_=0 ⇒ prefetch 读到 0 ⇒ 判 EOF ⇒ fill 永远返回 0 ⇒ play_pcm 立刻"曲终"。
@@ -619,6 +654,8 @@ bool start_track(int index, std::wstring* why) {
         return false;
     }
     pb->rate.store(src->rate());
+    pb->total_seconds = src->rate() == 0 ? 0.0
+                                         : static_cast<double>(src->frame_count()) / static_cast<double>(src->rate());
     // ★ DSD 走 DoP（WASAPI 24 位载体）：暂停/预填必须是**合法 DoP 空帧** ★
     //   捕获裸指针是安全的：两者同属一个 Playback，且 sink 先于 src 析构（见结构体声明顺序）。
     if (src->is_dsd()) {
@@ -1118,7 +1155,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             // 播放控制：
             // 三个键都可用；❚❚/■ 在未播放时由 refresh_transport_ui 置灰。
-            for (HWND h : {g.btn_prev, g.btn_next}) { EnableWindow(h, FALSE); }
+            // 上一曲/下一曲可用（列表非空时才有意义；空列表由处理器直接返回）
 
             EnableWindow(g.btn_pause, FALSE);
             EnableWindow(g.btn_stop, FALSE);
@@ -1151,8 +1188,26 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g.releasing) {
                 if (g.released->load()) {
                     g.releasing = false;
-                    KillTimer(hwnd, 1);
                     EnableWindow(g.btn_play, TRUE);
+                    const int want = g.pending_index;
+                    g.pending_index = -1;
+                    if (want >= 0) {
+                        // 排队的切曲：设备已释放，现在真正起播
+                        g.sel = want;
+                        ListView_SetItemState(g.list, want, LVIS_SELECTED | LVIS_FOCUSED,
+                                              LVIS_SELECTED | LVIS_FOCUSED);
+                        g.transport.set_loaded(true);
+                        std::wstring why;
+                        if (!start_track(want, &why)) {
+                            KillTimer(hwnd, 1);
+                            set_status(L"无法播放：" + why);
+                            refresh_transport_ui();
+                            return 0;
+                        }
+                        refresh_transport_ui();
+                        return 0;                  // 定时器继续（新曲目播放中）
+                    }
+                    KillTimer(hwnd, 1);
                     set_status(L"停止（设备已释放）");
                     refresh_transport_ui();
                 }
@@ -1206,6 +1261,22 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 update_info_panels();
                 return 0;
             }
+            // 位置（秒）：三种模式单位不同，统一在这里折算
+            {
+                double secs = 0.0;
+                if (g.pb->native_dsd) {
+                    const std::uint64_t bytes = g.pb->written.load();
+                    const unsigned br = g.pb->rate.load();
+                    secs = br == 0 ? 0.0 : static_cast<double>(bytes) / (static_cast<double>(br) / 8.0);
+                } else if (g.pb->use_asio) {
+                    const unsigned rt2 = g.pb->rate.load();
+                    secs = rt2 == 0 ? 0.0 : static_cast<double>(g.pb->pos.load()) / static_cast<double>(rt2);
+                } else {
+                    const unsigned rt2 = g.pb->rate.load();
+                    secs = rt2 == 0 ? 0.0 : static_cast<double>(g.pb->pos.load()) / static_cast<double>(rt2);
+                }
+                g.pb->pos_seconds.store(secs);
+            }
             const std::uint64_t wr = g.pb->written.load();
             const unsigned rt = g.pb->rate.load();
             const double pos = rt == 0 ? 0.0 : static_cast<double>(g.pb->pos.load()) / static_cast<double>(rt);
@@ -1246,6 +1317,35 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 } else {
                     g.pb->pause.store(!g.pb->pause.load());
                 }
+                refresh_transport_ui();
+                return 0;
+            }
+            if (id == ID_BTN_PREV || id == ID_BTN_NEXT) {
+                if (g.tracks.empty()) { return 0; }
+                if (g.releasing) {
+                    set_status(L"设备正在释放中（约 4 秒），请稍候…");
+                    return 0;
+                }
+                const int n = static_cast<int>(g.tracks.size());
+                int idx = (g.sel < 0) ? 0 : g.sel;
+                idx = (id == ID_BTN_NEXT) ? (idx + 1) % n : (idx - 1 + n) % n;
+                if (g.pb) {
+                    // ★ 切曲要**先释放**设备（WASAPI 释放 ≈4 s）★
+                    //   所以排队：释放完成后由定时器起播。直接 stop→start 会撞上"设备仍在释放"。
+                    stop_playback();
+                    g.pending_index = idx;
+                    set_status(L"切曲：正在释放设备（约 4 秒）…");
+                    SetTimer(hwnd, 1, 250, nullptr);
+                } else {
+                    g.sel = idx;
+                    ListView_SetItemState(g.list, idx, LVIS_SELECTED | LVIS_FOCUSED,
+                                          LVIS_SELECTED | LVIS_FOCUSED);
+                    g.transport.set_loaded(true);
+                    std::wstring why;
+                    if (!start_track(idx, &why)) { set_status(L"无法播放：" + why); return 0; }
+                    SetTimer(hwnd, 1, 100, nullptr);
+                }
+                update_info_panels();
                 refresh_transport_ui();
                 return 0;
             }
