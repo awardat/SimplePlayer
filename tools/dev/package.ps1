@@ -28,6 +28,15 @@
 #   those exact bytes -- this script refuses to overwrite an existing package unless
 #   -Force is given. Re-run only with -VerifyOnly to re-check an existing package.
 #
+# ★ DO NOT RUN THE PACKAGED GUI IN PLACE (measured 2026-10-22) ★
+#   sp-gui.exe writes its state file sp-gui.cfg NEXT TO ITSELF. Smoke-testing the
+#   packaged copy where it lies therefore drops that file INTO the package: the
+#   v0.5-20261022-1535 package gained a 4,428-byte sp-gui.cfg 21 minutes after it was
+#   written (14:37 -> 14:58), so unpacking it would inherit someone else's playlist,
+#   volume and device choice. Copy the exe to a temp directory if you must run it.
+#   The completeness check below now also asserts that a package contains NOTHING
+#   except $required and the files listed in its own SHA256SUMS.txt.
+#
 # Messages are ASCII-only on purpose: this script may run from a console whose code
 # page is not UTF-8, and a release tool must not depend on that.
 #
@@ -97,6 +106,8 @@ $required = @(
 #   => results go into script-scope variables; helpers may print freely, but the
 #      caller only ever calls them as a statement, never inside if/assignment.
 $script:missingFiles = @()
+$script:strayFiles = @()
+$script:legacyFiles = @()
 $script:sumChecked = 0
 $script:sumBad = 0
 
@@ -104,6 +115,40 @@ function Update-MissingFiles([string]$dir) {
     $script:missingFiles = @()
     foreach ($r in $required) {
         if (-not (Test-Path -LiteralPath (Join-Path $dir $r))) { $script:missingFiles += $r }
+    }
+}
+
+# ★ 2026-10-22：包里不许有"清单外"的文件 ★
+#   为什么：打包后我用包内那份 sp-gui.exe 做了就地冒烟，GUI 把自己的状态文件写进了包目录
+#   （v0.5-20261022-1535 实际发生过：4,428 字节的 sp-gui.cfg）。用户解包首次启动就会看到
+#   别人的播放列表/音量/声卡选择。允许的集合 = $required + 包自己 SHA256SUMS.txt 里列的文件；
+#   其余（状态文件、日志、崩溃转储、临时文件）一律 STRAY。
+#   ★ 例外只有一处：2026-10-21 之前的发布契约里**包含**判据脚本目录 `判据\`（用户此后口径改为
+#     "只含程序 + 文档"）。历史包不该因为契约变过就报失败，所以那一层子树算 legacy 并单独列出；
+#     顶层的 sp-gui.cfg / sp-gui-state.txt / s8.txt 之类仍然照抓（它们确实是事故产物）。
+#   ★ 归档（release\old\）只报告、不判失败 ★
+#     "不许有清单外文件"是**发布时**的契约；归档包是不可变的历史记录，不是待发布的包。
+#     所以归档里的残留（当年的 sp_test_fixtures\、s8.txt、sp-gui-state.txt）单独列出、不影响退出码；
+#     当前待发布的包（release\<tag>）仍然一票否决。
+function Update-StrayFiles([string]$dir, [bool]$archive) {
+    $script:strayFiles = @()
+    $script:legacyFiles = @()
+    $allowed = @{}
+    foreach ($r in $required) { $allowed[$r.ToLowerInvariant()] = $true }
+    $sumFile = Join-Path $dir 'SHA256SUMS.txt'
+    if (Test-Path -LiteralPath $sumFile) {
+        foreach ($line in (Get-Content -LiteralPath $sumFile)) {
+            if ($line -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+                $allowed[$Matches[2].Trim().ToLowerInvariant()] = $true
+            }
+        }
+    }
+    foreach ($f in (Get-ChildItem -Recurse -File -LiteralPath $dir)) {
+        $reln = $f.FullName.Substring($dir.Length).TrimStart('\')
+        if ($allowed.ContainsKey($reln.ToLowerInvariant())) { continue }
+        if ($reln.ToLowerInvariant().StartsWith('判据\')) { $script:legacyFiles += $reln; continue }
+        if ($archive) { $script:legacyFiles += $reln; continue }
+        $script:strayFiles += $reln
     }
 }
 
@@ -145,13 +190,31 @@ if ($VerifyOnly) {
     Say "SHA256SUMS.txt:"
     Update-RecordedSums $rel
     Update-MissingFiles $rel
+    $isArchive = ($rel -match '\\old\\')
+    Update-StrayFiles $rel $isArchive
     Show-PackageSummary $rel
     if ($script:missingFiles.Count -gt 0) {
         Say ""
         Say "INCOMPLETE - missing:"
         $script:missingFiles | ForEach-Object { Say ("  - " + $_) }
     }
-    $ok = ($script:sumBad -eq 0) -and ($script:sumChecked -gt 0) -and ($script:missingFiles.Count -eq 0)
+    if ($script:strayFiles.Count -gt 0) {
+        Say ""
+        Say "STRAY FILES - a release contains nothing but the programs, the docs and SHA256SUMS.txt:"
+        $script:strayFiles | ForEach-Object { Say ("  - " + $_) }
+    }
+    if ($script:legacyFiles.Count -gt 0) {
+        if ($isArchive) {
+            Say ""
+            Say ("historical leftovers (archive = immutable record, not part of the publish contract): {0} file(s)" -f $script:legacyFiles.Count)
+        } else {
+            Say ""
+            Say ("legacy 判据\ subtree (allowed: pre-2026-10-21 release contract): {0} file(s)" -f $script:legacyFiles.Count)
+        }
+        $script:legacyFiles | ForEach-Object { Say ("  ~ " + $_) }
+    }
+    $ok = ($script:sumBad -eq 0) -and ($script:sumChecked -gt 0) -and
+          ($script:missingFiles.Count -eq 0) -and ($script:strayFiles.Count -eq 0)
     Say ""
     if ($ok) { Say "VERIFY OK"; exit 0 }
     Say "VERIFY FAILED"
@@ -254,8 +317,14 @@ $sums | ForEach-Object { Say ("      " + $_) }
 Say "[6/6] package completeness"
 Say ("stripped  : " + (-not $NoStrip))
 Update-MissingFiles $rel
+Update-StrayFiles $rel $false
 Show-PackageSummary $rel
-if ($script:missingFiles.Count -eq 0) { Say ""; Say "PACKAGE COMPLETE"; exit 0 }
+if ($script:strayFiles.Count -gt 0) {
+    Say ""
+    Say "STRAY FILES (must not be in a release):"
+    $script:strayFiles | ForEach-Object { Say ("  - " + $_) }
+}
+if ($script:missingFiles.Count -eq 0 -and $script:strayFiles.Count -eq 0) { Say ""; Say "PACKAGE COMPLETE"; exit 0 }
 Say ""
 Say "INCOMPLETE - still missing (AGENTS section 5 requires all of them):"
 $script:missingFiles | ForEach-Object { Say ("  - " + $_) }

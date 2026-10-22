@@ -85,10 +85,10 @@
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build
 ctest --test-dir build --output-on-failure
-.\build\bin\sp-tests.exe        # 173 个用例；期望 "失败 0 个"
+.\build\bin\sp-tests.exe        # 202 个用例；期望 "用例 202 个，失败 0 个"
 ```
 
-当前基线（2026-10-21 实测）：**零警告、用例 173 个 / 失败 0 个、ctest 1/1**。破了它就说明改动有问题。
+当前基线（2026-10-22 实测）：**零警告、用例 202 个 / 失败 0 个 / 断言失败 0 处、ctest 1/1**。破了它就说明改动有问题。
 
 ## 5. 环境与约定
 
@@ -98,7 +98,18 @@ ctest --test-dir build --output-on-failure
   `tests/fixtures/` 是入库的小夹具（只读）。
 - 工具命名 `sp-*`；**库命名空间沿用 `hrp::`**（与旧仓库对照方便，改名是机械操作，非欠债）。
 - 判据夹具写到**构建树内**（`./sp_test_fixtures/`），不要写 `%TEMP%`（受限环境下会被拒，看起来像解码器坏了）。
-- 出包（沿用旧仓库）：包内带**可执行文件 + 判据 + 本次更新内容 + 人力测试用例**，且**不删旧包**。
+- 出包：包内**只有程序本身 + 文档**（`simpleplayer.exe`、`sp-gui.exe`、`发布说明.md`、`更新内容.md`、
+  `人力测试用例.md`、`SHA256SUMS.txt`），且**不删旧包**。
+  ★ **2026-10-21 用户口径：release 不再包含判据/诊断脚本**（原"包内带判据"的老口径作废）★
+  判据脚本留在 `tools/dev/check-*.ps1`，由开发与本地验证跑，不属于用户发布物；
+  `sp-tests.exe`、`sp-null`、`sp-resample`、`sp-engine-play` 同理，只留在 `build/bin`。
+  ★ **包里不许有清单外文件**（2026-10-22 实测事故）：`sp-gui.exe` 会把状态文件 `sp-gui.cfg` 写在**自己旁边**，
+  我便地冒烟时把 4,428 字节的 `.cfg` 留进了 `v0.5-20261022-1535`，用户解包首启会看到别人的播放列表/音量/声卡。
+  ⇒ **不要在包目录里就地运行 sp-gui.exe / 判据脚本**（要跑就复制到临时目录）；
+  `package.ps1 -VerifyOnly` 的允许集合 = 三份文档 + `SHA256SUMS.txt` + **包自己的清单**，
+  其余一律 STRAY：**当前待发布包一票否决**，`release\old\` 归档只报告（归档是不可变记录，不是发布契约）。
+  全量实测 2026-10-22：38 个包里 35 个 `VERIFY OK`；3 个早于 `SHA256SUMS` 制度（v0.1/v0.2-1011）无法校验；
+  归档里另有 10 个残留就地测试产物（7 个 `sp_test_fixtures\`、3 个 `sp-gui-state.txt`）—— 只作记录，不再改历史。
   ★ **2026-10-18 起：包内二进制要 `strip`，仓库 `build/bin` 保留带调试信息的一份**（"稳妥做法"）。
   实测 `simpleplayer.exe` 5,412,067 → **578,062 字节（省 89.3%）**（我们原来 80% 的体积是 DWARF）
   —— 代价是崩溃栈只有地址、没有函数名，所以**排障用仓库那一份**。
