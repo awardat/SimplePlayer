@@ -27,6 +27,7 @@
 #include <atomic>
 #include <cmath>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <fstream>
 #include <iterator>
@@ -36,6 +37,8 @@
 #include <vector>
 
 #include <hrp/asio_info.hpp>
+#include <hrp/asio_pcm.hpp>
+#include <hrp/gain_stage.hpp>
 #include <hrp/engine.hpp>
 #include <hrp/playlist_scan.hpp>
 #include <hrp/player_source.hpp>
@@ -94,6 +97,12 @@ struct Playback {
     std::atomic<std::uint64_t> idle{0};
     std::atomic<std::uint64_t> pos{0};
     std::atomic<unsigned> rate{0};
+    // ASIO 模式（设备自己驱动，与 WASAPI 的 tick 驱动并存）
+    bool use_asio = false;
+    std::string driver;
+    hrp::dsp::GainStage gain;
+    std::mutex info_mu;
+    std::wstring info;                 // 最近一次自报/错误（供状态栏显示）
 
     ~Playback() {
         stop.store(true);
@@ -391,6 +400,72 @@ void worker_loop(Playback* p) {
     }
 }
 
+// ASIO 的 PCM 播放：设备自己驱动（play_pcm 的 fill 回调），与 WASAPI 那条 tick 路径并存。
+//   · 暂停（语义 A）：**不推进源**，往回调里写 0，设备保持运行；
+//   · 增益：0 dB 时**不进入** GainStage（真旁通）；
+//   · 停止：`should_stop` 返回 true，play_pcm 优雅收尾（会恢复驱动状态）。
+void worker_asio(Playback* p) {
+    const unsigned ch = p->src->channels();
+    // ★ 缓冲要按**回调请求的帧数**给 ★
+    //   实测（2026-10-22）：fill 里把取数量硬压成 1024（而回调请求更多）时，`play_pcm`
+    //   会认为"没填满"，一个回调也不触发 —— 现象是 played 一直 0 帧、也不报错。
+    hrp::dsp::ChannelBuffer buf(ch, 4096);
+
+    auto fill = [p, ch, &buf](double* interleaved, std::size_t frames) -> std::size_t {
+        (void)ch;
+        if (p->stop.load()) { return 0; }
+        if (p->pause.load()) {
+            std::memset(interleaved, 0, frames * 2 * sizeof(double));   // 暂停：吐静音，不推进源
+            return frames;
+        }
+        if (frames > buf.frames()) {
+            buf = hrp::dsp::ChannelBuffer(p->src->channels(), frames);
+        }
+        p->src->top_up();
+        const std::size_t got = p->src->take(buf, frames);
+        if (got == 0) { return 0; }
+        if (p->gain.enabled()) { p->gain.process(buf, got); }
+        for (std::size_t i = 0; i < got; ++i) {
+            interleaved[i * 2 + 0] = buf.channel(0)[i];
+            interleaved[i * 2 + 1] = buf.channel(1)[i];
+        }
+        p->written += got;
+        p->pos.store(p->src->produced());
+        return got;
+    };
+
+    hrp::io::asio::PcmPlaybackOptions opt;
+    opt.driver = p->driver;
+    opt.rate = static_cast<double>(p->rate.load());
+    opt.channels = 2;
+    // 分步自报：卡在哪一步要能看见（这是这类"0 帧且不报错"的唯一线索）
+    opt.on_step = [p](const std::string& s) {
+        std::lock_guard<std::mutex> lk(p->info_mu);
+        p->info = L"ASIO [步骤] " + utf8_to_wide(s);
+    };
+    opt.should_stop = [p]() { return p->stop.load(); };
+    // ★ max_frames 不能留 0 ★ CLI 一直传的是"秒数 × 率 × 2"；留 0 时 `play_pcm`
+    //   在建立流之后一个回调也不触发（实测：played 恒为 0 帧、也不报错）。
+    //   这里给一个够大的上限（源帧数），表示"直到源结束"。
+    opt.max_frames = static_cast<std::uint64_t>(p->src->frame_count()) ;
+    hrp::io::asio::PcmPlaybackResult r =
+        hrp::io::asio::play_pcm(fill, static_cast<long>(ch), opt);
+    std::wstring msg = L"ASIO";
+    if (!r.ok) {
+        msg += L" 失败：" + utf8_to_wide(r.error);
+    } else {
+        msg += L" 结束：驱动 " + utf8_to_wide(r.registry_name.empty() ? r.driver_name : r.registry_name);
+        msg += L"｜请求 " + num_w(r.requested_rate, 0) + L" Hz｜实跑 " +
+               num_w(r.actual_rate_streaming, 0) + L" Hz";
+        if (!r.note.empty()) { msg += L"｜" + utf8_to_wide(r.note); }
+    }
+    {
+        std::lock_guard<std::mutex> lk(p->info_mu);
+        p->info = msg;
+    }
+    p->done.store(true);
+}
+
 bool start_track(int index, std::wstring* why) {
     if (index < 0 || index >= static_cast<int>(g.tracks.size())) {
         *why = L"没有选中的曲目";
@@ -404,15 +479,38 @@ bool start_track(int index, std::wstring* why) {
         return false;
     }
     std::string dev;
+    bool use_asio = false;
     const int di = static_cast<int>(SendMessageW(g.combo, CB_GETCURSEL, 0, 0));
     if (di >= 0 && di < static_cast<int>(g.devices.size())) {
         const DeviceEntry& d = g.devices[static_cast<std::size_t>(di)];
-        if (d.asio) {
-            *why = L"该输出是 ASIO（尚未接到 GUI）；请选 WASAPI 端点";
-            return false;
-        }
+        use_asio = d.asio;
         dev = hrp::core::wide_to_utf8(d.id.c_str());
     }
+
+    // ★ ASIO：设备自己驱动（play_pcm 的 fill 回调）★
+    if (use_asio) {
+        if (src->is_dsd()) {
+            *why = L"ASIO 下播放 DSD 需要 native DSD 路径（尚未接到 GUI）；DoP 请选 WASAPI 端点";
+            return false;
+        }
+        auto pb = std::make_unique<Playback>();
+        pb->use_asio = true;
+        pb->driver = dev;
+        pb->rate.store(src->rate());
+        // ★ 必须给 Source 设块长并预读 ★
+        //   WASAPI 那条是 Engine::prepare() 做的；ASIO 这条自己驱动，漏了这一步就会：
+        //   block_frames_=0 ⇒ prefetch 读到 0 ⇒ 判 EOF ⇒ fill 永远返回 0 ⇒ play_pcm 立刻"曲终"。
+        //   实测现象：ASIOStart 成功、played 恒为 0 帧，状态栏只剩"步骤"信息。
+        src->set_block_frames(8192);
+        src->prefetch();
+        pb->gain.configure(g.gain_db);
+        pb->src = std::move(src);
+        g.transport.set_total_frames(pb->src->frame_count());
+        pb->worker = std::thread(worker_asio, pb.get());
+        g.pb = std::move(pb);
+        return true;
+    }
+
     auto pb = std::make_unique<Playback>();
     pb->sink = std::make_unique<hrp::player::WasapiSink>(dev, 100, src->bits());
     pb->eng = std::make_unique<hrp::player::Engine>(*src, *pb->sink);
@@ -967,11 +1065,31 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (!g.pb) { KillTimer(hwnd, 1); return 0; }
             if (g.pb->done.load()) {
+                // ★ 先把 ASIO 的结果/错误记下来再收尾 ★ 否则被"停止"覆盖，什么都看不到
+                std::wstring last;
+                {
+                    std::lock_guard<std::mutex> lk(g.pb->info_mu);
+                    last = g.pb->info;
+                }
                 KillTimer(hwnd, 1);
                 stop_playback();
-                SetTimer(hwnd, 1, 250, nullptr);      // 接着跑倒计时
-                set_status(L"曲终（设备释放中）");
-                refresh_transport_ui();
+                SetTimer(hwnd, 1, 250, nullptr);
+                set_status(last.empty() ? std::wstring(L"曲终（设备释放中）")
+                                        : (L"曲终：" + last));
+                return 0;
+            }
+            if (g.pb->use_asio) {
+                std::wstring extra;
+                {
+                    std::lock_guard<std::mutex> lk(g.pb->info_mu);
+                    extra = g.pb->info;
+                }
+                const std::uint64_t wr_a = g.pb->written.load();
+                std::wstring s = L"ASIO 播放中｜已送出 " + std::to_wstring(wr_a) + L" 帧";
+                if (g.pb->pause.load()) { s += L"（已暂停）"; }
+                if (!extra.empty()) { s += L"｜" + extra; }
+                set_status(s);
+                update_info_panels();
                 return 0;
             }
             const std::uint64_t wr = g.pb->written.load();
