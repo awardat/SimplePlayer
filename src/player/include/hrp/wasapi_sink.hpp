@@ -80,16 +80,8 @@ class WasapiSink : public Sink {
         //   因为独占下 `GetBuffer` 只要缓冲区有空位就立刻返回，节奏完全由调用方决定。
         //   CLI 一直用 `wait_for_space()`/`writable_frames()` 做这件事；Sink 必须照做，
         //   否则就是"提交成功但根本没按实时送"（最难查的一类假成功）。
-        // ★ 节奏来自**事件**，不是"可用帧数" ★
-        //   独占模式下 `writable_frames()` 恒等于整块（见 wasapi_pcm.cc 的注释），
-        //   真正表示"设备消费了一块"的是 `wait_for_space()` 的 WAAI 事件。
-        //   不在这里等，就会"提交飞快、实际没播"（实测：1 秒写出 50 秒音频）。
-        const std::size_t woke = out_.wait_for_space(120);
-        if (woke == 0 && !out_.is_open()) {
-            if (error != nullptr) { *error = "WASAPI 设备已关闭（等待设备周期时）"; }
-            return false;
-        }
-        // 超时（设备仍在但没给事件）不当作失败：照常提交，让 WasapiOutput 统计欠载。
+        // 节奏由调用方的 `wait_ready()` 管（Engine 在取源前就问过了）——
+        // 这里只管提交，别再加等待，否则等待会重复。
         if (!out_.submit(buf, frames)) {
             if (error != nullptr) { *error = "WASAPI 提交失败（设备可能已断开或被抢占）"; }
             return false;
@@ -99,16 +91,13 @@ class WasapiSink : public Sink {
 
     [[nodiscard]] std::size_t preferred_block() const override { return out_.buffer_frames(); }
 
+    // 等设备周期事件：等到 = 可以写；超时/设备关了 = 这一轮别写
+    [[nodiscard]] bool wait_ready(unsigned timeout_ms) override {
+        if (!out_.is_open()) { return false; }
+        return out_.wait_for_space(timeout_ms) != 0;
+    }
+
     bool write_idle(std::size_t frames, std::string* error) override {
-        // ★ 空闲帧同样要等设备周期 ★
-        //   2026-10-22 实测：只有 `write()` 等、`write_idle()` 不等时，暂停期间工作线程会**空转**——
-        //   1.6 秒里提交了 68165 块 × 48000 帧（空闲统计涨到 32.7 亿），CPU 空烧、停止也变慢。
-        //   空闲帧和音频帧在设备看起来是同一件事，节奏必须一样。
-        const std::size_t woke = out_.wait_for_space(120);
-        if (woke == 0 && !out_.is_open()) {
-            if (error != nullptr) { *error = "WASAPI 设备已关闭（空闲帧等待设备周期时）"; }
-            return false;
-        }
         if (!out_.submit_silence(frames)) {
             if (error != nullptr) { *error = "WASAPI 静音提交失败"; }
             return false;

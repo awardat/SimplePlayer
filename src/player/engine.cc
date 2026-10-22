@@ -75,6 +75,18 @@ bool Engine::tick(std::string* error) {
         return true;
     }
 
+    // ★ 先问设备能不能收，**再**决定要不要取源 ★
+    //   顺序反过来就会丢样：取了却写不出去，只能丢掉这一块或自己缓存（两者都容易算错位置）。
+    //   超时（没空间）时这一轮什么都不做，直接返回"还有内容"，下一轮再试。
+    // 等待上限要**大于等于设备周期**（本机独占 48000 帧 / 500 ms）：
+    //   取 120 ms 时每块都超时 ⇒ 一块也写不出去（实测：written 停在 48000、starvations 一路涨）。
+    //   ★ 注意 ★ 这个上限也决定了"停止"的最坏延迟；要让停止更跟手，正确做法是给
+    //   `WasapiOutput::wait_for_space()` 加**可取消**的等待（见计划 §10.17 的下一步）。
+    if (!sink_.wait_ready(900)) {
+        if (!transport_.paused()) { ++stats_.starvations; }
+        return true;
+    }
+
     // ① 取数（暂停时**完全跳过** —— 这就是"源不前进"）
     std::size_t got = gate_.fill(
         buf_, block_,

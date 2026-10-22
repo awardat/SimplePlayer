@@ -39,6 +39,15 @@ class Sink {
     virtual void halt() {}
 
     virtual void close() {}
+    // ★ 能否写入 ★ 返回 true 表示"现在写不会长时间阻塞"（设备腾出了空间）。
+    // 为什么加它（而不是让 write 自己等）：Engine 必须**在取源之前**知道设备能不能收 ——
+    // 先取再发现写不出去，就只能把这一块丢掉（丢样），或者自己缓存（复杂且容易算错位置）。
+    // 语义：最多等 `timeout_ms`；返回 false = 这一轮没空间，调用方**什么都别做**，下轮再试。
+    [[nodiscard]] virtual bool wait_ready(unsigned timeout_ms) {
+        (void)timeout_ms;
+        return true;
+    }
+
     // 写一段音频（`frames` 帧，`buf` 里是多声道**未交错**样值）
     virtual bool write(const hrp::dsp::ChannelBuffer& buf, std::size_t frames, std::string* error) = 0;
     // 首选块长（帧）。**必须在 open() 之后**查询。
