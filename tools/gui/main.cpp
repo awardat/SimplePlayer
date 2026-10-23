@@ -123,7 +123,9 @@ struct Playback {
     bool use_asio = false;
     std::string driver;
     hrp::dsp::GainStage gain;
-    std::wstring src_note;    // SRC 自报（如 8× → 352.8k / uto → 352.8k（8×））
+    std::wstring src_note;    // SRC 自报（如 8× / uto：8×）
+    // ASIO PCM 那条路没有 Engine，所以 SRC 流放在这里（WASAPI 走 Engine 内部那份）
+    std::unique_ptr<hrp::dsp::SrcStream> src_stream;
     // 电平（只读测量）：WASAPI 走 Engine 里那份，ASIO PCM 用它（在 fill 里测）。
     // DSD 两种载体都不测 —— DoP 字/DSD 字节不是音频样值，测出来没有意义。
     hrp::dsp::LevelMeter meter;
@@ -711,11 +713,23 @@ void worker_asio(Playback* p) {
         if (frames > buf.frames()) {
             buf = hrp::dsp::ChannelBuffer(p->src->channels(), frames);
         }
-        p->src->top_up();
-        const std::size_t got = p->src->take(buf, frames);
+        // ★ SRC 就在这里 ★ 与 WASAPI 那条走**同一个** SrcStream（同一套滤波器、同一个真旁通判据）。
+        //   `fill()` 返回**输出**帧数；返回 0 = 输入取尽且尾巴已排空 ⇒ 容器（play_pcm）收尾。
+        std::size_t got = 0;
+        if (p->src_stream) {
+            auto pull = [p](hrp::dsp::ChannelBuffer& dst, std::size_t n) -> std::size_t {
+                p->src->top_up();
+                return p->src->take(dst, n);
+            };
+            if (p->src->at_end()) { p->src_stream->mark_input_end(); }
+            got = p->src_stream->fill(pull, buf, frames);
+        } else {
+            p->src->top_up();
+            got = p->src->take(buf, frames);
+        }
         if (got == 0) { return 0; }
         if (p->gain.enabled()) { p->gain.process(buf, got); }
-    p->meter.measure(buf, got);   // 电平：与 WASAPI 同口径（增益之后、只读）
+        p->meter.measure(buf, got);   // 电平：与 WASAPI 同口径（增益之后、只读）
         for (std::size_t i = 0; i < got; ++i) {
             interleaved[i * 2 + 0] = buf.channel(0)[i];
             interleaved[i * 2 + 1] = buf.channel(1)[i];
@@ -919,19 +933,42 @@ bool start_track(int index, std::wstring* why) {
         auto pb = std::make_unique<Playback>();
         pb->use_asio = true;
         pb->driver = dev;
-        // ★ ASIO 的 SRC 尚未接通（2026-10-23）★ —— 不许静默忽略用户的选择：
-        //   WASAPI 那条已经真升频了，ASIO 这条还在直通 ⇒ 必须自报，否则"选了没反应"会再骗一次。
-        if (!src->is_dsd() && g.src_tier > 0) {
-            pb->src_note = L"ASIO：SRC 本版未接通（当前直通；WASAPI 已生效）";
+        // ★ ASIO 的 SRC（2026-10-23 接通）★ 与 WASAPI 同一套 SrcStream、同一个目标率选择。
+        //   以前这条路只把档位存进 cfg（界面写"未接通"）；现在真的按目标率驱动设备。
+        //   DSD 不升频（1 位流不能重采样）⇒ 自报后直通。
+        unsigned src_target = 0;
+        if (src->is_dsd()) {
+            if (g.src_tier > 0) { pb->src_note = L"DSD：SRC 已忽略（1 位流不能重采样）"; }
+        } else if (g.src_tier > 0 && di >= 0 && di < static_cast<int>(g.devices.size())) {
+            const SrcChoice sc = choose_src_for(g.devices[static_cast<std::size_t>(di)], src->rate());
+            if (sc.on) { src_target = sc.rate; }
+            pb->src_note = sc.note;
         }
-        pb->rate.store(src->rate());
+        const unsigned play_rate = (src_target != 0) ? src_target : src->rate();
+        pb->rate.store(play_rate);            // ★ 设备率（回调节拍与位置换算都用它）
         pb->src_bits = src->bits();
         pb->src_rate = src->rate();
         pb->out_bits = 32;                    // ASIO 路径固定 ASIOSTInt32LSB（实测回读）
         pb->out_valid_bits = (src->bits() > 32) ? 32 : src->bits();   // 24 位源左对齐进 32 容器 ⇒ 有效 24
-        pb->out_rate = src->rate();
+        pb->out_rate = play_rate;
         pb->total_seconds = src->rate() == 0 ? 0.0
                                              : static_cast<double>(src->frame_count()) / static_cast<double>(src->rate());
+        // SRC 流必须在 worker 起跑**之前**建好（worker 里只读指针）
+        if (src_target != 0) {
+            auto stream = std::make_unique<hrp::dsp::SrcStream>();
+            hrp::dsp::ResamplerConfig cfg;
+            cfg.in_rate = static_cast<double>(src->rate());
+            cfg.out_rate = static_cast<double>(src_target);
+            cfg.taps_per_phase = 160;
+            cfg.attenuation_db = 160.0;
+            cfg.phases = 0;
+            std::string serr;
+            if (!stream->prepare(cfg, src->channels(), 16384, &serr)) {
+                *why = L"SRC 准备失败：" + utf8_to_wide(serr);
+                return false;
+            }
+            pb->src_stream = std::move(stream);
+        }
         // ★ 必须给 Source 设块长并预读 ★
         //   WASAPI 那条是 Engine::prepare() 做的；ASIO 这条自己驱动，漏了这一步就会：
         //   block_frames_=0 ⇒ prefetch 读到 0 ⇒ 判 EOF ⇒ fill 永远返回 0 ⇒ play_pcm 立刻"曲终"。
@@ -1834,6 +1871,14 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     const std::uint64_t bytes = g.pb->written.load();
                     const unsigned br = g.pb->rate.load();
                     secs_now = br == 0 ? 0.0 : static_cast<double>(bytes) / (static_cast<double>(br) / 8.0);
+                } else if (g.pb->use_asio) {
+                    // ★ ASIO 用"**已送出**的输出帧 ÷ 设备率" ★（2026-10-23 实测）
+                    //   不能用 pos：开了 SRC 之后 pos 是"取了多少源帧"，这条路上它并不跟着走
+                    //   （实测 written 已 66 万帧、界面仍 0:00）；written 就是真正写进驱动、
+                    //   按设备率在播的帧数，有无 SRC 都成立。
+                    const unsigned rt_now = g.pb->rate.load();
+                    secs_now = rt_now == 0 ? 0.0
+                                           : static_cast<double>(g.pb->written.load()) / static_cast<double>(rt_now);
                 } else {
                     const unsigned rt_now = g.pb->rate.load();
                     secs_now = rt_now == 0 ? 0.0 : static_cast<double>(g.pb->pos.load()) / static_cast<double>(rt_now);
