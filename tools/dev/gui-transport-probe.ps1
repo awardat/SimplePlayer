@@ -2,7 +2,7 @@
 # 复现用户报的现象：列表里没焦点时按 ▶ 不播放；有焦点播放后 ▶ 不显示按下、■ 变灰无法停止。
 # 读的是**控件真实状态**（IsWindowEnabled + BM_GETCHECK），不是看截图猜。
 param([string]$Gui = 'build\bin\sp-gui.exe', [string]$Play = '', [switch]$SelectFirst, [switch]$ThenStop,
-      [switch]$Asio)
+      [switch]$Asio, [int]$HoldSeconds = 0)
 
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
@@ -116,6 +116,12 @@ try {
         Snap 'after clicking ▶'
         Start-Sleep -Milliseconds 1500
         Snap 'after 1.5 s more'
+    }
+
+    # -HoldSeconds：再多等 n 秒后补一次快照（用来验"播 N 秒会不会被提前掐断"）
+    if ($HoldSeconds -gt 0) {
+        Start-Sleep -Seconds $HoldSeconds
+        Snap ("after {0} s more" -f $HoldSeconds)
     }
 
     # 停止 → 释放：这正是"停止后释放"那条流程，用户 2026-10-23 报过它没法试

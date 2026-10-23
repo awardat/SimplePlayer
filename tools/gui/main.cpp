@@ -752,7 +752,17 @@ void worker_asio(Playback* p) {
     // ★ max_frames 不能留 0 ★ CLI 一直传的是"秒数 × 率 × 2"；留 0 时 `play_pcm`
     //   在建立流之后一个回调也不触发（实测：played 恒为 0 帧、也不报错）。
     //   这里给一个够大的上限（源帧数），表示"直到源结束"。
-    opt.max_frames = static_cast<std::uint64_t>(p->src->frame_count()) ;
+    // ★ 必须按**输出**帧数给 ★（2026-10-23 用户实测：ASIO 播 FLAC 约 15 秒就跳下一曲）
+    //   `play_pcm` 数的是"写进驱动的输出帧"；开了 SRC 后输出帧 = 源帧 × 倍率。
+    //   以前直接给源帧数 ⇒ 98.4 s 的 44.1k 素材在 352.8k 上只有 12.3 s 就到上限。
+    {
+        const unsigned src_rt = p->src->rate();
+        const unsigned out_rt = p->rate.load();
+        const std::uint64_t frames = static_cast<std::uint64_t>(p->src->frame_count());
+        opt.max_frames = (src_rt == 0 || out_rt == 0 || src_rt == out_rt)
+                             ? frames
+                             : frames * out_rt / src_rt;
+    }
     hrp::io::asio::PcmPlaybackResult r =
         hrp::io::asio::play_pcm(fill, static_cast<long>(ch), opt);
     std::wstring msg = L"ASIO";
@@ -1007,7 +1017,10 @@ bool start_track(int index, std::wstring* why) {
         *why = L"无法播放：" + utf8_to_wide(err);
         return false;
     }
-    pb->rate.store(src->rate());
+    // ★ 设备率，不是源率 ★（2026-10-23 用户实测：WASAPI 开 SRC 后计时按倍率加速）
+    //   位置 `pos` 来自 `Engine::transport().position_frames()`，那是**输出**帧数；
+    //   以前这里存源率 ⇒ 352.8k 的输出帧 ÷ 44.1k，时间就走了 8 倍速。
+    pb->rate.store(pb->sink->output().negotiated().sample_rate);
     pb->src_bits = src->bits();
     pb->src_rate = src->rate();
     {
