@@ -1399,6 +1399,10 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.btn_prev = CreateWindowW(L"BUTTON", L"◀◀", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 10, 10,
                                        hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_BTN_PREV)), nullptr,
                                        nullptr);
+            // ★ ▶ / ❚❚ 用 BS_AUTOCHECKBOX | BS_PUSHLIKE 换来"按下"的外观，但有个副作用：
+            //   系统会在点击后**自己**勾上/取消勾选，所以**每条处理路径都必须调 refresh_transport_ui()
+            //   把状态按 Transport 回正**。2026-10-23 实测事故：没选中曲目时点 ▶ 失败后直接 return，
+            //   结果按钮停在"已按下"而实际没播；反过来"在播却不显示按下"也是同一类漏刷新。
             g.btn_play = CreateWindowW(L"BUTTON", L"▶",
                                        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | BS_PUSHLIKE, 0, 0, 10, 10,
                                        hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_BTN_PLAY)), nullptr,
@@ -1720,11 +1724,25 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (id == ID_BTN_PLAY || id == ID_BTN_PAUSE) {
                 if (g.releasing) {
                     set_status(L"设备正在释放中（驱动需要约 4 秒），请稍候…");
+                    refresh_transport_ui();
                     return 0;
                 }
                 if (!g.pb) {
+                    // ★ 没有焦点也能播：从第 1 首开始（用户口径 2026-10-23）★
+                    //   以前直接 start_track(g.sel=-1) ⇒ "无法播放：没有选中的曲目"；
+                    //   而空格键那条路早就做了同样的兜底，两条路必须一致。
+                    if (g.sel < 0 && !g.tracks.empty()) {
+                        g.sel = 0;
+                        ListView_SetItemState(g.list, 0, LVIS_SELECTED | LVIS_FOCUSED,
+                                              LVIS_SELECTED | LVIS_FOCUSED);
+                        update_info_panels();
+                    }
                     std::wstring why;
-                    if (!start_track(g.sel, &why)) { set_status(L"无法播放：" + why); return 0; }
+                    if (!start_track(g.sel, &why)) {
+                        set_status(L"无法播放：" + why);
+                        refresh_transport_ui();      // ★ 失败也要回正按钮 ★（见下方注释）
+                        return 0;
+                    }
                     g.transport.set_loaded(true);
                     SetTimer(hwnd, 1, 100, nullptr);
                 } else {
@@ -1737,6 +1755,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (g.tracks.empty()) { return 0; }
                 if (g.releasing) {
                     set_status(L"设备正在释放中（约 4 秒），请稍候…");
+                    refresh_transport_ui();
                     return 0;
                 }
                 const int n = static_cast<int>(g.tracks.size());
@@ -1764,7 +1783,11 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                           LVIS_SELECTED | LVIS_FOCUSED);
                     g.transport.set_loaded(true);
                     std::wstring why;
-                    if (!start_track(idx, &why)) { set_status(L"无法播放：" + why); return 0; }
+                    if (!start_track(idx, &why)) {
+                        set_status(L"无法播放：" + why);
+                        refresh_transport_ui();
+                        return 0;
+                    }
                     SetTimer(hwnd, 1, 100, nullptr);
                 }
                 update_info_panels();
