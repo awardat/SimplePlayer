@@ -1,3 +1,5 @@
 // sp-gui 的 Windows 资源：只放图标（窗口/任务栏/exe 都用它）
+// ID 与 main.cpp 共用 resource_ids.h —— 不要在这里写裸标识符（那样会变成**字符串**资源名）
 #include <windows.h>
+#include "resource_ids.h"
 IDI_APP_ICON ICON "sp-icon.ico"

@@ -51,6 +51,8 @@
 #include <hrp/utf8_path.hpp>
 #include <hrp/wasapi_pcm.hpp>
 
+#include "resource_ids.h"   // IDI_APP_ICON（与 sp-gui.rc 共用，见该文件注释）
+
 namespace {
 
 using hrp::core::utf8_to_wide;
@@ -64,6 +66,7 @@ constexpr int ID_BTN_RESCAN = 1006;
 constexpr int ID_COMBO_SRC = 1012;
 constexpr int ID_BTN_PAUSE = 1013;
 constexpr int ID_COMBO_BITS = 1014;
+constexpr int ID_BTN_CLEAR = 1015;   // 清空播放列表
 constexpr int ID_VOL = 1007;
 constexpr int ID_LIST = 1008;
 constexpr int ID_INFO_TRACK = 1009;
@@ -133,6 +136,7 @@ struct App {
     HWND btn_pause = nullptr;
     HWND btn_next = nullptr;
     HWND btn_rescan = nullptr;
+    HWND btn_clear = nullptr;    // 清空播放列表（扫把）
     HWND bits = nullptr;
     HWND label_bits = nullptr;
     HWND src = nullptr;
@@ -1296,9 +1300,15 @@ void layout(HWND hwnd) {
                rp.bottom - rp.top - 2 * tp, TRUE);
     MoveWindow(g.vol, rv.left, rv.top, rv.right - rv.left, rv.bottom - rv.top, TRUE);
 
-    // ---- 第 3 行：Playlist 标签 + 播放列表（列表保持原样的白底 + 凹陷边框）----
+    // ---- 第 3 行：Playlist 标签（左）+ 清空按钮（右）+ 播放列表 ----
     const int y3 = y2 + row2_h + 4;
     MoveWindow(g.label_play, m + 2, y3, 120, 18, TRUE);
+    // 清空按钮贴在标签行右端（用户口径 2026-10-23：找个地方放个扫把）
+    {
+        const int cw = 78;
+        const int ch = 20;
+        MoveWindow(g.btn_clear, W - m - cw, y3 - 1, cw, ch, TRUE);
+    }
     const int y3b = y3 + 20;
     const int h3 = H - y3b - row4_h - m - 2;
     MoveWindow(g.list, m, y3b, W - 2 * m, h3 > 40 ? h3 : 40, TRUE);
@@ -1409,6 +1419,10 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.btn_rescan = CreateWindowW(L"BUTTON", L"刷新", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 10, 10,
                                          hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_BTN_RESCAN)), nullptr,
                                          nullptr);
+            // 清空播放列表（扫把）。emoji 在默认 GUI 字体里不一定有字形 —— 实拍确认过再定文案。
+            g.btn_clear = CreateWindowW(L"BUTTON", L"🧹 清空", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 10, 10,
+                                        hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_BTN_CLEAR)), nullptr,
+                                        nullptr);
 
             g.info_track = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 10, 10, hwnd,
                                          reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_INFO_TRACK)), nullptr,
@@ -1486,7 +1500,8 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             for (HWND h : {g.info_track, g.info_play}) {
                 SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g.font_big), TRUE);
             }
-            for (HWND h : {g.btn_prev, g.btn_play, g.btn_pause, g.btn_stop, g.btn_next, g.btn_rescan, g.combo, g.src, g.bits}) {
+            for (HWND h : {g.btn_prev, g.btn_play, g.btn_pause, g.btn_stop, g.btn_next, g.btn_rescan, g.btn_clear,
+                           g.combo, g.src, g.bits}) {
                 SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g.font), TRUE);
             }
 
@@ -1675,6 +1690,31 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const int id = LOWORD(wp);
             if (id == ID_BTN_RESCAN) {
                 rescan_devices();
+                return 0;
+            }
+            // ★ 清空播放列表（扫把）★ 用户口径 2026-10-23。
+            //   语义：这就是"把列表清掉"，所以**正在播放也一并停掉** —— 否则 g.sel 指向已不存在的行，
+            //   曲终自动前进、切曲、信息面板都会指着空气。停止沿用全局规则（异步释放，约 4 秒）。
+            if (id == ID_BTN_CLEAR) {
+                if (g.tracks.empty()) {
+                    set_status(L"播放列表已经是空的");
+                    return 0;
+                }
+                const std::size_t n = g.tracks.size();
+                const bool was_playing = (g.pb != nullptr);
+                if (was_playing) {
+                    stop_playback();
+                    if (g.releasing) { SetTimer(hwnd, 1, 250, nullptr); } else { KillTimer(hwnd, 1); }
+                }
+                g.tracks.clear();
+                g.sel = -1;
+                g.pending_index = -1;          // 排队中的切曲也作废（列表空了，它没有目标）
+                g.now_playing.clear();
+                refresh_list();
+                update_info_panels();
+                refresh_transport_ui();
+                set_status(L"已清空播放列表（" + std::to_wstring(n) + L" 首）" +
+                           (was_playing ? L"；设备正在释放（约 4 秒）" : L""));
                 return 0;
             }
             if (id == ID_BTN_PLAY || id == ID_BTN_PAUSE) {
@@ -1885,6 +1925,21 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
     wc.lpszClassName = L"SimplePlayerGui";
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;   // 背景在 WM_ERASEBKGND 里自己刷（面板灰），别让系统再刷一次白底
+    // ★ 标题栏左上角 / Alt+Tab 的图标 ★（2026-10-23 用户实测"左上角没图标"）
+    //   以前只把图标编进了 exe 资源，**从没设到窗口上** —— 资源管理器靠 exe 资源的第一个图标
+    //   显示任务栏图标（所以那边看着是好的），但窗口的标题栏图标来自窗口类/WM_SETICON，
+    //   没设就只剩一个通用的空白位图。大小两个都要给：标题栏用小图标，Alt+Tab 用大图标。
+    const int cx_small = GetSystemMetrics(SM_CXSMICON);
+    const int cy_small = GetSystemMetrics(SM_CYSMICON);
+    const int cx_big = GetSystemMetrics(SM_CXICON);
+    const int cy_big = GetSystemMetrics(SM_CYICON);
+    // WNDCLASSW 只有 hIcon（hIconSm 是 WNDCLASSEXW 的）⇒ 大图标给窗口类，
+    // 小图标在创建窗口后用 WM_SETICON(ICON_SMALL) 设（标题栏左上角用的就是它）。
+    const HICON icon_big = static_cast<HICON>(LoadImageW(inst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, cx_big,
+                                                         cy_big, LR_DEFAULTCOLOR));
+    const HICON icon_small = static_cast<HICON>(LoadImageW(inst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+                                                           cx_small, cy_small, LR_DEFAULTCOLOR));
+    wc.hIcon = icon_big;
     RegisterClassW(&wc);
 
     HWND hwnd = CreateWindowExW(0, L"SimplePlayerGui",
@@ -1897,6 +1952,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
                                 WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1180,
                                 720, nullptr, nullptr, inst, nullptr);
     if (hwnd == nullptr) { return 1; }
+    // 标题栏左上角用的是**小图标**（ICON_SMALL）；大图标给 Alt+Tab / 任务栏切换器
+    if (icon_small != nullptr) { SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon_small)); }
+    if (icon_big != nullptr) { SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon_big)); }
 
     // 命令行上的文件进播放列表（标签由 add_track 读）
     if (cmdline != nullptr && cmdline[0] != L'\0') {

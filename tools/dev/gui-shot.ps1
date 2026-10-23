@@ -6,6 +6,7 @@ param(
     [string]$Gui = 'build\bin\sp-gui.exe',
     [string]$Out = 'build\gui-shot\shot.png',
     [string]$Play = '',      # 给一个媒体路径：写进 cfg 并双击第一行，截"播放中"的样子
+    [string]$Click = '',     # 点一个按钮（按文字包含匹配）后再截图，例如 -Click 清空
     # print  = PrintWindow(hdc, 0)：让窗口自己画到内存 DC（子控件不一定响应 WM_PRINTCLIENT）
     # full   = PrintWindow(hdc, 2)：PW_RENDERFULLCONTENT，DWM 合成后的真实外观
     # screen = 直接从屏幕抓（需要窗口在最前；最接近肉眼所见）
@@ -46,10 +47,12 @@ public class Shot {
     public delegate bool EnumProc(IntPtr h, IntPtr p);
     [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr h, EnumProc cb, IntPtr p);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, StringBuilder sb, int n);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr h, StringBuilder sb, int n);
     [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     public static List<IntPtr> Kids(IntPtr r) { var l = new List<IntPtr>(); EnumChildWindows(r, delegate(IntPtr h, IntPtr p){ l.Add(h); return true; }, IntPtr.Zero); return l; }
     public static string C(IntPtr h) { var sb = new StringBuilder(256); GetClassNameW(h, sb, sb.Capacity); return sb.ToString(); }
+    public static string T(IntPtr h) { var sb = new StringBuilder(512); GetWindowTextW(h, sb, sb.Capacity); return sb.ToString(); }
 }
 '@
 
@@ -71,6 +74,19 @@ try {
         $lp = [IntPtr]((32 -shl 16) -bor 100)
         $null = [Shot]::PostMessageW($list, 0x0203, [IntPtr]1, $lp)
         Start-Sleep -Milliseconds 2000
+    }
+
+    # 点一个按钮（按文字包含匹配）：用 PostMessage(BM_CLICK)，不阻塞。
+    # 跨进程 SendMessage 会等对端处理完，遇到长操作就卡住（踩过），所以一律 Post。
+    if ($Click) {
+        $target = [IntPtr]::Zero
+        foreach ($h in [Shot]::Kids($hwnd)) {
+            if ([Shot]::C($h) -eq 'Button' -and [Shot]::T($h).Contains($Click)) { $target = $h; break }
+        }
+        if ($target -eq [IntPtr]::Zero) { throw "no button containing '$Click'" }
+        Write-Output ("click   : '" + [Shot]::T($target) + "'")
+        $null = [Shot]::PostMessageW($target, 0x00F5, [IntPtr]0, [IntPtr]0)   # BM_CLICK
+        Start-Sleep -Milliseconds 1200
     }
 
     $r = New-Object Shot+RECT
