@@ -115,6 +115,7 @@ struct Playback {
     unsigned src_bits = 0;
     unsigned src_rate = 0;
     unsigned out_bits = 0;
+    unsigned out_valid_bits = 0;   // 有效位（0 = 与容器相同）；界面要自报它，见 §2 不变量 3
     unsigned out_rate = 0;
     double total_seconds = 0.0;      // 曲目总时长（秒；0 = 未知）
     std::atomic<double> pos_seconds{0.0};   // 已播秒数
@@ -614,22 +615,29 @@ void update_info_panels() {
         p += L"格式   " + std::wstring(t.is_dsd ? L"DSF（DSD 原样直送）" : L"PCM") + L"\r\n";
         p += L"输出   " + output_mode_text(t.is_dsd) + L"\r\n";
         {
-            // 源 → 现（例如 16 / 44.1k -> 16 / 44.1k）
-            auto fmt = [](unsigned bits, unsigned rate) {
-                wchar_t buf[48] = {};
-                std::swprintf(buf, 48, L"%u / %.1fk", bits, static_cast<double>(rate) / 1000.0);
+            // 源 → 现（例如 16 / 44.1k -> 16 / 44.1k；24 位源进 32 容器时写 "32(24 有效)"）
+            // ★ 只报容器会误导 ★（用户 2026-10-23 实测：位深=旁通、这里却显示 "24 -> 32"，
+            //   看上去像"升到 32 位了"，其实数据仍是 24 位有效、只是装进更宽的容器，逐位不变）。
+            auto fmt = [](unsigned bits, unsigned valid, unsigned rate) {
+                wchar_t buf[64] = {};
+                if (valid != 0 && valid < bits) {
+                    std::swprintf(buf, 64, L"%u(%u 有效) / %.1fk", bits, valid,
+                                  static_cast<double>(rate) / 1000.0);
+                } else {
+                    std::swprintf(buf, 64, L"%u / %.1fk", bits, static_cast<double>(rate) / 1000.0);
+                }
                 return std::wstring(buf);
             };
             if (g.pb) {
-                p += L"采样   " + fmt(g.pb->src_bits, g.pb->src_rate) + L" -> " +
-                     fmt(g.pb->out_bits, g.pb->out_rate) +
-                     (g.bits_mode == 0 ? L"（旁通：按源位深）"
-                                       : (g.bits_mode == 1 ? L"（auto：32→24→16）"
-                                                           : (L"（指定 " + std::to_wstring(g.bits_mode) + L" 位）"))) +
+                p += L"采样   " + fmt(g.pb->src_bits, 0, g.pb->src_rate) + L" -> " +
+                     fmt(g.pb->out_bits, g.pb->out_valid_bits, g.pb->out_rate) +
+                     // ★ 不再重复位深档位（用户口径 2026-10-23）★
+                     //   第一行已经有"位深: 旁通"的下拉框，这里再写一遍"（旁通：按源位深）"是废话，
+                     //   而且让这一行变长、折行。SRC 的自报保留：它说的是**这一次实际生效的倍率**。
                      (g.pb->src_note.empty() ? std::wstring() : (L"｜SRC " + g.pb->src_note)) +
                      L"\r\n";
             } else {
-                p += L"采样   " + fmt(t.is_dsd ? 1u : 16u, 44100u) + L" -> （未播放）\r\n";
+                p += L"采样   " + fmt(t.is_dsd ? 1u : 16u, 0, 44100u) + L" -> （未播放）\r\n";
             }
         }
         {
@@ -920,6 +928,7 @@ bool start_track(int index, std::wstring* why) {
         pb->src_bits = src->bits();
         pb->src_rate = src->rate();
         pb->out_bits = 32;                    // ASIO 路径固定 ASIOSTInt32LSB（实测回读）
+        pb->out_valid_bits = (src->bits() > 32) ? 32 : src->bits();   // 24 位源左对齐进 32 容器 ⇒ 有效 24
         pb->out_rate = src->rate();
         pb->total_seconds = src->rate() == 0 ? 0.0
                                              : static_cast<double>(src->frame_count()) / static_cast<double>(src->rate());
@@ -967,6 +976,9 @@ bool start_track(int index, std::wstring* why) {
     {
         const hrp::io::OutputConfig& neg = pb->sink->output().negotiated();
         pb->out_bits = neg.bits;
+        // ★ 有效位必须一起自报 ★（用户 2026-10-23 实测：位深=旁通、行 2 却显示 "24 -> 32"）
+        //   32 是**容器**宽度，数据仍是 24 位有效（左对齐、低位补零，逐位不变）。只报容器会让人以为"升位了"。
+        pb->out_valid_bits = (neg.valid_bits == 0) ? neg.bits : neg.valid_bits;
         pb->out_rate = neg.sample_rate;
     }
     pb->total_seconds = src->rate() == 0 ? 0.0
@@ -1348,7 +1360,7 @@ LRESULT CALLBACK vol_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 if (x0 < vg.meter.left) { x0 = vg.meter.left; }
                 HBRUSH trough = CreateSolidBrush(dim ? RGB(232, 232, 232) : RGB(226, 226, 226));
                 HBRUSH bar = CreateSolidBrush(RGB(70, 130, 200));
-                HPEN hold_pen = CreatePen(PS_SOLID, 2, dim ? RGB(190, 190, 190) : RGB(40, 40, 40));
+                HBRUSH hold_brush = CreateSolidBrush(dim ? RGB(190, 190, 190) : RGB(40, 40, 40));
                 for (int ch = 0; ch < bars; ++ch) {
                     RECT slot{x0 + ch * (bw + bgap), vg.meter.top, x0 + ch * (bw + bgap) + bw,
                               vg.meter.bottom};
@@ -1364,13 +1376,13 @@ LRESULT CALLBACK vol_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                     const double hold = g_meter_hold_db[ch];
                     if (hold > -60.0) {
                         const int hy = y_from_gain(vg, hold);
-                        HGDIOBJ oldh = SelectObject(dc, hold_pen);
-                        MoveToEx(dc, slot.left, hy, nullptr);
-                        LineTo(dc, slot.right, hy);
-                        SelectObject(dc, oldh);
+                        RECT hl{slot.left, hy - 1, slot.right, hy + 1};
+                        if (hl.top < slot.top) { hl.top = slot.top; }
+                        if (hl.bottom > slot.bottom) { hl.bottom = slot.bottom; }
+                        FillRect(dc, &hl, hold_brush);
                     }
                 }
-                DeleteObject(hold_pen);
+                DeleteObject(hold_brush);
                 DeleteObject(bar);
                 DeleteObject(trough);
                 if (dim) {

@@ -7,6 +7,7 @@ param(
     [string]$Out = 'build\gui-shot\shot.png',
     [string]$Play = '',      # 给一个媒体路径：写进 cfg 并双击第一行，截"播放中"的样子
     [string]$Click = '',     # 点一个按钮（按文字包含匹配）后再截图，例如 -Click 清空
+    [string]$Open = '',      # 用**命令行参数**打开一个媒体文件（不写 cfg，避免上一次实例退出时把 cfg 覆盖掉）
     # print  = PrintWindow(hdc, 0)：让窗口自己画到内存 DC（子控件不一定响应 WM_PRINTCLIENT）
     # full   = PrintWindow(hdc, 2)：PW_RENDERFULLCONTENT，DWM 合成后的真实外观
     # screen = 直接从屏幕抓（需要窗口在最前；最接近肉眼所见）
@@ -56,7 +57,14 @@ public class Shot {
 }
 '@
 
-$proc = Start-Process -FilePath $exe -WorkingDirectory $dir -PassThru
+$proc = if ($Open) {
+    # ★ 带空格的路径必须自己加引号 ★ 实测（2026-10-23）：不加引号时 PowerShell 把参数按空格传下去，
+    #   程序那边的命令行解析就把它拆成 26 段，界面上出现 26 条假曲目。
+    $quoted = '"' + (Abs $Open) + '"'
+    Start-Process -FilePath $exe -WorkingDirectory $dir -ArgumentList @($quoted) -PassThru
+} else {
+    Start-Process -FilePath $exe -WorkingDirectory $dir -PassThru
+}
 try {
     $hwnd = [IntPtr]::Zero
     for ($i = 0; $i -lt 100; ++$i) {
