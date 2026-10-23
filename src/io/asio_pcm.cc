@@ -612,13 +612,16 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
             (void)asio->future(kAsioSetIoFormat, &back);
         }
         const SampleTypeInfo ti = describe_sample_type_impl(dsd_type);
+        // ★ 措辞更正（2026-10-23）★ 这里过去写"native DSD 送流尚未实现" —— 那句话现在是**错的**，
+        //   真正的播放在 play_dsd_native()（类型 33，逐字节反转），已真机验通（计划 §8.7）。
+        //   本分支只在**探测**模式（--dsd-probe）下走到：只报能力、不送流。
         std::fprintf(stderr,
-                     "  ★ .dsf + --asio：本次只做了**能力探测**（native DSD 送流尚未实现）\n"
+                     "  ★ .dsf + --asio 的**能力探测**分支：只报能力、不送流（播放请去掉 --dsd-probe）\n"
                      "    驱动可切 DSD = %s；切过去后采样类型 = %s（ASIOSampleType %ld）%s\n"
-                     "    native DSD 的字节映射与 D-2 判据已就绪（dsd_native.hpp），送流是下一步 ✓\n",
+                     "    真正播放走 play_dsd_native()（类型 33 / 逐字节反转），已真机验通\n",
                      can_dsd ? "是" : "否", ti.name, dsd_type,
                      ti.is_dsd ? "（是 DSD 类型 ✓）" : "（不是 DSD 类型 ✗）");
-        return fail("native DSD 送流尚未实现（本次只探测了驱动的 DSD 能力）");
+        return fail("这是**探测**模式：只报能力、不送流；要播放 .dsf 请不要加 --dsd-probe");
     }
 
 
