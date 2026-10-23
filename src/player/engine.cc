@@ -81,6 +81,7 @@ bool Engine::pause(std::string* error) {
 void Engine::stop() noexcept {
     transport_.stop();
     gate_.resume();
+    level_.reset();   // 停止后界面立刻归零，不要留着最后一块的峰值
     if (open_) {
         sink_.close();
         open_ = false;
@@ -146,6 +147,10 @@ bool Engine::tick(std::string* error) {
 
     // ③ 增益（0 dB 时整级不进入 —— 真旁通）
     if (gain_.enabled()) { gain_.process(buf_, got); }
+
+    // ③b 电平（**只读测量**）：放在增益之后，所以界面看到的就是"你听到的电平"。
+    //     它不改任何样值，0 dB 旁通时照样测 —— 测量不是处理。
+    level_.measure(buf_, got);
 
     // ④ 提交
     if (!sink_.write(buf_, got, error)) { return false; }

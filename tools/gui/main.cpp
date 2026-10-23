@@ -41,6 +41,7 @@
 #include <hrp/gain_stage.hpp>
 #include <hrp/dsf_reader.hpp>
 #include <hrp/engine.hpp>
+#include <hrp/level_meter.hpp>
 #include <hrp/media_naming.hpp>
 #include <hrp/playlist_scan.hpp>
 #include <hrp/player_source.hpp>
@@ -118,6 +119,9 @@ struct Playback {
     bool use_asio = false;
     std::string driver;
     hrp::dsp::GainStage gain;
+    // 电平（只读测量）：WASAPI 走 Engine 里那份，ASIO PCM 用它（在 fill 里测）。
+    // DSD 两种载体都不测 —— DoP 字/DSD 字节不是音频样值，测出来没有意义。
+    hrp::dsp::LevelMeter meter;
     // native DSD（ASIO 类型 33）：字节流，不是 double 样值
     std::unique_ptr<hrp::io::DsfReader> dsf;
     bool native_dsd = false;
@@ -297,17 +301,39 @@ void set_pressed(HWND h, bool on) {
     InvalidateRect(h, nullptr, TRUE);
 }
 
-// 播放状态 → 两个键的按下样子 + 状态栏
-void refresh_transport_ui() {
+// ★ ASIO / native DSD 没有"引擎里的 Transport"可抄 ⇒ 由播放对象的实际状态反推 ★
+//   2026-10-23 用户实测：WASAPI 修好了、**ASIO 还是老样子**（▶ 不按下、■ 灰的、停不了）。
+//   根因就是 start_track 的 ASIO 两个分支从来没写过 g.transport —— 界面一直以为在 Idle。
+//   这里只镜像"播放/暂停"两态；曲终与停止仍由 done/stop_playback 那条路处理。
+void sync_transport_from_playback() {
+    if (!g.pb || !(g.pb->use_asio || g.pb->native_dsd)) { return; }
+    std::string err;
+    if (g.pb->pause.load()) {
+        if (g.transport.playing()) { g.transport.pause(&err); }
+    } else if (!g.transport.playing()) {
+        g.transport.set_loaded(true);
+        g.transport.play(&err);
+    }
+}
+
+// 只刷新两个键的样子（不动状态栏）：定时器在 ASIO/DSD 分支里用 ——
+// 那些分支自己写状态栏（含"已送出 N 帧"），不能被"播放中"盖掉。
+void refresh_transport_buttons() {
+    sync_transport_from_playback();
     const bool playing = g.transport.playing();
     const bool paused = g.transport.paused();
     set_pressed(g.btn_play, playing || paused);
     set_pressed(g.btn_pause, paused);
-    // ★ 未在播放时 ❚❚ 与 ■ 不可按（Idle 下按暂停没有意义 ⇒ 置灰，而不是"按下去没反应"）★
     const bool active = (playing || paused);
     EnableWindow(g.btn_play, g.releasing ? FALSE : TRUE);
     EnableWindow(g.btn_pause, active);
     EnableWindow(g.btn_stop, active);
+}
+
+// 播放状态 → 两个键的按下样子 + 状态栏
+void refresh_transport_ui() {
+    refresh_transport_buttons();
+    const bool playing = g.transport.playing();
     if (g.transport.idle()) {
         set_status(g.releasing ? L"停止（设备释放中…）" : L"停止");
     } else if (playing) {
@@ -606,6 +632,7 @@ void worker_asio(Playback* p) {
         const std::size_t got = p->src->take(buf, frames);
         if (got == 0) { return 0; }
         if (p->gain.enabled()) { p->gain.process(buf, got); }
+    p->meter.measure(buf, got);   // 电平：与 WASAPI 同口径（增益之后、只读）
         for (std::size_t i = 0; i < got; ++i) {
             interleaved[i * 2 + 0] = buf.channel(0)[i];
             interleaved[i * 2 + 1] = buf.channel(1)[i];
@@ -985,8 +1012,9 @@ constexpr double kGainMax = 6.0;
 struct VolGeom {
     RECT groove;   // 推子槽（细长条）
     RECT fader;    // 可点/可拖的区域（比槽宽，方便点中）
-    RECT box;      // 数值框
-    RECT scale;    // 刻度区
+    RECT box;      // 数值框（**推子下面**，用户口径 2026-10-23）
+    RECT scale;    // 共用刻度区（推子与电平表**之间**）
+    RECT meter;    // 电平表区（刻度右边，与推子**等高、同刻度**）
 };
 
 VolGeom vol_geom(HWND h) {
@@ -995,15 +1023,16 @@ VolGeom vol_geom(HWND h) {
     VolGeom geo{};
     const int pad = 8;
     const int title_h = 16;      // "音量"标题
-    const int foot_h = 14;       // 底部提示（滚轮 ±0.5 dB）
+    const int box_h = 22;        // 数值框高
+    const int box_gap = 4;
 
-    // ★ 布局：左列 = 推子（**占满**标题与底注之间的全部高度），右侧 = 数值框 ★
-    //   之前把数值框放在推子**上方**，纵向空间被它吃掉一大截 ⇒ 推子只剩一小段。
-    //   现在数值框挪到右侧，推子拿到整列高度。
+    // ★ 布局（用户口径 2026-10-23）★
+    //   左 = 推子，中 = **共用刻度**，右 = 电平表（三者同高、同一套 dB→y 映射）；
+    //   数值框挪到**推子下面**；原来底部那行"滚轮 ±0.5 dB"提示删掉，把高度让给推子/电平表。
     geo.fader.left = rc.left + pad;
-    geo.fader.right = geo.fader.left + 44;
+    geo.fader.right = geo.fader.left + 40;
     geo.fader.top = rc.top + title_h + 2;
-    geo.fader.bottom = rc.bottom - foot_h - pad;
+    geo.fader.bottom = rc.bottom - pad - box_h - box_gap;
     if (geo.fader.bottom - geo.fader.top < 40) { geo.fader.bottom = geo.fader.top + 40; }
 
     const int cx = (geo.fader.left + geo.fader.right) / 2;
@@ -1013,19 +1042,23 @@ VolGeom vol_geom(HWND h) {
     geo.groove.bottom = geo.fader.bottom - 6;
     if (geo.groove.bottom <= geo.groove.top) { geo.groove.bottom = geo.groove.top + 1; }
 
+    // 共用刻度：夹在推子与电平表之间，两侧共用同一组刻线
     geo.scale.left = geo.fader.right + 2;
-    geo.scale.right = geo.scale.left + 26;
+    geo.scale.right = geo.scale.left + 22;
     geo.scale.top = geo.groove.top;
     geo.scale.bottom = geo.groove.bottom;
 
-    // 数值框：右侧，纵向居中，高 22、宽最多 88
-    const int box_h = 22;
-    geo.box.left = geo.scale.right + 6;
-    geo.box.right = rc.right - pad;
-    if (geo.box.right - geo.box.left > 88) { geo.box.right = geo.box.left + 88; }
-    if (geo.box.right < geo.box.left + 40) { geo.box.right = geo.box.left + 40; }
-    const int fader_mid = (rc.top + title_h + rc.bottom - foot_h) / 2;
-    geo.box.top = fader_mid - box_h / 2;
+    // 电平表：与推子**等高、等刻度**（同一 y_from_gain 映射 ⇒ 0 dBFS 正好落在推子的 0 dB 刻线上）
+    geo.meter.left = geo.scale.right + 2;
+    geo.meter.right = rc.right - pad;
+    geo.meter.top = geo.groove.top;
+    geo.meter.bottom = geo.groove.bottom;
+
+    // 数值框：推子正下方
+    geo.box.left = rc.left + pad;
+    geo.box.right = geo.box.left + 62;
+    if (geo.box.right > geo.meter.right) { geo.box.right = geo.meter.right; }
+    geo.box.top = geo.fader.bottom + box_gap;
     geo.box.bottom = geo.box.top + box_h;
     return geo;
 }
@@ -1045,6 +1078,33 @@ int y_from_gain(const VolGeom& gv, double db) {
     return gv.groove.bottom - static_cast<int>(tt * static_cast<double>(gv.groove.bottom - gv.groove.top));
 }
 
+// 界面上要显示的"当前电平"（dBFS）。DSD 一律不测：DoP 字与 DSD 字节不是音频样值。
+double ui_peak_db(unsigned ch) {
+    if (!g.pb || g.dsd_now) { return -200.0; }
+    float db = -200.0F;
+    if (g.pb->use_asio) {
+        db = g.pb->meter.peak_db(ch);          // ASIO PCM：在 fill 里测的
+    } else if (g.pb->eng) {
+        db = g.pb->eng->level().peak_db(ch);   // WASAPI：Engine 里测的（增益之后）
+    }
+    return static_cast<double>(db);
+}
+
+// 峰值保持（-20 dB/s 衰减，肉眼才追得上）：界面 100 ms 重画一次，所以用时间戳算步进
+double g_meter_hold_db[2] = {-200.0, -200.0};
+DWORD g_meter_last_tick = 0;
+void update_meter_hold() {
+    const DWORD now = GetTickCount();
+    const double dt = (g_meter_last_tick == 0) ? 0.0 : static_cast<double>(now - g_meter_last_tick) / 1000.0;
+    g_meter_last_tick = now;
+    for (unsigned ch = 0; ch < 2; ++ch) {
+        const double db = ui_peak_db(ch);
+        double held = g_meter_hold_db[ch] - 20.0 * dt;
+        if (held < -200.0) { held = -200.0; }
+        if (db > held) { held = db; }
+        g_meter_hold_db[ch] = held;
+    }
+}
 void apply_gain(double db, bool fine) {
     if (g.dsd_now) { return; }                      // DSD：拒绝
     double v = fine ? std::round(db * 10.0) / 10.0 : std::round(db * 2.0) / 2.0;
@@ -1108,6 +1168,7 @@ LRESULT CALLBACK vol_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             GetClientRect(h, &rc);
             const bool dim = g.dsd_now;
             const VolGeom vg = vol_geom(h);
+            update_meter_hold();   // 峰值保持按时间衰减（界面 100 ms 重画一次）
 
             // ★ 底跟面板一致 ★ 以前写死 250/243，和窗口的 COLOR_WINDOW 不同 ⇒ 一眼看出色差
             //   2026-10-22 起非播放列表区域统一 kPanelBg（240），这里直接用它，不要再写魔法数
@@ -1143,7 +1204,7 @@ LRESULT CALLBACK vol_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 HPEN zp = CreatePen(PS_SOLID, 1, dim ? RGB(200, 200, 200) : RGB(120, 120, 120));
                 HGDIOBJ oldzp = SelectObject(dc, zp);
                 MoveToEx(dc, vg.groove.left - 3, zy, nullptr);
-                LineTo(dc, vg.scale.left + 26, zy);
+                LineTo(dc, vg.meter.right, zy);   // 一直画到电平表右缘：它同时是电平表的满刻度线
                 SelectObject(dc, oldzp);
                 DeleteObject(zp);
             }
@@ -1183,12 +1244,51 @@ LRESULT CALLBACK vol_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             DrawTextW(dc, L"dB", -1, &ur, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(dc, oldb);
 
-            // 底部说明
-            SetTextColor(dc, dim ? RGB(160, 160, 160) : RGB(110, 110, 110));
-            SelectObject(dc, g.font);
-            RECT hr{rc.left + 8, rc.bottom - 18, rc.right - 8, rc.bottom - 2};
-            DrawTextW(dc, dim ? L"DSD 不支持软件音量" : L"滚轮 ±0.5 dB", -1, &hr,
-                      DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+            // ★ 电平表（用户口径 2026-10-23：与推子等高、共用刻度线）★
+            //   映射与推子用**同一个 y_from_gain** ⇒ 0 dBFS 正好落在推子的 0 dB 刻线上，
+            //   两边共用中间那组刻线。DSD 不测（DoP 字/DSD 字节不是音频样值）⇒ 空槽 + "DSD"。
+            {
+                const int bars = 2;
+                const int bw = 9;
+                const int bgap = 8;
+                const int total = bars * bw + (bars - 1) * bgap;
+                int x0 = vg.meter.left + ((vg.meter.right - vg.meter.left) - total) / 2;
+                if (x0 < vg.meter.left) { x0 = vg.meter.left; }
+                HBRUSH trough = CreateSolidBrush(dim ? RGB(232, 232, 232) : RGB(226, 226, 226));
+                HBRUSH bar = CreateSolidBrush(RGB(70, 130, 200));
+                HPEN hold_pen = CreatePen(PS_SOLID, 2, dim ? RGB(190, 190, 190) : RGB(40, 40, 40));
+                for (int ch = 0; ch < bars; ++ch) {
+                    RECT slot{x0 + ch * (bw + bgap), vg.meter.top, x0 + ch * (bw + bgap) + bw,
+                              vg.meter.bottom};
+                    FillRect(dc, &slot, trough);
+                    if (dim) { continue; }
+                    const double db = ui_peak_db(static_cast<unsigned>(ch));
+                    if (db > -60.0) {
+                        RECT filled = slot;
+                        filled.top = y_from_gain(vg, db);
+                        if (filled.top < slot.top) { filled.top = slot.top; }
+                        FillRect(dc, &filled, bar);
+                    }
+                    const double hold = g_meter_hold_db[ch];
+                    if (hold > -60.0) {
+                        const int hy = y_from_gain(vg, hold);
+                        HGDIOBJ oldh = SelectObject(dc, hold_pen);
+                        MoveToEx(dc, slot.left, hy, nullptr);
+                        LineTo(dc, slot.right, hy);
+                        SelectObject(dc, oldh);
+                    }
+                }
+                DeleteObject(hold_pen);
+                DeleteObject(bar);
+                DeleteObject(trough);
+                if (dim) {
+                    SetTextColor(dc, RGB(150, 150, 150));
+                    RECT mr = vg.meter;
+                    mr.left = x0;
+                    mr.right = x0 + total;
+                    DrawTextW(dc, L"DSD", -1, &mr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                }
+            }
             SelectObject(dc, oldf);
             EndPaint(h, &ps);
             return 0;
@@ -1550,6 +1650,8 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_TIMER: {
             if (wp != 1) { return 0; }
+            // 电平表要动：定时器每轮重画音量面板（只重画那个子窗口，代价可忽略）
+            InvalidateRect(g.vol, nullptr, FALSE);
             // 释放中：显示倒计时，完成后解锁播放键
             if (g.releasing) {
                 if (g.released->load()) {

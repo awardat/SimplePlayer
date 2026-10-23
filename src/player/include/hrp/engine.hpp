@@ -23,6 +23,7 @@
 
 #include <hrp/channel_buffer.hpp>
 #include <hrp/gain_stage.hpp>
+#include <hrp/level_meter.hpp>
 #include <hrp/pause_gate.hpp>
 #include <hrp/player_source.hpp>
 #include <hrp/sink.hpp>
@@ -64,11 +65,16 @@ class Engine {
     [[nodiscard]] const EngineStats& stats() const noexcept { return stats_; }
     [[nodiscard]] std::size_t block_frames() const noexcept { return block_; }
 
+    // 电平（只读）：增益之后、写设备之前的每声道峰值。界面拿它画表。
+    // 读的是原子值，可以在别的线程随时读；DSD 路径不走这里（那里的样值是 DoP 字，测出来无意义）。
+    [[nodiscard]] const hrp::dsp::LevelMeter& level() const noexcept { return level_; }
+
   private:
     Source& src_;
     Sink& sink_;
     hrp::dsp::ChannelBuffer buf_;
     hrp::dsp::GainStage gain_;
+    hrp::dsp::LevelMeter level_;
     PauseGate gate_;
     Transport transport_;
     EngineStats stats_;

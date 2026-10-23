@@ -1,7 +1,8 @@
 # 播放键/停止键状态探针（开发期工具，★ 不进发布包 ★）
 # 复现用户报的现象：列表里没焦点时按 ▶ 不播放；有焦点播放后 ▶ 不显示按下、■ 变灰无法停止。
 # 读的是**控件真实状态**（IsWindowEnabled + BM_GETCHECK），不是看截图猜。
-param([string]$Gui = 'build\bin\sp-gui.exe', [string]$Play = '', [switch]$SelectFirst, [switch]$ThenStop)
+param([string]$Gui = 'build\bin\sp-gui.exe', [string]$Play = '', [switch]$SelectFirst, [switch]$ThenStop,
+      [switch]$Asio)
 
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
@@ -32,6 +33,7 @@ public class TP {
     [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")] public static extern IntPtr SendMessageStr(IntPtr h, uint msg, IntPtr w, System.Text.StringBuilder l);
     public static List<IntPtr> Kids(IntPtr r) { var l = new List<IntPtr>(); EnumChildWindows(r, delegate(IntPtr h, IntPtr p){ l.Add(h); return true; }, IntPtr.Zero); return l; }
     public static string C(IntPtr h) { var sb = new StringBuilder(256); GetClassNameW(h, sb, sb.Capacity); return sb.ToString(); }
     public static string T(IntPtr h) { var sb = new StringBuilder(2048); GetWindowTextW(h, sb, sb.Capacity); return sb.ToString(); }
@@ -67,6 +69,31 @@ try {
     }
 
     Snap 't=-1 (startup)'
+
+    # -Asio：把 Output 下拉切到第一个含 "ASIO" 的条目（界面上选 ASIO，才能验 ASIO 那条路）
+    if ($Asio) {
+        $combo = [IntPtr]::Zero
+        foreach ($h in [TP]::Kids($hwnd)) { if ([TP]::C($h) -eq 'ComboBox') { $combo = $h; break } }
+        if ($combo -ne [IntPtr]::Zero) {
+            $n = [int]([TP]::SendMessageW($combo, 0x0146, [IntPtr]0, [IntPtr]0))   # CB_GETCOUNT
+            $picked = -1
+            for ($i = 0; $i -lt $n; ++$i) {
+                $len = [int]([TP]::SendMessageW($combo, 0x0149, [IntPtr]$i, [IntPtr]0))   # CB_GETLBTEXTLEN
+                $sb = New-Object System.Text.StringBuilder ($len + 2)
+                $null = [TP]::SendMessageStr($combo, [uint32]0x0148, [IntPtr]$i, $sb)     # CB_GETLBTEXT
+                if ($sb.ToString() -match 'ASIO') { $picked = $i; break }
+            }
+            if ($picked -ge 0) {
+                $null = [TP]::SendMessageW($combo, 0x014E, [IntPtr]$picked, [IntPtr]0)    # CB_SETCURSEL
+                Start-Sleep -Milliseconds 400
+                Write-Output ("asio    : 选中 Output 第 {0} 项" -f $picked)
+            } else {
+                Write-Output 'asio    : 下拉里没有 ASIO 条目'
+            }
+        }
+        Start-Sleep -Milliseconds 200
+        Snap 'after selecting ASIO'
+    }
     if ($SelectFirst) {
         $lp = [IntPtr]((32 -shl 16) -bor 100)
         $null = [TP]::PostMessageW($list, 0x0201, [IntPtr]1, $lp)   # 单击选中第 1 行
