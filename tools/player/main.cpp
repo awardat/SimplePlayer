@@ -717,7 +717,9 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
     popt.channels = static_cast<long>(channels);
     popt.max_frames = out_limit;
     popt.stall_ms = opt.stall_ms;
-    popt.dsd_probe = (src.kind() == "DSF/DoP" && !opt.dop);   // .dsf + --asio（未指定 --dop）⇒ 只做 DSD 能力探测
+    // ★ 2026-10-23：这里原来设 `popt.dsd_probe`（"只探测不送流"）—— 那是**死设置**：
+    //   `.dsf + --asio`（不带 --dop）在下面几十行处就走 play_dsd_native() 并 return，
+    //   play_pcm 里那段探测分支永远走不到。字段与分支已一并删除。
     // ★ M4：.dsf + --asio ⇒ 走 native DSD（类型 33 = MSB-first，本实现按此写；不是 33 会明确失败）★
     // ★ 2026-10-21：`.dsf + --dop + --asio` **不进** native 分支 —— 它走的是普通 ASIO PCM，
     //   把 DoP 字当 176.4k/24 位 PCM 发出去。加这条路是因为用户反馈 **HQPlayer 在这张卡上 DoP 正常**，

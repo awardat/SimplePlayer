@@ -51,6 +51,8 @@
 #include <hrp/utf8_path.hpp>
 #include <hrp/wasapi_pcm.hpp>
 
+#include <shlobj.h>   // SHBrowseForFolderW（打开文件夹）
+
 #include "resource_ids.h"   // IDI_APP_ICON（与 sp-gui.rc 共用，见该文件注释）
 
 namespace {
@@ -67,6 +69,7 @@ constexpr int ID_COMBO_SRC = 1012;
 constexpr int ID_BTN_PAUSE = 1013;
 constexpr int ID_COMBO_BITS = 1014;
 constexpr int ID_BTN_CLEAR = 1015;   // 清空播放列表
+constexpr int ID_BTN_OPEN = 1016;    // 打开文件夹（加入播放列表）
 constexpr int ID_VOL = 1007;
 constexpr int ID_LIST = 1008;
 constexpr int ID_INFO_TRACK = 1009;
@@ -137,6 +140,7 @@ struct App {
     HWND btn_next = nullptr;
     HWND btn_rescan = nullptr;
     HWND btn_clear = nullptr;    // 清空播放列表（扫把）
+    HWND btn_open = nullptr;     // 打开文件夹
     HWND bits = nullptr;
     HWND label_bits = nullptr;
     HWND src = nullptr;
@@ -1307,7 +1311,9 @@ void layout(HWND hwnd) {
     {
         const int cw = 78;
         const int ch = 20;
+        const int btn_gap = 4;      // 不叫 gap：外层有个 gap = 10，-Wshadow 会报
         MoveWindow(g.btn_clear, W - m - cw, y3 - 1, cw, ch, TRUE);
+        MoveWindow(g.btn_open, W - m - cw - btn_gap - cw, y3 - 1, cw, ch, TRUE);   // 打开文件夹在它左边
     }
     const int y3b = y3 + 20;
     const int h3 = H - y3b - row4_h - m - 2;
@@ -1427,6 +1433,10 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.btn_clear = CreateWindowW(L"BUTTON", L"🧹 清空", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 10, 10,
                                         hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_BTN_CLEAR)), nullptr,
                                         nullptr);
+            // 打开文件夹（整个文件夹按规则加入播放列表）—— 用户口径 2026-10-23：放在"清空"旁边
+            g.btn_open = CreateWindowW(L"BUTTON", L"📂 打开", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 10, 10,
+                                       hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_BTN_OPEN)), nullptr,
+                                       nullptr);
 
             g.info_track = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 10, 10, hwnd,
                                          reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_INFO_TRACK)), nullptr,
@@ -1505,7 +1515,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g.font_big), TRUE);
             }
             for (HWND h : {g.btn_prev, g.btn_play, g.btn_pause, g.btn_stop, g.btn_next, g.btn_rescan, g.btn_clear,
-                           g.combo, g.src, g.bits}) {
+                           g.btn_open, g.combo, g.src, g.bits}) {
                 SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g.font), TRUE);
             }
 
@@ -1694,6 +1704,42 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const int id = LOWORD(wp);
             if (id == ID_BTN_RESCAN) {
                 rescan_devices();
+                return 0;
+            }
+            // ★ 打开文件夹（用户口径 2026-10-23：放在"清空"旁边）★
+            //   扫描规则与拖放**完全同一份**（hrp::player::scan_media_paths：文件按名正序、
+            //   文件夹按名正序、含最多 2 层子目录），所以这里只做"选目录 + 调同一个函数"。
+            if (id == ID_BTN_OPEN) {
+                BROWSEINFOW bi{};
+                bi.hwndOwner = hwnd;
+                bi.lpszTitle = L"选择要加入播放列表的文件夹（含最多 2 层子目录，如 CD1/CD2）";
+                bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+                PIDLIST_ABSOLUTE pidl = ::SHBrowseForFolderW(&bi);
+                if (pidl == nullptr) {
+                    set_status(L"打开文件夹：已取消");
+                    return 0;
+                }
+                wchar_t picked[MAX_PATH] = {};
+                const bool got_path = (::SHGetPathFromIDListW(pidl, picked) != FALSE);
+                ::CoTaskMemFree(pidl);
+                if (!got_path) {
+                    set_status(L"打开文件夹：拿不到路径（权限或路径过长）");
+                    return 0;
+                }
+                const std::string root = hrp::core::wide_to_utf8(picked);
+                const std::size_t before = g.tracks.size();
+                for (const std::string& p : hrp::player::scan_media_paths({root})) {
+                    add_track(utf8_to_wide(p));
+                }
+                refresh_list();
+                const std::size_t added = g.tracks.size() - before;
+                if (added == 0) {
+                    set_status(L"打开文件夹：" + std::wstring(picked) +
+                               L" 里没有 .flac/.wav/.dsf（含 2 层子目录）");
+                } else {
+                    set_status(L"打开文件夹 ⇒ 新增 " + std::to_wstring(added) + L" 首（来自 " +
+                               std::wstring(picked) + L"）");
+                }
                 return 0;
             }
             // ★ 清空播放列表（扫把）★ 用户口径 2026-10-23。
@@ -1942,6 +1988,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
     icc.dwICC = ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES;
     InitCommonControlsEx(&icc);
 
+    // ★ UI 线程也要初始化 COM（2026-10-23）★
+    //   以前只有"释放设备"的那条后台线程初始化了 COM。现在界面上要用 shell 的
+    //   "选择文件夹"对话框（BIF_NEWDIALOGSTYLE 要求调用线程有 COM），所以在 UI 线程起一个 STA。
+    //   返回 RPC_E_CHANGED_MODE 说明已经初始化过（MTA），不必回滚，也不要 CoUninitialize。
+    const HRESULT hr_com = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+
     WNDCLASSW wc{};
     wc.lpfnWndProc = main_proc;
     wc.hInstance = inst;
@@ -2015,5 +2067,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    if (SUCCEEDED(hr_com)) { ::CoUninitialize(); }
     return static_cast<int>(msg.wParam);
 }

@@ -58,8 +58,9 @@ struct PcmPlaybackOptions {
     std::uint64_t max_frames = 0;  // 0 = 直到源结束
     unsigned ring_ms = 500;        // 环形缓冲时长（毫秒）
     unsigned timeout_ms = 5000;    // 启动/收尾的等待上限
-    // ★ M4/Q-1：只探测驱动的 DSD 能力（切过去→读采样类型→切回），**不送 DSD 流**
-    bool dsd_probe = false;
+    // ★ 2026-10-23 删除 `dsd_probe` 字段 ★ 它只被 CLI 设成真，而那条路径（.dsf + --asio 且不带 --dop）
+    //   现在会在更早处走 play_dsd_native() 并 return ⇒ play_pcm 里那段"只探测不送流"的分支**永远走不到**。
+    //   DSD 能力的探测能力仍在 play_dsd_native() 内部（它自己切 DSD、读采样类型、失败即明确报）。
 
     // ---- 可观察性（都是"看起来没生效"这类问题的解药）----
     // 分步自报：每到一个关键步骤调用一次（打开驱动 / 协商 / 建缓冲 / 启动 / 收尾）。
