@@ -100,7 +100,10 @@ try {
 }
 finally {
     if (-not $KeepOpen) {
-        if (-not $proc.HasExited) { $null = $proc.CloseMainWindow(); Start-Sleep -Milliseconds 2500 }
-        if (-not $proc.HasExited) { $proc.Kill() }
+        # ★ 等够时间再 Kill ★ 关窗口后程序要等驱动真的释放完（实测 ≈4 s、最多等 20 s）才退进程；
+        #   2.5 s 就 Kill 会让端点在随后几秒里仍被占着，下一次启动直接报
+        #   AUDCLNT_E_DEVICE_IN_USE（0x8889000A）—— 我一开始被这个假象误导过一次。
+        if (-not $proc.HasExited) { $null = $proc.CloseMainWindow(); Start-Sleep -Milliseconds 7000 }
+        if (-not $proc.HasExited) { $proc.Kill(); Start-Sleep -Milliseconds 3000 }
     }
 }

@@ -41,6 +41,7 @@
 #include <hrp/gain_stage.hpp>
 #include <hrp/dsf_reader.hpp>
 #include <hrp/engine.hpp>
+#include <hrp/media_naming.hpp>
 #include <hrp/playlist_scan.hpp>
 #include <hrp/player_source.hpp>
 #include <hrp/wasapi_sink.hpp>
@@ -153,7 +154,7 @@ struct App {
     int sel = -1;            // 当前选中行
     double gain_db = 0.0;    // 界面音量（-60…+6 dB）
     int src_tier = 0;
-    int bits_mode = 0;          // 0=auto(32→24→16) / 16 / 24 / 32        // 0=off 1=2x 2=4x 3=8x 4=16x 5=auto（**只存选择**；真正升频在引擎里做）
+    int bits_mode = 0;          // 0=旁通（按源位深，默认）/ 1=auto(32→24→16) / 16 / 24 / 32
     bool dsd_now = false;    // 当前曲目是 DSD ⇒ 音量变灰
     // 播放状态：**交给 hrp::player::Transport**（语义只有一份，GUI 不自己实现）
     //   Playing ⇒ ▶ 显示按下；Paused ⇒ ▶ 与 ❚❚ **都**显示按下；从 Paused 按 ▶ 或 ❚❚ 都恢复。
@@ -202,6 +203,7 @@ Regions g_regions;
 // 前向声明（on_space_key 等交互函数定义在前，界面刷新/列表函数在后）
 void update_info_panels();
 void refresh_list();
+std::wstring album_cell_text(const std::wstring& album);
 void add_track(const std::wstring& path);
 void state_save();
 void state_load();
@@ -260,14 +262,8 @@ std::wstring stem(const std::wstring& path) {
     return name;
 }
 
-std::wstring parent_name(const std::wstring& path) {
-    const std::size_t slash = path.find_last_of(L"\\/");
-    if (slash == std::wstring::npos) { return L"—"; }
-    std::wstring dir = path.substr(0, slash);
-    const std::size_t slash2 = dir.find_last_of(L"\\/");
-    if (slash2 != std::wstring::npos) { dir = dir.substr(slash2 + 1); }
-    return dir.empty() ? std::wstring(L"—") : dir;
-}
+// 目录名兜底已移到库（hrp::core::naming::album_from_path，见 media_naming.hpp）：
+// 里面的 cd1/disc2 拼接规则由 tests/test_media_naming.cpp 咬住，GUI 只负责用。
 
 bool ends_with_dsf(const std::wstring& path) {
     if (path.size() < 4) { return false; }
@@ -384,7 +380,14 @@ void add_track(const std::wstring& path) {
 
     t.title = tags.title.empty() ? name : utf8_to_wide(tags.title);
     t.artist = tags.artist.empty() ? std::wstring(L"—") : utf8_to_wide(tags.artist);
-    t.album = tags.album.empty() ? parent_name(path) : utf8_to_wide(tags.album);
+    // 专辑兜底：所在文件夹；若那是 cd1/disc2 这类**分盘目录**，拼上上一级文件夹名
+    // （规则与用例在 src/core/include/hrp/media_naming.hpp，见 tests/test_media_naming.cpp）
+    if (tags.album.empty()) {
+        std::wstring album = hrp::core::naming::album_from_path(path);
+        t.album = album.empty() ? std::wstring(L"—") : album;
+    } else {
+        t.album = utf8_to_wide(tags.album);
+    }
     t.track_no = tags.track_no.empty() ? leading_number(name) : utf8_to_wide(tags.track_no);
     if (tags.seconds > 0.0) {
         const int total = static_cast<int>(tags.seconds + 0.5);
@@ -408,7 +411,8 @@ void refresh_list() {
         it.iSubItem = 0;
         it.pszText = const_cast<wchar_t*>(t.playlist_no.c_str());
         const int row = static_cast<int>(SendMessageW(g.list, LVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&it)));
-        const wchar_t* cells[5] = {t.track_no.c_str(), t.duration.c_str(), t.album.c_str(), t.title.c_str(),
+        const std::wstring album_cell = album_cell_text(t.album);
+        const wchar_t* cells[5] = {t.track_no.c_str(), t.duration.c_str(), album_cell.c_str(), t.title.c_str(),
                                    t.artist.c_str()};
         for (int c = 0; c < 5; ++c) {
             ListView_SetItemText(g.list, row, c + 1, const_cast<wchar_t*>(cells[c]));
@@ -422,6 +426,59 @@ std::wstring elide(const std::wstring& s, std::size_t max_chars) {
     return s.substr(0, max_chars - 1) + L"…";
 }
 
+
+// 专辑名的"尾部"：优先从最后一个 '_' 起截（分盘标记就是 parent_cd1 里的 _cd1），
+// 这样省略号后面是 `_cd1` 而不是 `ound track_cd1` 这种从词中间断开的碎片。
+std::wstring album_tail(const std::wstring& s, std::size_t max_chars) {
+    if (s.empty()) { return s; }
+    const std::size_t us = s.find_last_of(L'_');
+    if (us != std::wstring::npos && us > 0 && (s.size() - us) <= max_chars) { return s.substr(us); }
+    return s.substr((s.size() > max_chars) ? (s.size() - max_chars) : 0);
+}
+
+// 列表"专辑"列的显示文本：中间省略、**保住末尾**（_cd1/_cd2 才是区分分盘的那几个字）。
+// 宽度按**真实像素**二分裁剪 —— 先按"列宽 ÷ 平均字宽"估过一次，结果估大了，
+// 列表自己又砍了一刀（显示成 "…cun…"，两个省略号），等于白拼。这里直接量。
+std::wstring album_cell_text(const std::wstring& album) {
+    if (g.list == nullptr) { return album; }
+    const int colw = static_cast<int>(SendMessageW(g.list, LVM_GETCOLUMNWIDTH, 3, 0));
+    HDC dc = GetDC(g.list);
+    if (dc == nullptr || colw <= 40) { return album; }
+    // ★ 必须用**列表自己的字体**量 ★ 用 g.font 量过一次，比列表实际字体小一号 ⇒
+    //   算出来的宽度偏窄，列表又砍掉四五个字（"…ound tra…"），末尾的 _cd1 还是看不见。
+    HFONT list_font = reinterpret_cast<HFONT>(SendMessageW(g.list, WM_GETFONT, 0, 0));
+    if (list_font == nullptr) { list_font = g.font; }
+    HGDIOBJ old = SelectObject(dc, list_font);
+    auto width = [&](const std::wstring& s) {
+        SIZE sz{};
+        GetTextExtentPoint32W(dc, s.c_str(), static_cast<int>(s.size()), &sz);
+        return static_cast<int>(sz.cx);
+    };
+    const int limit = colw - 26;        // 列表自己的左右内边距（实测 16 不够，仍会被它再砍一刀）
+    std::wstring out = album;
+    if (width(album) > limit) {
+        const std::wstring tail_str = album_tail(album, 14);
+        out = L"…" + tail_str;
+        std::size_t lo = 0;
+        std::size_t hi = (album.size() > tail_str.size() + 1) ? (album.size() - tail_str.size() - 1) : 0;
+        while (lo <= hi) {
+            const std::size_t mid = lo + (hi - lo) / 2;
+            const std::wstring cand = album.substr(0, mid) + L"…" + tail_str;
+            if (width(cand) <= limit) {
+                out = cand;
+                if (mid == hi) { break; }
+                lo = mid + 1;
+            } else {
+                if (mid == 0) { break; }
+                hi = mid - 1;
+            }
+        }
+    }
+    SelectObject(dc, old);
+    ReleaseDC(g.list, dc);
+    return out;
+}
+
 // ---------- 行 2 的文字 ----------
 void update_info_panels() {
     if (g.sel >= 0 && g.sel < static_cast<int>(g.tracks.size())) {
@@ -429,7 +486,17 @@ void update_info_panels() {
         std::wstring s;
         s += L"曲目   " + t.playlist_no + L" / " + std::to_wstring(g.tracks.size()) + L"\r\n";
         s += L"曲目号 " + t.track_no + L"\r\n";
-        s += L"专辑   " + elide(t.album, 34) + L"\r\n";
+        // 专辑：超过 34 字就"头…尾"，尾优先取 _cd1 这种分盘标记（同列表列的规则）
+        {
+            const std::wstring alb_tail = album_tail(t.album, 12);
+            const std::size_t budget = 34;
+            std::wstring alb_show = t.album;
+            if (t.album.size() > budget) {
+                const std::size_t head = (budget > alb_tail.size() + 1) ? (budget - alb_tail.size() - 1) : 1;
+                alb_show = t.album.substr(0, head) + L"…" + alb_tail;
+            }
+            s += L"专辑   " + alb_show + L"\r\n";
+        }
         s += L"歌曲   " + elide(t.title, 34) + L"\r\n";
         s += L"艺术家 " + t.artist + L"\r\n";
         s += L"时长   " + t.duration;
@@ -448,7 +515,9 @@ void update_info_panels() {
             if (g.pb) {
                 p += L"采样   " + fmt(g.pb->src_bits, g.pb->src_rate) + L" -> " +
                      fmt(g.pb->out_bits, g.pb->out_rate) +
-                     (g.bits_mode == 0 ? L"（auto）" : (L"（指定 " + std::to_wstring(g.bits_mode) + L" 位）")) +
+                     (g.bits_mode == 0 ? L"（旁通：按源位深）"
+                                       : (g.bits_mode == 1 ? L"（auto：32→24→16）"
+                                                           : (L"（指定 " + std::to_wstring(g.bits_mode) + L" 位）"))) +
                      L"\r\n";
             } else {
                 p += L"采样   " + fmt(t.is_dsd ? 1u : 16u, 44100u) + L" -> （未播放）\r\n";
@@ -879,7 +948,13 @@ void state_load() {
         SendMessageW(g.src, CB_SETCURSEL, static_cast<WPARAM>(s.src_tier), 0);
     }
     {
-        const int k = (s.bits_mode == 16) ? 1 : (s.bits_mode == 24) ? 2 : (s.bits_mode == 32) ? 3 : 0;
+        // 0=旁通 / 1=auto / 16 / 24 / 32 ⇒ 下拉索引 0..4
+        // 注意：旧 cfg 里的 bits_mode=0 原意是 auto，现在读作**旁通**（用户口径 2026-10-23 改了默认）
+        const int k = (s.bits_mode == 1)    ? 1
+                      : (s.bits_mode == 16) ? 2
+                      : (s.bits_mode == 24) ? 3
+                      : (s.bits_mode == 32) ? 4
+                                            : 0;
         if (g.bits != nullptr) { SendMessageW(g.bits, CB_SETCURSEL, static_cast<WPARAM>(k), 0); }
     }
     // 最后曲目（选中；**不恢复暂停/播放**）
@@ -1248,6 +1323,18 @@ void size_columns() {
     }
     const int last = total - used - 4;
     ListView_SetColumnWidth(g.list, 5, last > 80 ? last : 80);
+
+    // ★ 列宽变了 ⇒ "专辑"列的省略位置也变了 ★
+    //   只刷那一列（不重建列表），否则分盘专辑的 _cd1/_cd2 会一直按旧宽度被截断 ——
+    //   而"看得出是第几张碟"正是这次拼接的意义。
+    static int last_colw = -1;
+    const int colw = static_cast<int>(SendMessageW(g.list, LVM_GETCOLUMNWIDTH, 3, 0));
+    if (colw == last_colw) { return; }
+    last_colw = colw;
+    for (std::size_t i = 0; i < g.tracks.size(); ++i) {
+        const std::wstring text = album_cell_text(g.tracks[i].album);
+        ListView_SetItemText(g.list, static_cast<int>(i), 3, const_cast<wchar_t*>(text.c_str()));
+    }
 }
 
 LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1366,9 +1453,10 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                    10, 200, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_COMBO_BITS)),
                                    nullptr, nullptr);
             {
-                const wchar_t* modes[4] = {L"auto", L"16", L"24", L"32"};
+                // 用户口径 2026-10-23：**加"旁通"并作为默认**（按源位深请求容器）
+                const wchar_t* modes[5] = {L"旁通", L"auto", L"16", L"24", L"32"};
                 for (const wchar_t* m : modes) { SendMessageW(g.bits, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(m)); }
-                SendMessageW(g.bits, CB_SETCURSEL, 0, 0);
+                SendMessageW(g.bits, CB_SETCURSEL, 0, 0);      // 0 = 旁通
             }
             g.label_bits = CreateWindowW(L"STATIC", L"位深:", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
                                          0, 0, 10, 10, hwnd, nullptr, nullptr, nullptr);
@@ -1655,10 +1743,16 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (id == ID_COMBO_BITS && HIWORD(wp) == CBN_SELCHANGE) {
                 const int k = static_cast<int>(SendMessageW(g.bits, CB_GETCURSEL, 0, 0));
-                g.bits_mode = (k == 1) ? 16 : (k == 2) ? 24 : (k == 3) ? 32 : 0;
-                set_status(g.bits_mode == 0 ? L"位深：auto（从上往下请求 32→24→16）"
-                                            : (L"位深：" + std::to_wstring(g.bits_mode) +
-                                               L" 位（设备不接受就明确失败，不静默降级）"));
+                // 索引 0..4 → 旁通 / auto / 16 / 24 / 32
+                g.bits_mode = (k == 1) ? 1 : (k == 2) ? 16 : (k == 3) ? 24 : (k == 4) ? 32 : 0;
+                if (g.bits_mode == 0) {
+                    set_status(L"位深：旁通（按源位深请求容器；设备只收别的宽度时仅降容器，行 2 自报）");
+                } else if (g.bits_mode == 1) {
+                    set_status(L"位深：auto（从上往下请求 32→24→16）");
+                } else {
+                    set_status(L"位深：" + std::to_wstring(g.bits_mode) +
+                               L" 位（设备不接受就明确失败，不静默降级）");
+                }
                 return 0;
             }
             if (id == ID_COMBO_SRC && HIWORD(wp) == CBN_SELCHANGE) {

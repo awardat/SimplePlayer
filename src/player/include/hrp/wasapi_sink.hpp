@@ -23,11 +23,11 @@ namespace hrp::player {
 
 class WasapiSink : public Sink {
   public:
-    // `src_bits` 是**源的位深**：它只是协商的**首选**，实际容器/有效位由 choose_output_format 决定
-    // （并会通过 `note()` 如实自报降级原因）。
-    // `bits_mode`：0 = auto（**从上往下**请求 32→24→16）；16/24/32 = 只认那一个
+    // `src_bits` 是**源的位深**：旁通档直接拿它当容器首选；auto 档只把它当参考。
+    // `bits_mode`：0 = **旁通**（按源位深请求容器，默认）；1 = auto（从上往下 32→24→16）；
+    //              16/24/32 = 只认那一个
     explicit WasapiSink(std::string device_id = std::string(), unsigned buffer_ms = 500,
-                        unsigned bits_mode = 0, unsigned src_bits = 24)   // 默认 auto（32→24→16）
+                        unsigned bits_mode = 0, unsigned src_bits = 24)   // 默认旁通（按源位深）
         : device_id_(std::move(device_id)), buffer_ms_(buffer_ms), bits_mode_(bits_mode), src_bits_(src_bits) {}
 
     // 设备打开 + 协商（`channels`/`rate` 来自源）
@@ -41,24 +41,45 @@ class WasapiSink : public Sink {
         //   直接传"源位深"会在 96k/24 这种端点上被拒（0x88890008），而该端点其实接受
         //   96k/16、96k/32、96k/32(v24)。CLI 一直用的是 choose_output_format，GUI 这条新路径
         //   漏了它 —— 现象就是"设备拒绝该独占格式"。降级只改容器/有效位，**不改率、不改通道**。
-        // ★ 位深策略（用户口径）★
-        //   auto：**从上往下**请求 32 → 24 → 16，第一个被接受的赢；
-        //   显式 16/24/32：**只认那一个**，设备不接受就明确失败（不静默降级 —— 不变量 2）。
+        // ★ 位深策略（用户口径 2026-10-23 更新）★
+        //   旁通（0，默认）：按**源位深**请求容器（16→16 / 24→24 / 32→32）；
+        //       设备不收这个宽度时只允许库做**容器**降级（改容器宽度，不改采样率/通道/有效位），
+        //       并在 note() 里如实自报 —— 24 位数据的位是逐位不变的，容器变宽不是转换。
+        //   auto（1）：**从上往下**请求 32 → 24 → 16，第一个被接受的赢；
+        //   显式 16/24/32（也是显式值本身）：**只认那一个**，设备不接受就明确失败（不变量 2）。
         const unsigned ladder_auto[3] = {32, 24, 16};
         bool opened = false;
         std::string last_err;
-        if (bits_mode_ == 0) {
+        if (bits_mode_ == 1) {
             for (const unsigned want_bits : ladder_auto) {
                 cfg.bits = want_bits;
                 cfg.valid_bits = (want_bits == 32) ? 24u : 0u;   // 32 位优先"容器 32 + 24 有效"
                 const hrp::io::ChosenOutput ch = hrp::io::choose_output_format(cfg);
                 if (!ch.ok) { last_err = ch.error; continue; }
-                if (!out_.open(ch.config, error)) { last_err = (error != nullptr) ? *error : "open 失败"; continue; }
                 cfg = ch.config;
                 note_ = ch.note;
+                if (!out_.open(cfg, error)) { last_err = (error != nullptr) ? *error : "open 失败"; continue; }
                 opened = true;
                 break;
             }
+        } else if (bits_mode_ == 0) {
+            // 旁通：按源走。DSD（DoP）的"源位深"是 1 位 —— 载体必须是 24 位，故归一化到 24。
+            unsigned prefer = src_bits_;
+            if (prefer != 16 && prefer != 24 && prefer != 32) { prefer = 24; }
+            cfg.bits = prefer;
+            cfg.valid_bits = 0;
+            const hrp::io::ChosenOutput ch = hrp::io::choose_output_format(cfg);
+            if (!ch.ok) {
+                if (error != nullptr) {
+                    *error = "该端点在独占模式下不接受 " + std::to_string(prefer) +
+                             " 位容器（" + ch.error + "）；请改选 auto 或用 --list 查支持的格式";
+                }
+                return false;
+            }
+            cfg = ch.config;
+            note_ = ch.note;
+            if (!out_.open(cfg, error)) { return false; }
+            opened = true;
         } else {
             cfg.bits = bits_mode_;
             cfg.valid_bits = 0;
@@ -89,7 +110,9 @@ class WasapiSink : public Sink {
             }
             return false;
         }
-        if (!out_.open(cfg, error)) { return false; }
+        // ★ 曾经这里还有一次 out_.open(cfg, error) ★（2026-10-23 删掉）
+        //   三个分支都已经开过设备了，那次重复 open 会把同一个独占端点再开一遍 ——
+        //   白白多一轮协商，且失败时错误信息会覆盖掉真正的第一个原因。
         // ★ 预填 **然后必须 start()** ★
         //   只 prefill 不 start 的后果（2026-10-21 实测）：设备不消费，但 `GetBuffer` 照样
         //   立刻返回空间 ⇒ 提交"成功"、written 飞涨（2 秒里写出 50 秒音频），实际一个字节都没播。
