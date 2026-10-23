@@ -471,6 +471,19 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
         }
     };
 
+    // ★ 判据钩子（2026-10-23）★ 用来验证"打开阶段超时"这条判据真的会触发：
+    //   `SP_ASIO_OPEN_DELAY_MS=<n>` ⇒ 在打开阶段先睡 n 毫秒，模拟"驱动卡在打开里"。
+    //   与 bounded_call.hpp 的 SP_BOUNDED_CALL_PROBE_MS 同一类东西：只给判据用，正常播放不设它。
+    //   为什么需要它：本机实测这台驱动的打开阶段 **不到 1 ms**，用 `--device-timeout-ms 1`
+    //   都抓不住超时路径 ⇒ 没有这个钩子，那条失败分支就"写了但从没跑过"。
+    if (const char* d = std::getenv("SP_ASIO_OPEN_DELAY_MS")) {
+        const long ms = std::atol(d);
+        if (ms > 0) {
+            step("[判据] SP_ASIO_OPEN_DELAY_MS=" + std::to_string(ms) + " ⇒ 打开阶段先睡这么久");
+            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        }
+    }
+
     if (!fill) {
         return fail("源回调为空");
     }
@@ -762,6 +775,12 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
         }
     }
     step("[6/6] ASIOStart 成功 —— 开始播放（Ctrl+C 可优雅中断）");
+    // ★ 打开阶段到此结束 ★（2026-10-23 新增 on_opened）
+    //   调用方（CLI）把整段会话放在**一个工作线程**里跑，主线程只盯这个里程碑：
+    //   超过 `--device-timeout-ms` 还没到 ⇒ 说明驱动卡在打开阶段
+    //   （CoCreateInstance / init / createBuffers / start 之一），明确失败退出，而不是无声卡死。
+    //   为什么不能只给 init() 设上限：ASIO 驱动是 COM 对象，init/建缓冲/启动必须在**同一个线程**。
+    if (options.on_opened) { options.on_opened(); }
     // ---- 主循环：生产（唯一的 I/O 点）----
     const auto t0 = std::chrono::steady_clock::now();
     bool interrupted = false;

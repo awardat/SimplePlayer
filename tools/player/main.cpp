@@ -48,6 +48,8 @@
 #include <atomic>
 #include <chrono>
 #include <thread>
+#include <condition_variable>
+#include <mutex>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -834,8 +836,74 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
         std::fflush(stdout);
     };
 
-    const hrp::io::asio::PcmPlaybackResult res =
-        hrp::io::asio::play_pcm(fill, static_cast<long>(channels), popt);
+    // ★ 整段 ASIO 会话放在**一个工作线程**里跑，主线程只给"打开"阶段设上限 ★
+    //   （2026-10-23，计划 §1.3 的 E 条落地）
+    //   为什么不能只给 init() 套 bounded_call：ASIO 驱动是 COM 对象，
+    //   CoCreateInstance / init / createBuffers / start 必须在**同一个线程**里完成；
+    //   bounded_call 是"另开一个线程跑一次"，那样反而是跨线程用驱动。
+    //   所以正确做法是反过来：会话整体在一个线程，主线程只等 on_opened 这个里程碑。
+    //   超时 ⇒ 明确失败并说明卡在**哪一步**（on_step 最后一次的文本），而不是无声卡死。
+    struct OpenGate {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool opened = false;
+        bool finished = false;
+    };
+    auto gate = std::make_shared<OpenGate>();
+    std::string last_step;
+    popt.on_opened = [gate]() {
+        std::lock_guard<std::mutex> lk(gate->mu);
+        gate->opened = true;
+        gate->cv.notify_all();
+    };
+    auto last_step_mu = std::make_shared<std::mutex>();
+    popt.on_step = [gate, last_step_mu, &last_step](const std::string& s) {
+        {
+            std::lock_guard<std::mutex> lk(*last_step_mu);
+            last_step = s;
+        }
+        std::printf("  [步骤] %s\n", s.c_str());
+        std::fflush(stdout);
+    };
+
+    hrp::io::asio::PcmPlaybackResult res;
+    std::thread session([&]() {
+        res = hrp::io::asio::play_pcm(fill, static_cast<long>(channels), popt);
+        std::lock_guard<std::mutex> lk(gate->mu);
+        gate->finished = true;
+        gate->cv.notify_all();
+    });
+
+    bool open_timed_out = false;
+    {
+        std::unique_lock<std::mutex> lk(gate->mu);
+        if (opt.device_timeout_ms != 0) {
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(opt.device_timeout_ms);
+            while (!gate->opened && !gate->finished) {
+                if (gate->cv.wait_until(lk, deadline) == std::cv_status::timeout) { break; }
+            }
+            open_timed_out = (!gate->opened && !gate->finished);
+        } else {
+            gate->cv.wait(lk, [&]() { return gate->opened || gate->finished; });
+        }
+    }
+    if (open_timed_out) {
+        std::string where;
+        {
+            std::lock_guard<std::mutex> lk(*last_step_mu);
+            where = last_step;
+        }
+        std::printf("\n=== 明确失败：ASIO 打开阶段超时 ===\n");
+        std::printf("卡在       : %s\n", where.empty() ? "（驱动连第一步都没回报）" : where.c_str());
+        std::printf("上限       : %u ms（--device-timeout-ms 可调，0 = 不设上限）\n", opt.device_timeout_ms);
+        std::printf("处置       : 会话线程留在驱动里无法安全中断（COM 对象不能跨线程释放），"
+                    "进程退出时一并结束\n");
+        // 不 join（线程还卡在驱动里）；detach 后直接返回，让进程按失败退出
+        session.detach();
+        return 1;
+    }
+    session.join();
 
     std::printf("\n=== 结果（ASIO）===\n");
     std::printf("ASIO 驱动  : %s（注册表名 %s）\n", res.driver_name.c_str(),
