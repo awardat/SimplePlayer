@@ -65,7 +65,15 @@ try {
                 $parts += ('{0}:chk={1},en={2}' -f $k, $chk, $(if ($en) { 1 } else { 0 }))
             }
         }
-        Write-Output ('{0,-22} status="{1}"  {2}' -f $tag, $st, ($parts -join '  '))
+        # 信息面板里的"时间"那一行（ASIO 下曾经永远 0:00）
+        $timeLine = ''
+        foreach ($h in [TP]::Kids($hwnd)) {
+            if ([TP]::C($h) -eq 'Static') {
+                $txt = [TP]::T($h)
+                if ($txt -match '(?m)^时间') { $timeLine = ($txt -split "`r?`n" | Where-Object { $_ -match '^时间' } | Select-Object -First 1); break }
+            }
+        }
+        Write-Output ('{0,-22} status="{1}"  {2}  [{3}]' -f $tag, $st, ($parts -join '  '), $timeLine)
     }
 
     Snap 't=-1 (startup)'

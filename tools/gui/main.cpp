@@ -1794,26 +1794,51 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     last = g.pb->info;
                 }
                 KillTimer(hwnd, 1);
-                // ★ 曲终自动前进到下一曲 ★（用户口径）：先排队，释放完成后由释放分支起播
+                // ★ 曲终自动前进到下一曲（**到列表末尾就停，不回头**）★
+                //   2026-10-23 用户实测：以前算的是 `(sel + 1) % n` —— 单曲列表等于**无限循环**，
+                //   而且界面上"没计时"（位置压根没更新，见下面那段注释），根本看不出在放第几遍。
+                //   口径改成：有下一首就自动播；已经是最后一首 ⇒ 停在曲终，不回头。
                 const int n = static_cast<int>(g.tracks.size());
-                if (n > 0) {
-                    const int idx = (g.sel < 0) ? 0 : (g.sel + 1) % n;
+                const int next = (g.sel < 0) ? 0 : (g.sel + 1);
+                if (n > 0 && next < n) {
                     std::wstring w2;
-                    if (switch_track_inplace(idx, &w2)) {
-                        g.sel = idx;
-                        ListView_SetItemState(g.list, idx, LVIS_SELECTED | LVIS_FOCUSED,
+                    if (switch_track_inplace(next, &w2)) {
+                        g.sel = next;
+                        ListView_SetItemState(g.list, next, LVIS_SELECTED | LVIS_FOCUSED,
                                               LVIS_SELECTED | LVIS_FOCUSED);
                         update_info_panels();
                         refresh_transport_ui();
                         return 0;
                     }
-                    g.pending_index = idx;
+                    g.pending_index = next;
+                    stop_playback();
+                    SetTimer(hwnd, 1, 250, nullptr);
+                    set_status(last.empty() ? std::wstring(L"曲终：正在切到下一曲…")
+                                            : (L"曲终：" + last + L"｜正在切到下一曲…"));
+                    return 0;
                 }
+                // 最后一首播完 ⇒ 停止（不循环）
+                g.pending_index = -1;
                 stop_playback();
                 SetTimer(hwnd, 1, 250, nullptr);
-                set_status(last.empty() ? std::wstring(L"曲终：正在切到下一曲…")
-                                        : (L"曲终：" + last + L"｜正在切到下一曲…"));
+                set_status(last.empty() ? std::wstring(L"曲终（已是最后一首，停止）")
+                                        : (L"曲终：" + last + L"｜已是最后一首，停止"));
                 return 0;
+            }
+            // ★ 位置（秒）必须**先**算 ★（2026-10-23 用户实测：ASIO 下"时间"永远 0:00）
+            //   以前这段写在 native DSD / ASIO 两个 early-return **之后** ⇒ 那两条路永远走不到这里，
+            //   `pos_seconds` 一直是 0，界面就"没计时"。这里先算，各分支只管写状态栏。
+            {
+                double secs_now = 0.0;
+                if (g.pb->native_dsd) {
+                    const std::uint64_t bytes = g.pb->written.load();
+                    const unsigned br = g.pb->rate.load();
+                    secs_now = br == 0 ? 0.0 : static_cast<double>(bytes) / (static_cast<double>(br) / 8.0);
+                } else {
+                    const unsigned rt_now = g.pb->rate.load();
+                    secs_now = rt_now == 0 ? 0.0 : static_cast<double>(g.pb->pos.load()) / static_cast<double>(rt_now);
+                }
+                g.pb->pos_seconds.store(secs_now);
             }
             if (g.pb->native_dsd) {
                 std::wstring extra;
