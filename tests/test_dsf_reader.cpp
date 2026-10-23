@@ -231,6 +231,76 @@ HRP_TEST(dsf_reader_reads_real_sample_header) {
                 f.seconds(), static_cast<unsigned long long>(f.metadata_offset));
 }
 
+// ★ 非 ASCII 目录（用户实测 2026-10-23）★
+// 现象：`.dsf` 放在 `...\DSD.古典\...` 里打不开，复制到纯 ASCII 路径就能放。
+// 根因：DSF 读取器当初用 `std::fopen(path.c_str())` —— Windows 按 **ANSI 代码页**解释 UTF-8 路径，
+//   任何非 ASCII 目录名都会变成乱码；WAV/FLAC 走 open_utf8_read（_wfopen）所以一直没事。
+// 这条用例把它钉死：把合成 DSF 复制到**含中文的目录**再打开，必须成功。
+HRP_TEST(dsf_reader_opens_non_ascii_path) {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::path("sp_test_fixtures") / hrp::core::utf8_to_wide("DSD.古典");
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const fs::path dst = dir / hrp::core::utf8_to_wide("中文名字.dsf");
+    // 用一个已知正确的最小 DSF 造夹具（与 dsf_reader_rejects_broken_files 同源的写法）
+    {
+        std::FILE* f = hrp::core::open_utf8_write(dst.string());
+        HRP_CHECK(f != nullptr);
+        if (f == nullptr) { return; }
+        // DSD chunk（28 字节）
+        const char dsd_id[4] = {'D', 'S', 'D', ' '};
+        std::fwrite(dsd_id, 1, 4, f);
+        const std::uint64_t chunk_size = 28;
+        std::fwrite(&chunk_size, 8, 1, f);
+        const std::uint64_t file_size = 0;   // 不校验
+        std::fwrite(&file_size, 8, 1, f);
+        const std::uint64_t meta = 0;        // 无 ID3
+        std::fwrite(&meta, 8, 1, f);
+        // fmt chunk（52 字节）
+        const char fmt_id[4] = {'f', 'm', 't', ' '};
+        std::fwrite(fmt_id, 1, 4, f);
+        const std::uint64_t fmt_size = 52;
+        std::fwrite(&fmt_size, 8, 1, f);
+        const std::uint32_t version = 1;
+        std::fwrite(&version, 4, 1, f);
+        const std::uint32_t format_id = 0;   // DSD raw
+        std::fwrite(&format_id, 4, 1, f);
+        const std::uint32_t channel_type = 2;
+        std::fwrite(&channel_type, 4, 1, f);
+        const std::uint32_t channel_num = 2;
+        std::fwrite(&channel_num, 4, 1, f);
+        const std::uint32_t sampling_freq = 2822400;
+        std::fwrite(&sampling_freq, 4, 1, f);
+        const std::uint32_t bits = 1;
+        std::fwrite(&bits, 4, 1, f);
+        const std::uint64_t sample_count = 4096 * 8;   // 一个整块
+        std::fwrite(&sample_count, 8, 1, f);
+        const std::uint32_t block_size = 4096;
+        std::fwrite(&block_size, 4, 1, f);
+        const std::uint32_t reserved = 0;
+        std::fwrite(&reserved, 4, 1, f);
+        // data chunk（12 + 一个整块）
+        const char data_id[4] = {'d', 'a', 't', 'a'};
+        std::fwrite(data_id, 1, 4, f);
+        const std::uint64_t data_size = 12 + 4096;
+        std::fwrite(&data_size, 8, 1, f);
+        std::vector<unsigned char> block(4096, 0x69);
+        std::fwrite(block.data(), 1, block.size(), f);
+        std::fclose(f);
+    }
+    DsfReader r;
+    std::string err;
+    const bool ok = r.open(dst.string(), &err);
+    if (!ok) { std::printf("  [open 失败] %s\n", err.c_str()); }
+    HRP_CHECK_EQ(ok, true);
+    if (ok) {
+        HRP_CHECK_EQ(r.format().channels, 2u);
+        HRP_CHECK_EQ(r.format().dsd_rate, 2822400u);
+        HRP_CHECK_EQ(r.format().block_size, 4096u);
+    }
+    fs::remove(dst, ec);
+    fs::remove(dir, ec);
+}
 HRP_TEST(dsf_reader_matches_generated_known_patterns) {
     // ★ 跨实现对照：Python（tools/dev/make-dsd-patterns.py）写 → C++ DsfReader 读 ★
     // 同时把 **LSB-first 位序**（D-1 的坑）钉死：读出来的字节必须与"时间顺序"一致。

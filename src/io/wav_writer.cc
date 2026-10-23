@@ -6,6 +6,7 @@
 #include <vector>
 
 #include <hrp/file_offset.hpp>
+#include <hrp/utf8_path.hpp>
 #include <hrp/pcm_format.hpp>
 
 namespace hrp::io {
@@ -79,7 +80,10 @@ bool WavWriter::open(const std::string& path, const WavWriteSpec& spec, std::str
     block_align_ = static_cast<std::uint16_t>(spec_.channels * (spec_.bits / 8u));
     extensible_ = (valid != spec_.bits) || (spec_.channels > 2);
     path_ = path;
-    file_ = std::fopen(path.c_str(), "wb");
+    // ★ 同 dsf_reader 的坑：UTF-8 路径必须走 open_utf8_write（_wfopen + 长路径）★
+    //   否则写到含非 ASCII 的目录（如 `D:\Lossless\DSD.古典\`）会失败。
+    //   2026-10-23 用户实测发现的同一类缺陷（`.dsf` 那条更严重，因为播放直接打不开）。
+    file_ = hrp::core::open_utf8_write(path);
     if (file_ == nullptr) {
         return fail("打不开输出文件（路径或权限）：" + path);
     }

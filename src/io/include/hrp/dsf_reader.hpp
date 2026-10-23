@@ -35,6 +35,7 @@
 #include <vector>
 
 #include <hrp/file_offset.hpp>
+#include <hrp/utf8_path.hpp>
 
 namespace hrp::io {
 
@@ -76,7 +77,12 @@ class DsfReader {
             if (error != nullptr) { *error = msg; }
             return false;
         };
-        file_ = std::fopen(path.c_str(), "rb");
+        // ★ 必须走 open_utf8_read（内部 _wfopen + 长路径前缀）★
+    //   2026-10-23 用户实测：`.dsf` 放在含中文的目录（`...\DSD.古典\...`）里打不开，
+    //   复制到纯 ASCII 路径就能放。根因就是这里用了 `std::fopen(path.c_str())` ——
+    //   Windows 上它按 **ANSI 代码页**解释 UTF-8 路径，非 ASCII 全成乱码。
+    //   WAV/FLAC 走的是 open_utf8_read，所以它们一直没事（同一个坑的第二层，见 utf8_path.hpp 文件头）。
+    file_ = hrp::core::open_utf8_read(path);
         if (file_ == nullptr) { return fail("打不开文件（路径或权限）：" + path); }
         path_ = path;
 
