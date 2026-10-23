@@ -50,6 +50,9 @@
 #include <hrp/tags.hpp>
 #include <hrp/transport.hpp>
 #include <hrp/utf8_path.hpp>
+#include <hrp/bounded_call.hpp>
+#include <hrp/src_stream.hpp>
+#include <hrp/src_target.hpp>
 #include <hrp/wasapi_pcm.hpp>
 
 #include <shlobj.h>   // SHBrowseForFolderW（打开文件夹）
@@ -119,6 +122,7 @@ struct Playback {
     bool use_asio = false;
     std::string driver;
     hrp::dsp::GainStage gain;
+    std::wstring src_note;    // SRC 自报（如 8× → 352.8k / uto → 352.8k（8×））
     // 电平（只读测量）：WASAPI 走 Engine 里那份，ASIO PCM 用它（在 fill 里测）。
     // DSD 两种载体都不测 —— DoP 字/DSD 字节不是音频样值，测出来没有意义。
     hrp::dsp::LevelMeter meter;
@@ -252,6 +256,76 @@ std::wstring output_mode_text(bool is_dsd) {
     return asio ? L"ASIO（DSD native，类型 33）" : L"WASAPI 独占（DSD 走 DoP，176.4k 载体）";
 }
 
+// ★ SRC 目标率（用户口径 2026-10-23：GUI 里 8×/auto 必须真的生效）★
+//   以前界面只把档位存进 cfg 就完事 —— 引擎里根本没有 SRC 级，所以"选了没反应"。
+//   这里把档位翻成**目标率**：显式档 = 源率 × N；auto = 按设备能力取最高（同 CLI 的口径）。
+struct SrcChoice {
+    bool on = false;        // 真的要升频（目标率 != 源率）
+    unsigned rate = 0;      // 目标率
+    unsigned tier = 0;      // 0=off 1=2x 2=4x 3=8x 4=16x 5=auto
+    std::wstring note;      // 自报（"8× → 352.8k" / "auto：设备只到 176.4k"）
+};
+
+SrcChoice choose_src_for(const DeviceEntry& d, unsigned src_rate) {
+    SrcChoice c;
+    c.tier = static_cast<unsigned>(g.src_tier < 0 ? 0 : g.src_tier);
+    if (c.tier == 0 || src_rate == 0) { return c; }
+    const unsigned mult[4] = {2, 4, 8, 16};
+    if (c.tier >= 1 && c.tier <= 4) {
+        c.rate = src_rate * mult[c.tier - 1];
+        c.on = true;
+        c.note = num_w(static_cast<double>(mult[c.tier - 1]), 0) + L"× → " +
+                 num_w(static_cast<double>(c.rate) / 1000.0, 1) + L"k";
+        return c;
+    }
+    // auto：WASAPI 走能力枚举；ASIO 走 canSampleRate 逐档探测（同 CLI §9.2）
+    if (!d.asio) {
+        hrp::io::EndpointCapabilities caps;
+        const bool ok = hrp::core::bounded_call(5000, [&]() {
+            caps = hrp::io::probe_endpoint_capabilities(hrp::core::wide_to_utf8(d.id.c_str()));
+        });
+        if (!ok || !caps.probed) {
+            c.note = L"auto：端点能力探测失败，按直通播";
+            return c;
+        }
+        const hrp::io::SrcTarget tgt = hrp::io::choose_src_target(
+            caps.exclusive_supported, src_rate, hrp::io::SrcTier::Auto);
+        if (!tgt.ok) {
+            c.note = L"auto：" + utf8_to_wide(tgt.error) + L"（按直通播）";
+            return c;
+        }
+        if (tgt.rate == src_rate) {
+            c.note = L"auto：设备没有更高的整数倍 ⇒ 直通";
+            return c;
+        }
+        c.on = true;
+        c.rate = tgt.rate;
+        c.note = L"auto：" + num_w(static_cast<double>(c.rate) / static_cast<double>(src_rate), 0) + L"×";
+        return c;
+    }
+    std::vector<double> rates;
+    std::string perr;
+    if (!hrp::io::asio::probe_driver_rates(hrp::core::wide_to_utf8(d.id.c_str()), &rates, &perr)) {
+        c.note = L"auto：ASIO 率探测失败（" + utf8_to_wide(perr) + L"），按直通播";
+        return c;
+    }
+    for (int i = 3; i >= 0; --i) {
+        const double want = static_cast<double>(src_rate) * static_cast<double>(mult[i]);
+        bool hit = false;
+        for (const double r : rates) {
+            if (r == want) { hit = true; break; }
+        }
+        if (hit) {
+            c.on = true;
+            c.rate = static_cast<unsigned>(want);
+            c.note = L"auto → " + num_w(want / 1000.0, 1) + L"k（" +
+                     num_w(static_cast<double>(mult[i]), 0) + L"×）";
+            return c;
+        }
+    }
+    c.note = L"auto：驱动不接受任何整数倍 ⇒ 直通";
+    return c;
+}
 void set_status(const std::wstring& s) {
     g.status_text = s;
     if (g.status != nullptr) { SetWindowTextW(g.status, s.c_str()); }
@@ -552,6 +626,7 @@ void update_info_panels() {
                      (g.bits_mode == 0 ? L"（旁通：按源位深）"
                                        : (g.bits_mode == 1 ? L"（auto：32→24→16）"
                                                            : (L"（指定 " + std::to_wstring(g.bits_mode) + L" 位）"))) +
+                     (g.pb->src_note.empty() ? std::wstring() : (L"｜SRC " + g.pb->src_note)) +
                      L"\r\n";
             } else {
                 p += L"采样   " + fmt(t.is_dsd ? 1u : 16u, 44100u) + L" -> （未播放）\r\n";
@@ -836,6 +911,11 @@ bool start_track(int index, std::wstring* why) {
         auto pb = std::make_unique<Playback>();
         pb->use_asio = true;
         pb->driver = dev;
+        // ★ ASIO 的 SRC 尚未接通（2026-10-23）★ —— 不许静默忽略用户的选择：
+        //   WASAPI 那条已经真升频了，ASIO 这条还在直通 ⇒ 必须自报，否则"选了没反应"会再骗一次。
+        if (!src->is_dsd() && g.src_tier > 0) {
+            pb->src_note = L"ASIO：SRC 本版未接通（当前直通；WASAPI 已生效）";
+        }
         pb->rate.store(src->rate());
         pb->src_bits = src->bits();
         pb->src_rate = src->rate();
@@ -858,8 +938,20 @@ bool start_track(int index, std::wstring* why) {
     }
 
     auto pb = std::make_unique<Playback>();
+    // ★ SRC：**先定目标率，再开设备** ★（用户口径 2026-10-23：界面上选 8×/auto 必须真的生效）
+    //   以前界面只把档位存进 cfg，引擎里根本没有 SRC 级 ⇒ 选了没反应。
+    //   DSD 不升频（1 位流不能重采样）⇒ 明确自报后直通。
+    unsigned src_target = 0;
+    if (src->is_dsd()) {
+        if (g.src_tier > 0) { pb->src_note = L"DSD：SRC 已忽略（1 位流不能重采样）"; }
+    } else if (g.src_tier > 0 && di >= 0 && di < static_cast<int>(g.devices.size())) {
+        const SrcChoice sc = choose_src_for(g.devices[static_cast<std::size_t>(di)], src->rate());
+        if (sc.on) { src_target = sc.rate; }
+        pb->src_note = sc.note;
+    }
     pb->sink = std::make_unique<hrp::player::WasapiSink>(dev, 100, static_cast<unsigned>(g.bits_mode), src->bits());
     pb->eng = std::make_unique<hrp::player::Engine>(*src, *pb->sink);
+    if (src_target != 0) { pb->eng->set_src_target(src_target); }
     if (!pb->eng->prepare(0, &err)) {
         *why = L"设备准备失败：" + utf8_to_wide(err);
         return false;
@@ -1669,7 +1761,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         if (!start_track(want, &why)) {
                             KillTimer(hwnd, 1);
                             set_status(L"无法播放：" + why);
-                            refresh_transport_ui();
+                            refresh_transport_buttons();   // 只回正按钮：refresh_transport_ui 会把错误文字覆盖成"停止"
                             return 0;
                         }
                         refresh_transport_ui();
@@ -1888,7 +1980,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     std::wstring why;
                     if (!start_track(g.sel, &why)) {
                         set_status(L"无法播放：" + why);
-                        refresh_transport_ui();      // ★ 失败也要回正按钮 ★（见下方注释）
+                        refresh_transport_buttons();   // 只回正按钮：否则错误文字被覆盖成"停止"
                         return 0;
                     }
                     g.transport.set_loaded(true);
@@ -1933,7 +2025,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     std::wstring why;
                     if (!start_track(idx, &why)) {
                         set_status(L"无法播放：" + why);
-                        refresh_transport_ui();
+                        refresh_transport_buttons();   // 只回正按钮：refresh_transport_ui 会把错误文字覆盖成"停止"
                         return 0;
                     }
                     SetTimer(hwnd, 1, 100, nullptr);

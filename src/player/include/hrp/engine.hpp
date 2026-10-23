@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 #include <string>
 
 #include <hrp/channel_buffer.hpp>
@@ -27,6 +28,7 @@
 #include <hrp/pause_gate.hpp>
 #include <hrp/player_source.hpp>
 #include <hrp/sink.hpp>
+#include <hrp/src_stream.hpp>
 #include <hrp/transport.hpp>
 
 namespace hrp::player {
@@ -45,6 +47,17 @@ class Engine {
     //   调用方保证：同一个 Sink 已经 open 且格式未变（率/通道相同）。
     //   与 prepare() 的区别只有一条：**不调用 sink_.open()** —— 那正是 4 秒释放的来源。
     bool prepare_reuse(std::string* error);
+
+    // ★ SRC 目标率（可选）★ `target == 0` 或 `== 源率` ⇒ **真旁通**（不建滤波器、不卷积、不延迟）。
+    //   必须在 prepare()/prepare_reuse() **之前**调用：prepare 会按目标率打开设备。
+    //   为什么这么设计：设备块长只有 prepare 之后才知道，而"按哪个率开设备"必须一开始就定。
+    void set_src_target(unsigned target_rate, std::size_t taps_per_phase = 160) noexcept {
+        src_target_rate_ = target_rate;
+        src_taps_ = taps_per_phase;
+    }
+    [[nodiscard]] bool src_enabled() const noexcept { return src_stream_ != nullptr; }
+    [[nodiscard]] unsigned src_target_rate() const noexcept { return src_target_rate_; }
+    [[nodiscard]] const hrp::dsp::SrcStream* src_stream() const noexcept { return src_stream_.get(); }
 
     bool play(std::string* error);
     bool pause(std::string* error);
@@ -75,6 +88,10 @@ class Engine {
     hrp::dsp::ChannelBuffer buf_;
     hrp::dsp::GainStage gain_;
     hrp::dsp::LevelMeter level_;
+    std::unique_ptr<hrp::dsp::SrcStream> src_stream_;   // 空 = 没开 SRC（真旁通）
+    unsigned out_rate_ = 0;                            // 0 = 与源同率
+    unsigned src_target_rate_ = 0;                      // SRC 目标率（0 = 不升频）
+    std::size_t src_taps_ = 160;
     PauseGate gate_;
     Transport transport_;
     EngineStats stats_;

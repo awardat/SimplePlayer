@@ -455,11 +455,18 @@ DsdCarrierSupport evaluate_dsd_carriers(const EndpointCapabilities& caps) {
     if (!caps.probed) {
         out.note = "端点能力探测失败，DSD 载体未知";
     } else if (out.dop64) {
-        out.note = std::string("DoP64 可用（176.4k/24 载体）") +
-                   (out.dop128 ? "；DoP128 可用（352.8k/24）" : "；DoP128 不可用（缺 352.8k/24）") +
+        // ★ 措辞更正（2026-10-23，用户实测）★
+        //   以前这里写"DoP64 **可用**" —— 那是把**必要条件**说成了结论：
+        //   端点支持 176.4k/24 容器，只说明"DoP 的**载体**存在"，**不代表这台设备会解码 DoP**。
+        //   实测反例：FiiO Q series 在 `--list` 里被报成"DoP64/DoP128 可用"，而该卡**没有 DSD 能力**。
+        //   从 WASAPI 端点能力**无法**判断设备是否认 DoP（那是 DAC 固件的事）⇒ 只能如实说"载体可用（必要不充分）"。
+        out.note = std::string("DoP64 **载体**可用（端点有 176.4k/24 容器；必要不充分 —— "
+                               "本播放器无法从端点能力判断该设备是否解码 DoP，以 DAC 面板/实测为准）") +
+                   (out.dop128 ? "；DoP128 载体同上（352.8k/24）" : "；DoP128 载体缺失（无 352.8k/24）") +
                    "；native DSD 在 WASAPI 上无标准容器 ⇒ 只能走 ASIO";
     } else {
-        out.note = "DoP 不可用（缺 176.4k/24 载体）；native DSD 在 WASAPI 上无标准容器 ⇒ 只能走 ASIO";
+        out.note = "DoP 载体不可用（缺 176.4k/24 容器 ⇒ 连载体都没有，肯定不能走 DoP）；"
+                   "native DSD 在 WASAPI 上无标准容器 ⇒ 只能走 ASIO";
     }
     return out;
 }

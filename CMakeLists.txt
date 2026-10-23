@@ -190,6 +190,7 @@ add_executable(sp-tests
     tests/test_engine.cpp
     tests/test_state_store.cpp
     tests/test_level_meter.cpp
+    tests/test_dsd_carrier_report.cpp
     tests/test_media_naming.cpp
     tests/test_tags.cpp
     tests/test_dsd_native.cpp
@@ -210,7 +211,7 @@ target_compile_definitions(sp-tests PRIVATE SP_FIXTURE_DIR="${CMAKE_SOURCE_DIR}/
 # 就会失败 —— 那正是应该有人解释一下的时刻。
 #
 # 加/删用例后请同步这个数字（一次有意的改动，而不是无声的漂移）。
-set(SP_TEST_CASE_COUNT 213)
+set(SP_TEST_CASE_COUNT 217)
 add_test(NAME sp-tests COMMAND sp-tests)
 set_tests_properties(sp-tests PROPERTIES
     PASS_REGULAR_EXPRESSION "用例 ${SP_TEST_CASE_COUNT} 个，失败 0 个")

@@ -12,7 +12,21 @@ bool Engine::prepare(std::size_t block_frames, std::string* error) {
     // ★ 先开设备，再定块长 ★
     //   WASAPI 独占要求"块帧数 = 设备周期的整数倍"，只有 open 之后才知道设备周期；
     //   先按调用方给的块长去提交会直接失败（实测 96000 Hz / block=1920 ⇒ 第一块就失败）。
-    if (!sink_.open(src_.channels(), src_.rate(), error)) { return false; }
+    // ★ SRC：在**开设备之前**建好，并按目标率打开 ★
+    //   真旁通判据：target == 0 或 target == 源率 ⇒ 不建 SrcStream、不卷积、不延迟。
+    if (src_target_rate_ != 0 && src_target_rate_ != src_.rate()) {
+        auto stream = std::make_unique<hrp::dsp::SrcStream>();
+        hrp::dsp::ResamplerConfig cfg;
+        cfg.in_rate = static_cast<double>(src_.rate());
+        cfg.out_rate = static_cast<double>(src_target_rate_);
+        cfg.taps_per_phase = src_taps_;
+        cfg.attenuation_db = 160.0;
+        cfg.phases = 0;
+        if (!stream->prepare(cfg, src_.channels(), 16384, error)) { return false; }
+        src_stream_ = std::move(stream);
+        out_rate_ = src_target_rate_;
+    }
+    if (!sink_.open(src_.channels(), out_rate_ != 0 ? out_rate_ : src_.rate(), error)) { return false; }
     const std::size_t preferred = sink_.preferred_block();
     if (preferred > 0) {
         block_ = preferred;                       // 设备说了算
@@ -111,9 +125,21 @@ bool Engine::tick(std::string* error) {
     }
 
     // ① 取数（暂停时**完全跳过** —— 这就是"源不前进"）
+    //   ★ SRC 就插在这一级 ★（src → SRC → 增益 → 设备）。没有 SRC 时走原来的直通路径：
+    //   `top_up()` 只做 I/O、`take()` 只拷贝，**一个样值都不动**。
+    //   源率 == 目标率时 `SrcStream` 内部是**真旁通**（不建 Resampler、不卷积、不引入延迟），
+    //   所以"选了几倍但正好相等"不会偷偷加一级滤波。
     std::size_t got = gate_.fill(
         buf_, block_,
         [this](hrp::dsp::ChannelBuffer& d, std::size_t want) -> std::size_t {
+            if (src_stream_) {
+                auto pull = [this](hrp::dsp::ChannelBuffer& dst, std::size_t n) -> std::size_t {
+                    src_.top_up();               // I/O 只在这里发生
+                    return src_.take(dst, n);
+                };
+                if (src_.at_end()) { src_stream_->mark_input_end(); }
+                return src_stream_->fill(pull, d, want);
+            }
             src_.top_up();                       // I/O 只在这里发生
             return src_.take(d, want);            // 只拷贝
         },

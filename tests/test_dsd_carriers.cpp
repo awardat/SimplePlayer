@@ -1,7 +1,7 @@
 // DSD 载体判定的判据（M4-U2，Q-1 的可判据部分）
 //
 // 口径（写死在 wasapi_pcm.hpp，这里逐条钉住）：
-//   DoP64 可用 ⇔ 端点接受 **176.4k、≥24 有效位、≥2 声道**
+//   DoP64 **载体**可用 ⇔ 端点接受 **176.4k、≥24 有效位、≥2 声道**（必要条件，不充分）
 //   DoP128 同理 ⇔ 352.8k
 //   native DSD 在 WASAPI 上无标准容器 ⇒ 恒 false
 //
@@ -74,7 +74,7 @@ HRP_TEST(dsd_carriers_none_when_only_96k) {
     const DsdCarrierSupport s = hrp::io::evaluate_dsd_carriers(caps);
     HRP_CHECK_EQ(s.dop64, false);
     HRP_CHECK_EQ(s.dop128, false);
-    HRP_CHECK_EQ(s.note.find("DoP 不可用") != std::string::npos, true);
+    HRP_CHECK_EQ(s.note.find("DoP 载体不可用") != std::string::npos, true);   // 2026-10-23 措辞更正：说"载体"而不是承诺"设备会解码"
 }
 
 HRP_TEST(dsd_carriers_unprobed_is_unknown_not_false_alarm) {
