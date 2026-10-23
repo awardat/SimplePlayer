@@ -62,13 +62,44 @@ namespace hrp::core {
     return out;
 }
 
+// ★ 长路径（> MAX_PATH）★ 用户口径 2026-10-23：古典资源路径/文件名经常超 260 字符，
+//   否则报"打不开文件"。
+//   做法：Win32 的 `\\?\` 前缀**绕过 MAX_PATH**（且不做任何规范化），但它只接受
+//   **绝对路径**、且不做 `.`/`..`/正斜杠归一化 ⇒ 先用 GetFullPathNameW 归一化再拼。
+//   短路径**原样返回**：不给普通路径引入边角差异（这是最容易把一切都搞坏的地方）。
+[[nodiscard]] inline std::wstring win_long_path(const std::wstring& w) {
+    if (w.empty()) { return w; }
+    if (w.rfind(L"\\\\?\\", 0) == 0) { return w; }          // 已经有前缀
+    if (w.size() < 248) { return w; }                       // 短路径不动
+    std::wstring full;
+    {
+        wchar_t buf[32768] = {};
+        const DWORD n = ::GetFullPathNameW(w.c_str(), 32768, buf, nullptr);
+        full = (n > 0 && n < 32768) ? std::wstring(buf, n) : w;
+    }
+    for (wchar_t& ch : full) {
+        if (ch == L'/') { ch = L'\\'; }
+    }
+    if (full.rfind(L"\\\\", 0) == 0) {                      // UNC：\\server\share\...
+        return L"\\\\?\\UNC\\" + full.substr(2);
+    }
+    return L"\\\\?\\" + full;
+}
+
+// 反向：把 \\?\ 前缀去掉（显示用，别把前缀带给界面/配置）
+[[nodiscard]] inline std::wstring strip_long_prefix(const std::wstring& w) {
+    if (w.rfind(L"\\\\?\\UNC\\", 0) == 0) { return L"\\\\" + w.substr(8); }
+    if (w.rfind(L"\\\\?\\", 0) == 0) { return w.substr(4); }
+    return w;
+}
 // 以只读二进制方式打开 UTF-8 路径
 [[nodiscard]] inline std::FILE* open_utf8_read(const std::string& path) {
     const std::wstring w = utf8_to_wide(path);
     if (w.empty()) {
         return nullptr;
     }
-    return ::_wfopen(w.c_str(), L"rb");
+    const std::wstring wl = win_long_path(w);   // 长路径支持（见 win_long_path 的注释）
+    return ::_wfopen(wl.c_str(), L"rb");
 }
 
 // 以只写方式打开 UTF-8 路径（append=true 时追加）
@@ -77,14 +108,15 @@ namespace hrp::core {
     if (w.empty()) {
         return nullptr;
     }
-    return ::_wfopen(w.c_str(), append ? L"ab" : L"wb");
+    const std::wstring wl = win_long_path(w);
+    return ::_wfopen(wl.c_str(), append ? L"ab" : L"wb");
 }
 
 // UTF-8 字符串 -> 路径对象。**必须用它**来做目录遍历 / file_size / exists：
 // 直接用 `std::filesystem::path(std::string)` 在 Windows 上会把 UTF-8 当成 ANSI
 // 解释（同一个坑的第二层，见文件头）。
 [[nodiscard]] inline std::filesystem::path path_from_utf8(const std::string& s) {
-    return std::filesystem::path(utf8_to_wide(s));
+    return std::filesystem::path(win_long_path(utf8_to_wide(s)));
 }
 
 // 路径对象 -> UTF-8 字符串（`path::string()` 在 Windows 上给的是 ANSI，不能用）

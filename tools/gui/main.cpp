@@ -254,9 +254,9 @@ std::wstring output_mode_text(bool is_dsd) {
     const int di = static_cast<int>(SendMessageW(g.combo, CB_GETCURSEL, 0, 0));
     const bool asio = (di >= 0 && di < static_cast<int>(g.devices.size()) &&
                        g.devices[static_cast<std::size_t>(di)].asio);
-    if (!is_dsd) { return asio ? L"ASIO（PCM）" : L"WASAPI 独占（PCM）"; }
+    if (!is_dsd) { return asio ? L"ASIO" : L"WASAPI 独占"; }
     // DSD：**不提供选择**，按设备类型自动决定
-    return asio ? L"ASIO（DSD native，类型 33）" : L"WASAPI 独占（DSD 走 DoP，176.4k 载体）";
+    return asio ? L"ASIO / DSD native" : L"WASAPI 独占 / DoP";
 }
 
 // ★ SRC 目标率（用户口径 2026-10-23：GUI 里 8×/auto 必须真的生效）★
@@ -294,7 +294,7 @@ SrcChoice choose_src_for(const DeviceEntry& d, unsigned src_rate) {
         const hrp::io::SrcTarget tgt = hrp::io::choose_src_target(
             caps.exclusive_supported, src_rate, hrp::io::SrcTier::Auto);
         if (!tgt.ok) {
-            c.note = L"auto：" + utf8_to_wide(tgt.error) + L"（按直通播）";
+            c.note = L"auto 失败：" + utf8_to_wide(tgt.error);
             return c;
         }
         if (tgt.rate == src_rate) {
@@ -309,7 +309,7 @@ SrcChoice choose_src_for(const DeviceEntry& d, unsigned src_rate) {
     std::vector<double> rates;
     std::string perr;
     if (!hrp::io::asio::probe_driver_rates(hrp::core::wide_to_utf8(d.id.c_str()), &rates, &perr)) {
-        c.note = L"auto：ASIO 率探测失败（" + utf8_to_wide(perr) + L"），按直通播";
+        c.note = L"auto 失败：" + utf8_to_wide(perr);
         return c;
     }
     for (int i = 3; i >= 0; --i) {
@@ -338,7 +338,7 @@ void set_status_vol() {
     if (g.status_vol == nullptr) { return; }
     std::wstring s = num_w(g.gain_db, 1) + L" dB";
     if (g.gain_db == 0.0) { s += L" 旁通"; }
-    if (g.dsd_now) { s = L"— dB（DSD）"; }
+    if (g.dsd_now) { s = L"—"; }
     SetWindowTextW(g.status_vol, s.c_str());
 }
 
@@ -412,11 +412,11 @@ void refresh_transport_ui() {
     refresh_transport_buttons();
     const bool playing = g.transport.playing();
     if (g.transport.idle()) {
-        set_status(g.releasing ? L"停止（设备释放中…）" : L"停止");
+        set_status(g.releasing ? L"释放设备中…" : L"停止");
     } else if (playing) {
         set_status(L"播放中");
     } else {
-        set_status(L"已暂停（设备保持打开、吐空闲帧；按 ▶ 或 ❚❚ 恢复）");
+        set_status(L"已暂停");
     }
 }
 
@@ -431,11 +431,11 @@ void on_space_key(HWND hwnd) {
             g.transport.set_loaded(true);
             update_info_panels();
         } else {
-            set_status(L"播放列表是空的（空格需要至少一首曲目）");
+            set_status(L"播放列表是空的");
             return;
         }
     }
-    if (g.releasing) { set_status(L"设备正在释放中（约 4 秒），请稍候…"); return; }
+    if (g.releasing) { set_status(L"释放设备中…"); return; }
     if (g.pb) {
         g.pb->pause.store(!g.pb->pause.load());
         refresh_transport_ui();
@@ -614,32 +614,28 @@ void update_info_panels() {
         SetWindowTextW(g.info_track, s.c_str());
 
         std::wstring p;
-        p += L"格式   " + std::wstring(t.is_dsd ? L"DSF（DSD 原样直送）" : L"PCM") + L"\r\n";
+        p += L"格式   " + std::wstring(t.is_dsd ? L"DSF" : L"PCM") + L"\r\n";
         p += L"输出   " + output_mode_text(t.is_dsd) + L"\r\n";
         {
-            // 源 → 现（例如 16 / 44.1k -> 16 / 44.1k；24 位源进 32 容器时写 "32(24 有效)"）
-            // ★ 只报容器会误导 ★（用户 2026-10-23 实测：位深=旁通、这里却显示 "24 -> 32"，
-            //   看上去像"升到 32 位了"，其实数据仍是 24 位有效、只是装进更宽的容器，逐位不变）。
-            auto fmt = [](unsigned bits, unsigned valid, unsigned rate) {
-                wchar_t buf[64] = {};
-                if (valid != 0 && valid < bits) {
-                    std::swprintf(buf, 64, L"%u(%u 有效) / %.1fk", bits, valid,
-                                  static_cast<double>(rate) / 1000.0);
-                } else {
-                    std::swprintf(buf, 64, L"%u / %.1fk", bits, static_cast<double>(rate) / 1000.0);
-                }
+            // 源 → 现（例如 16 / 44.1k -> 16 / 44.1k）
+            // ★ 只报**实际使用的位宽**（用户口径 2026-10-23）★
+            //   设备没有纯 24 位容器时，协商会给"32 容器 + 24 有效"；用户明确要求
+            //   "升位直接按可用的目标位数升，不用管中间的有效位" ⇒ 这里直接显示 32，
+            //   不再写"(24 有效)"。数据仍是左对齐补零、逐位不变（内部 valid_bits 照旧用于写入）。
+            //   另外：位深档位已经在第一行下拉框里，这里不再重复"（旁通：按源位深）"这类说明；
+            //   SRC 的自报保留 —— 它说的是**这一次实际生效的倍率**，下拉框看不出来。
+            auto fmt = [](unsigned bits, unsigned rate) {
+                wchar_t buf[48] = {};
+                std::swprintf(buf, 48, L"%u / %.1fk", bits, static_cast<double>(rate) / 1000.0);
                 return std::wstring(buf);
             };
             if (g.pb) {
-                p += L"采样   " + fmt(g.pb->src_bits, 0, g.pb->src_rate) + L" -> " +
-                     fmt(g.pb->out_bits, g.pb->out_valid_bits, g.pb->out_rate) +
-                     // ★ 不再重复位深档位（用户口径 2026-10-23）★
-                     //   第一行已经有"位深: 旁通"的下拉框，这里再写一遍"（旁通：按源位深）"是废话，
-                     //   而且让这一行变长、折行。SRC 的自报保留：它说的是**这一次实际生效的倍率**。
+                p += L"采样   " + fmt(g.pb->src_bits, g.pb->src_rate) + L" -> " +
+                     fmt(g.pb->out_bits, g.pb->out_rate) +
                      (g.pb->src_note.empty() ? std::wstring() : (L"｜SRC " + g.pb->src_note)) +
                      L"\r\n";
             } else {
-                p += L"采样   " + fmt(t.is_dsd ? 1u : 16u, 0, 44100u) + L" -> （未播放）\r\n";
+                p += L"采样   " + fmt(t.is_dsd ? 1u : 16u, 44100u) + L" -> （未播放）\r\n";
             }
         }
         {
@@ -654,8 +650,8 @@ void update_info_panels() {
             else if (g.pb) { st = g.pb->pause.load() ? L"已暂停" : L"播放中"; }
             p += L"状态   " + st + L"\r\n";
         }
-        p += L"音量   " + (t.is_dsd ? std::wstring(L"—（DSD 不支持软件音量）")
-                                    : (num_w(g.gain_db, 1) + L" dB" + (g.gain_db == 0.0 ? L"（旁通）" : L"")));
+        p += L"音量   " + (t.is_dsd ? std::wstring(L"—")
+                                    : (num_w(g.gain_db, 1) + L" dB" + (g.gain_db == 0.0 ? L" 旁通" : L"")));
         SetWindowTextW(g.info_play, p.c_str());
     } else {
         SetWindowTextW(g.info_track, L"（未选择曲目）");
@@ -668,7 +664,7 @@ void update_info_panels() {
     if (g.src != nullptr) { EnableWindow(g.src, !g.dsd_now); }
     if (g.label_src != nullptr) { EnableWindow(g.label_src, !g.dsd_now); }
     if (was_dsd != g.dsd_now && g.dsd_now) {
-        set_status(L"DSD：SRC 与音量都不可用（1 位流不能重采样/重调制）—— 保持直出");
+        set_status(L"DSD：位深 / SRC / 音量不可用");
     }
     InvalidateRect(g.vol, nullptr, TRUE);
     set_status_vol();
@@ -948,7 +944,7 @@ bool start_track(int index, std::wstring* why) {
         //   DSD 不升频（1 位流不能重采样）⇒ 自报后直通。
         unsigned src_target = 0;
         if (src->is_dsd()) {
-            if (g.src_tier > 0) { pb->src_note = L"DSD：SRC 已忽略（1 位流不能重采样）"; }
+            if (g.src_tier > 0) { pb->src_note = L"DSD 不支持"; }
         } else if (g.src_tier > 0 && di >= 0 && di < static_cast<int>(g.devices.size())) {
             const SrcChoice sc = choose_src_for(g.devices[static_cast<std::size_t>(di)], src->rate());
             if (sc.on) { src_target = sc.rate; }
@@ -999,7 +995,7 @@ bool start_track(int index, std::wstring* why) {
     //   DSD 不升频（1 位流不能重采样）⇒ 明确自报后直通。
     unsigned src_target = 0;
     if (src->is_dsd()) {
-        if (g.src_tier > 0) { pb->src_note = L"DSD：SRC 已忽略（1 位流不能重采样）"; }
+        if (g.src_tier > 0) { pb->src_note = L"DSD 不支持"; }
     } else if (g.src_tier > 0 && di >= 0 && di < static_cast<int>(g.devices.size())) {
         const SrcChoice sc = choose_src_for(g.devices[static_cast<std::size_t>(di)], src->rate());
         if (sc.on) { src_target = sc.rate; }
@@ -1267,10 +1263,9 @@ void apply_gain(double db, bool fine) {
     if (std::fabs(v) < 0.05) { v = 0.0; }           // 靠近 0 就吸附到 0（真旁通）
     g.gain_db = v;
     if (v == 0.0) {
-        set_status(L"音量 0 dB = **旁通**（不进入增益级，样值逐位不变）");
+        set_status(L"音量 0 dB（旁通）");
     } else {
-        set_status(L"音量 " + num_w(v, 1) + L" dB（下一块生效；有效位损失 ≈ " +
-                   num_w(std::fabs(v) / 6.0206, 1) + L" 位）");
+        set_status(L"音量 " + num_w(v, 1) + L" dB");
     }
     InvalidateRect(g.vol, nullptr, TRUE);
     update_info_panels();
@@ -1746,7 +1741,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                   10, 200, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_COMBO_SRC)),
                                   nullptr, nullptr);
             {
-                const wchar_t* tiers[6] = {L"off（旁通）", L"2×", L"4×", L"8×", L"16×", L"auto"};
+                const wchar_t* tiers[6] = {L"旁通", L"2×", L"4×", L"8×", L"16×", L"auto"};
                 for (const wchar_t* s : tiers) {
                     SendMessageW(g.src, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
                 }
@@ -1830,7 +1825,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         return 0;                  // 定时器继续（新曲目播放中）
                     }
                     KillTimer(hwnd, 1);
-                    set_status(L"停止（设备已释放）");
+                    set_status(L"停止");
                     refresh_transport_ui();
                 }
                 return 0;
@@ -1871,8 +1866,8 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g.pending_index = -1;
                 stop_playback();
                 SetTimer(hwnd, 1, 250, nullptr);
-                set_status(last.empty() ? std::wstring(L"曲终（已是最后一首，停止）")
-                                        : (L"曲终：" + last + L"｜已是最后一首，停止"));
+                set_status(last.empty() ? std::wstring(L"曲终：已停止")
+                                        : (L"曲终：" + last + L"｜已停止"));
                 return 0;
             }
             // ★ 位置（秒）必须**先**算 ★（2026-10-23 用户实测：ASIO 下"时间"永远 0:00）
@@ -1911,7 +1906,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                         : static_cast<double>(bytes) / (static_cast<double>(g.pb->rate.load()) / 8.0);
                 std::wstring s = L"DSD native 播放中｜已送出 " + std::to_wstring(bytes) + L" 字节/通道（" +
                                  num_w(secs, 1) + L" 秒）";
-                if (g.pb->pause.load()) { s += L"（已暂停：吐 0x69 静音）"; }
+                if (g.pb->pause.load()) { s += L"（已暂停）"; }
                 if (!extra.empty()) { s += L"｜" + extra; }
                 set_status(s);
                 update_info_panels();
@@ -1951,7 +1946,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const unsigned rt = g.pb->rate.load();
             const double pos = rt == 0 ? 0.0 : static_cast<double>(g.pb->pos.load()) / static_cast<double>(rt);
             if (g.pb->pause.load()) {
-                set_status(L"已暂停（设备保持打开、吐空闲帧）｜已送出 " + std::to_wstring(wr) +
+                set_status(L"已暂停｜已送出 " + std::to_wstring(wr) +
                            L" 帧（" + num_w(pos, 1) + L" 秒）｜空闲 " +
                            std::to_wstring(g.pb->idle.load()) + L" 帧");
             } else {
@@ -1970,7 +1965,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 } else if (g.pb) {
                     stop_playback();
                     g.pending_index = g.sel;
-                    set_status(L"切曲：正在释放设备（约 4 秒）…");
+                    set_status(L"切曲：释放设备中…");
                     SetTimer(hwnd, 1, 250, nullptr);
                     refresh_transport_ui();
                 } else if (!start_track(g.sel, &why)) {
@@ -2001,18 +1996,18 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (id == ID_BTN_OPEN) {
                 BROWSEINFOW bi{};
                 bi.hwndOwner = hwnd;
-                bi.lpszTitle = L"选择要加入播放列表的文件夹（含最多 2 层子目录，如 CD1/CD2）";
+                bi.lpszTitle = L"选择要加入播放列表的文件夹";
                 bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
                 PIDLIST_ABSOLUTE pidl = ::SHBrowseForFolderW(&bi);
                 if (pidl == nullptr) {
-                    set_status(L"打开文件夹：已取消");
+                    set_status(L"已取消");
                     return 0;
                 }
                 wchar_t picked[MAX_PATH] = {};
                 const bool got_path = (::SHGetPathFromIDListW(pidl, picked) != FALSE);
                 ::CoTaskMemFree(pidl);
                 if (!got_path) {
-                    set_status(L"打开文件夹：拿不到路径（权限或路径过长）");
+                    set_status(L"拿不到路径");
                     return 0;
                 }
                 const std::string root = hrp::core::wide_to_utf8(picked);
@@ -2024,9 +2019,9 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 const std::size_t added = g.tracks.size() - before;
                 if (added == 0) {
                     set_status(L"打开文件夹：" + std::wstring(picked) +
-                               L" 里没有 .flac/.wav/.dsf（含 2 层子目录）");
+                               L" 里没有媒体文件");
                 } else {
-                    set_status(L"打开文件夹 ⇒ 新增 " + std::to_wstring(added) + L" 首（来自 " +
+                    set_status(L"新增 " + std::to_wstring(added) + L" 首：" +
                                std::wstring(picked) + L"）");
                 }
                 return 0;
@@ -2053,12 +2048,12 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 update_info_panels();
                 refresh_transport_ui();
                 set_status(L"已清空播放列表（" + std::to_wstring(n) + L" 首）" +
-                           (was_playing ? L"；设备正在释放（约 4 秒）" : L""));
+                           (was_playing ? L"；释放设备中…" : L""));
                 return 0;
             }
             if (id == ID_BTN_PLAY || id == ID_BTN_PAUSE) {
                 if (g.releasing) {
-                    set_status(L"设备正在释放中（驱动需要约 4 秒），请稍候…");
+                    set_status(L"释放设备中…");
                     refresh_transport_ui();
                     return 0;
                 }
@@ -2089,7 +2084,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (id == ID_BTN_PREV || id == ID_BTN_NEXT) {
                 if (g.tracks.empty()) { return 0; }
                 if (g.releasing) {
-                    set_status(L"设备正在释放中（约 4 秒），请稍候…");
+                    set_status(L"释放设备中…");
                     refresh_transport_ui();
                     return 0;
                 }
@@ -2110,7 +2105,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     // 不能复用（格式变了/DSD/ASIO）⇒ 老路：释放后排队起播
                     stop_playback();
                     g.pending_index = idx;
-                    set_status(L"切曲：正在释放设备（约 4 秒）…");
+                    set_status(L"切曲：释放设备中…");
                     SetTimer(hwnd, 1, 250, nullptr);
                 } else {
                     g.sel = idx;
@@ -2132,7 +2127,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (id == ID_BTN_STOP) {
                 if (g.pb) {
                     stop_playback();
-                    set_status(L"停止（设备释放中，播放键暂锁）");
+                    set_status(L"释放设备中…");
                     if (!g.releasing) { KillTimer(hwnd, 1); }
                     else { SetTimer(hwnd, 1, 250, nullptr); }   // 倒计时刷新
                     refresh_transport_ui();
@@ -2144,21 +2139,21 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 // 索引 0..4 → 旁通 / auto / 16 / 24 / 32
                 g.bits_mode = (k == 1) ? 1 : (k == 2) ? 16 : (k == 3) ? 24 : (k == 4) ? 32 : 0;
                 if (g.bits_mode == 0) {
-                    set_status(L"位深：旁通（按源位深请求容器；设备只收别的宽度时仅降容器，行 2 自报）");
+                    set_status(L"位深：旁通");
                 } else if (g.bits_mode == 1) {
-                    set_status(L"位深：auto（从上往下请求 32→24→16）");
+                    set_status(L"位深：auto");
                 } else {
                     set_status(L"位深：" + std::to_wstring(g.bits_mode) +
-                               L" 位（设备不接受就明确失败，不静默降级）");
+                               L" 位");
                 }
                 return 0;
             }
             if (id == ID_COMBO_SRC && HIWORD(wp) == CBN_SELCHANGE) {
                 g.src_tier = static_cast<int>(SendMessageW(g.src, CB_GETCURSEL, 0, 0));
-                const wchar_t* names[6] = {L"off（旁通）", L"2×", L"4×", L"8×", L"16×", L"auto"};
+                const wchar_t* names[6] = {L"旁通", L"2×", L"4×", L"8×", L"16×", L"auto"};
                 if (g.src_tier >= 0 && g.src_tier < 6) {
                     set_status(std::wstring(L"SRC 档位已选：") + names[g.src_tier] +
-                               L"（界面只记选择；升频在引擎里做，第 3 片接通）");
+                               L"");
                 }
                 return 0;
             }
@@ -2187,7 +2182,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     g.sel = act->iItem;
                     ListView_SetItemState(g.list, act->iItem, LVIS_SELECTED | LVIS_FOCUSED,
                                           LVIS_SELECTED | LVIS_FOCUSED);
-                    if (g.releasing) { set_status(L"设备正在释放中（约 4 秒），请稍候…"); return 0; }
+                    if (g.releasing) { set_status(L"释放设备中…"); return 0; }
                     // ★ 正在播放时切曲：先试**就地切换**（不释放设备）★
                     //   以前这里直接 stop_playback() 再 start_track() ——
                     //   stop 把设备交给了后台线程释放，start 却在同一毫秒去抢同一个独占端点
@@ -2203,7 +2198,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         // 不能就地切（格式变了 / DSD / ASIO）⇒ 释放后由定时器起播
                         stop_playback();
                         g.pending_index = act->iItem;
-                        set_status(L"切曲：正在释放设备（约 4 秒）…");
+                        set_status(L"切曲：释放设备中…");
                         SetTimer(g.hwnd, 1, 250, nullptr);
                         refresh_transport_ui();
                     } else if (!start_track(act->iItem, &why)) {
@@ -2250,7 +2245,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             refresh_list();
             const std::size_t added = g.tracks.size() - before;
             set_status(L"拖入 " + std::to_wstring(count) + L" 项 ⇒ 新增 " + std::to_wstring(added) +
-                       L" 首（文件按名正序；文件夹按名正序；**含最多 2 层子目录**，如 CD1/CD2）");
+                       L" 首");
             return 0;
         }
         case WM_DESTROY: {
