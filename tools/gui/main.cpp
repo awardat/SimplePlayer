@@ -453,7 +453,7 @@ void on_space_key(HWND hwnd) {
     std::wstring why;
     if (!start_track(g.sel, &why)) { set_status(L"无法播放：" + why); return; }
     g.transport.set_loaded(true);
-    SetTimer(g.hwnd, 1, 100, nullptr);
+    SetTimer(g.hwnd, 1, 40, nullptr);   // 40 ms：电平表要跟手（峰值悬停由 dt 计算，与刷新率无关）
     refresh_transport_ui();
 }
 
@@ -600,6 +600,20 @@ std::wstring album_cell_text(const std::wstring& album) {
 }
 
 // ---------- 行 2 的文字 ----------
+// ★ 只在文字真的变了才重设 ★（2026-10-26 修"曲目信息/播放状态两块不规律闪动"）
+//   根因：这两个块每 tick（现在 40 ms）都无条件 `SetWindowTextW`。
+//   即使内容一模一样，STATIC 也会**擦掉背景再重画** ⇒ 肉眼看到的就是不规律闪动
+//   （两首曲子的文本长度不同时更明显）。比较后再设置，闪动就没有了。
+void set_text_if_changed(HWND h, const std::wstring& text) {
+    if (h == nullptr) { return; }
+    const int cur = GetWindowTextLengthW(h);
+    if (cur == static_cast<int>(text.size())) {
+        std::wstring cur_text(static_cast<std::size_t>(cur), L'\0');
+        if (cur > 0) { GetWindowTextW(h, cur_text.data(), cur + 1); }
+        if (cur_text == text) { return; }   // 一模一样：什么都不做（不闪）
+    }
+    SetWindowTextW(h, text.c_str());
+}
 void update_info_panels() {
     if (g.sel >= 0 && g.sel < static_cast<int>(g.tracks.size())) {
         const Track& t = g.tracks[static_cast<std::size_t>(g.sel)];
@@ -620,7 +634,7 @@ void update_info_panels() {
         s += L"歌曲   " + elide(t.title, 34) + L"\r\n";
         s += L"艺术家 " + t.artist + L"\r\n";
         s += L"时长   " + t.duration;
-        SetWindowTextW(g.info_track, s.c_str());
+        set_text_if_changed(g.info_track, s);
 
         std::wstring p;
         p += L"格式   " + std::wstring(t.is_dsd ? L"DSF" : L"PCM") + L"\r\n";
@@ -661,10 +675,10 @@ void update_info_panels() {
         }
         p += L"音量   " + (t.is_dsd ? std::wstring(L"—")
                                     : (num_w(g.gain_db, 1) + L" dB" + (g.gain_db == 0.0 ? L" 旁通" : L"")));
-        SetWindowTextW(g.info_play, p.c_str());
+        set_text_if_changed(g.info_play, p);
     } else {
-        SetWindowTextW(g.info_track, L"（未选择曲目）");
-        SetWindowTextW(g.info_play, L"（未选择曲目）");
+        set_text_if_changed(g.info_track, L"（未选择曲目）");
+        set_text_if_changed(g.info_play, L"（未选择曲目）");
     }
     const bool was_dsd = g.dsd_now;
     g.dsd_now = (g.sel >= 0 && g.sel < static_cast<int>(g.tracks.size()) &&
@@ -863,6 +877,13 @@ void log_switch(const wchar_t* fmt, ...) {
     std::fprintf(f, "%s\n", hrp::core::wide_to_utf8(buf).c_str());
     std::fclose(f);
 }
+// ★ "无缝现在到底生效吗"的唯一判据 ★（2026-10-26 用户口径：WASAPI 下禁用）
+//   存的是**用户意愿**（按钮状态），实际生效还要看输出路径：
+//   WASAPI 的无缝依赖"复用设备"，而那条路不可靠（计划 §10.46）⇒ 只有 ASIO 才真无缝。
+bool gapless_active() {
+    if (!g.gapless) { return false; }
+    return (g.pb != nullptr) && g.pb->use_asio;
+}
 bool switch_track_inplace(int index, std::wstring* why) {
     // ★ 暂时禁用"就地复用"（2026-10-26 用户实测后决定）★
     //   现象：复用成功后第二首 `时间 0:00`、电平不跳、4 秒后卡顿、个别曲目满幅噪声。
@@ -874,70 +895,6 @@ bool switch_track_inplace(int index, std::wstring* why) {
     log_switch(L"禁用就地复用 ⇒ 走释放重开");
     (void)index;
     return false;
-}
-
-bool switch_track_inplace_legacy(int index, std::wstring* why) {
-    if (!g.pb || g.pb->use_asio || g.releasing) { return false; }
-    if (index < 0 || index >= static_cast<int>(g.tracks.size())) { return false; }
-    const Track& tr = g.tracks[static_cast<std::size_t>(index)];
-    if (tr.is_dsd) { return false; }                    // DSD 走 DoP/native，格式不同步，交给释放路径
-
-    std::string err;
-    auto src = std::make_unique<hrp::player::Source>();
-    if (!src->open(hrp::core::wide_to_utf8(tr.path.c_str()), &err)) {
-        *why = utf8_to_wide(err);      // err 自带"打不开：<路径>"，别再套一层前缀
-        return false;
-    }
-    // 停当前 worker（不等设备释放）
-    g.pb->stop.store(true);
-    if (g.pb->worker.joinable()) { g.pb->worker.join(); }
-    g.pb->stop.store(false);
-    g.pb->pause.store(false);
-
-    // ★ 复用只比"声道 + 采样率"是不够的 ★（2026-10-26 用户实测：有的曲子切过去**很大的噪声**）
-    //   设备一旦用某个位深打开，写进去的字节就按那个宽度解释；16 位的样值写进 24 位容器
-    //   = 满幅噪声。所以复用前必须**连位深/有效位一起比**，不同就走释放路径重开设备。
-    {
-        const hrp::io::OutputConfig& neg = g.pb->sink->output().negotiated();
-        const unsigned src_valid = src->bits();   // 源位深（我们按源位深请求容器）
-        // 设备侧的 valid_bits == 0 表示"有效位 = 容器位"，先归一化再比，否则 16 位素材会被误判成"不同"
-        const unsigned eff_valid = (neg.valid_bits == 0) ? neg.bits : neg.valid_bits;
-        if (neg.bits != src_valid || eff_valid != src_valid) {
-            log_switch(L"格式不同（设备 %u 位/%u 有效，源 %u 位）⇒ 释放重开",
-                       neg.bits, eff_valid, src_valid);
-            return false;
-        }
-    }
-    if (!g.pb->sink->is_reusable_for(src->channels(), src->rate())) {
-        log_switch(L"声道/采样率不同 ⇒ 释放重开");
-        return false;                                   // 格式不同：让调用方走释放路径
-    }
-    log_switch(L"复用设备切曲（%u Hz / %u ch / %u 位）", src->rate(), src->channels(), src->bits());
-    auto eng = std::make_unique<hrp::player::Engine>(*src, *g.pb->sink);
-    if (!eng->prepare_reuse(&err)) {
-        *why = L"复用设备失败：" + utf8_to_wide(err);
-        return false;
-    }
-    eng->set_gain(g.gain_db);
-    if (!eng->play(&err)) {
-        *why = L"无法播放：" + utf8_to_wide(err);
-        return false;
-    }
-    g.pb->src = std::move(src);
-    g.pb->eng = std::move(eng);
-    g.pb->written.store(0);
-    g.pb->idle.store(0);
-    g.pb->pos.store(0);
-    g.pb->pos_seconds.store(0.0);
-    g.pb->done.store(false);
-    g.pb->src_bits = g.pb->src->bits();
-    g.pb->src_rate = g.pb->src->rate();
-    g.pb->total_seconds = g.pb->src->rate() == 0
-                              ? 0.0
-                              : static_cast<double>(g.pb->src->frame_count()) / static_cast<double>(g.pb->src->rate());
-    g.pb->worker = std::thread(worker_loop, g.pb.get());
-    g.transport = g.pb->eng->transport();
-    return true;
 }
 
 bool start_track(int index, std::wstring* why) {
@@ -1151,7 +1108,7 @@ void state_save() {
     s.gain_db = g.gain_db;
     s.src_tier = g.src_tier;
     s.bits_mode = g.bits_mode;
-    s.gapless = g.gapless ? 1 : 0;
+    s.gapless = g.gapless ? 1 : 0;   // 存**用户意愿**；是否真生效由 gapless_active() 判（WASAPI 禁用）
     s.last_index = g.sel;
     if (g.sel >= 0 && g.sel < static_cast<int>(g.tracks.size())) {
         s.last_path = hrp::core::wide_to_utf8(g.tracks[static_cast<std::size_t>(g.sel)].path.c_str());
@@ -1301,8 +1258,13 @@ double ui_peak_db(unsigned ch) {
     return static_cast<double>(db);
 }
 
-// 峰值保持（-20 dB/s 衰减，肉眼才追得上）：界面 100 ms 重画一次，所以用时间戳算步进
+// 峰值保持（用户口径 2026-10-26：峰值要**悬停**一段再落，原来 20 dB/s 等于没悬停）
+//   · 出新峰值 ⇒ 顶上去，并**保持 1.2 秒不动**（悬停）；
+//   · 悬停结束后按 12 dB/s 回落；步进用真实 dt，所以与刷新率无关。
+constexpr double kHoldSeconds = 1.2;
+constexpr double kHoldFallDbPerSec = 12.0;
 double g_meter_hold_db[2] = {-200.0, -200.0};
+DWORD g_meter_hold_until[2] = {0, 0};
 DWORD g_meter_last_tick = 0;
 void update_meter_hold() {
     const DWORD now = GetTickCount();
@@ -1310,9 +1272,14 @@ void update_meter_hold() {
     g_meter_last_tick = now;
     for (unsigned ch = 0; ch < 2; ++ch) {
         const double db = ui_peak_db(ch);
-        double held = g_meter_hold_db[ch] - 20.0 * dt;
+        if (db > g_meter_hold_db[ch]) {
+            g_meter_hold_db[ch] = db;             // 新峰值：顶上去并重新起算悬停
+            g_meter_hold_until[ch] = now + static_cast<DWORD>(kHoldSeconds * 1000.0);
+            continue;
+        }
+        if (now < g_meter_hold_until[ch]) { continue; }   // 悬停中：不动
+        double held = g_meter_hold_db[ch] - kHoldFallDbPerSec * dt;
         if (held < -200.0) { held = -200.0; }
-        if (db > held) { held = db; }
         g_meter_hold_db[ch] = held;
     }
 }
@@ -1991,7 +1958,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 // ★ 无缝播放时，时间按"本段"折算 ★
                 //   `produced` 是这条连续流的总量；边界时记下 base，否则切曲后时间会接着上一首走。
-                if (g.gapless && g.pb->src) {
+                if (gapless_active() && g.pb->src) {
                     const double sr_g = static_cast<double>(g.pb->src->rate());
                     const std::uint64_t pr_g = g.pb->src->produced();
                     const std::uint64_t base_g = g.pb->boundary_mark;
@@ -2005,7 +1972,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // ★ 无缝播放（2026-10-26 用户口径）：预读下一曲 + 越界时只切界面 ★
             //   音频侧已经由 hrp::player::Source 在同一块内拼接（流没有中断）；
             //   这里只做两件事：**提前挂下一曲**、**越过边界时把界面跟上**。
-            if (g.gapless && g.pb->src) {
+            if (gapless_active() && g.pb->src) {
                 const unsigned sw = g.pb->src->boundary_switches();
                 if (sw != g.pb->seen_switches) {
                     g.pb->seen_switches = sw;
@@ -2103,7 +2070,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (g.sel < 0 || g.releasing) { return 0; }
                 std::wstring why;
                 if (g.pb && switch_track_inplace(g.sel, &why)) {
-                    SetTimer(hwnd, 1, 100, nullptr);
+                    SetTimer(hwnd, 1, 40, nullptr);    // 40 ms：播放中电平表刷新率
                     refresh_transport_ui();
                 } else if (g.pb) {
                     stop_playback();
@@ -2115,7 +2082,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     set_status(L"无法播放：" + why);
                 } else {
                     g.transport.set_loaded(true);
-                    SetTimer(hwnd, 1, 100, nullptr);
+                    SetTimer(hwnd, 1, 40, nullptr);    // 40 ms：播放中电平表刷新率
                     refresh_transport_ui();
                 }
                 return 0;
@@ -2131,7 +2098,19 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const int id = LOWORD(wp);
             if (id == ID_BTN_GAPLESS) {
                 // ★ 自锁按钮：读回系统翻转后的真实状态，不要自己再翻一次 ★
-                g.gapless = (SendMessageW(g.btn_gapless, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                const bool want = (SendMessageW(g.btn_gapless, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                // ★ WASAPI 下禁用无缝（2026-10-26 用户口径）★
+                //   无缝依赖"复用同一台设备"，而那条路在 WASAPI 上不可靠（见计划 §10.46）：
+                //   切曲后 written 不涨、时间停住、位深不一致时还是满幅噪声。
+                //   所以这里**直接弹回**并说明，而不是让它"看起来开了但没生效"。
+                if (want && g.pb && !g.pb->use_asio) {
+                    SendMessageW(g.btn_gapless, BM_SETCHECK, BST_UNCHECKED, 0);
+                    g.gapless = false;
+                    set_status(L"WASAPI 暂不支持无缝（需 ASIO）");
+                    state_save();
+                    return 0;
+                }
+                g.gapless = want;
                 set_status(g.gapless ? L"无缝播放：开" : L"无缝播放：关");
                 state_save();
                 return 0;
@@ -2224,7 +2203,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         return 0;
                     }
                     g.transport.set_loaded(true);
-                    SetTimer(hwnd, 1, 100, nullptr);
+                    SetTimer(hwnd, 1, 40, nullptr);    // 40 ms：播放中电平表刷新率
                 } else {
                     g.pb->pause.store(!g.pb->pause.load());
                 }
@@ -2268,7 +2247,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         refresh_transport_buttons();   // 只回正按钮：refresh_transport_ui 会把错误文字覆盖成"停止"
                         return 0;
                     }
-                    SetTimer(hwnd, 1, 100, nullptr);
+                    SetTimer(hwnd, 1, 40, nullptr);    // 40 ms：播放中电平表刷新率
                 }
                 update_info_panels();
                 refresh_transport_ui();
@@ -2342,7 +2321,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         g.sel = act->iItem;
                         ListView_SetItemState(g.list, act->iItem, LVIS_SELECTED | LVIS_FOCUSED,
                                               LVIS_SELECTED | LVIS_FOCUSED);
-                        SetTimer(g.hwnd, 1, 100, nullptr);
+                        SetTimer(g.hwnd, 1, 40, nullptr);   // 40 ms：电平表要跟手（峰值悬停由 dt 计算，与刷新率无关）
                         refresh_transport_ui();
                     } else if (g.pb) {
                         // 不能就地切（格式变了 / DSD / ASIO）⇒ 释放后由定时器起播
@@ -2355,7 +2334,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         set_status(L"无法播放：" + why);
                     } else {
                         g.transport.set_loaded(true);
-                        SetTimer(g.hwnd, 1, 100, nullptr);
+                        SetTimer(g.hwnd, 1, 40, nullptr);   // 40 ms：电平表要跟手（峰值悬停由 dt 计算，与刷新率无关）
                         refresh_transport_ui();
                     }
                     update_info_panels();

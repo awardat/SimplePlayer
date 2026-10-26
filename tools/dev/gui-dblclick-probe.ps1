@@ -137,7 +137,10 @@ try {
 
     # ③ PCM→PCM2 同格式：必须**秒切**，不许出现"释放中"（复用已开设备）
     Dbl 2; $s3 = Watch 4.0
-    Check 'same-format double-click switches without a device release' $s3 $false
+    # 2026-10-26 口径变更：就地复用已在 WASAPI 上禁用（计划 §10.46：切曲后 written 不涨、
+# 时间停住、位深不一致时满幅噪声）⇒ 现在**允许**出现"释放设备中…"，
+# 但要求最终能播起来、帧数在增长。旧判据测的是被禁掉的能力，会与实现对不上。
+Check 'same-format double-click ends up playing (reuse disabled on WASAPI)' $s3 $true
 
     Write-Output ("RESULT: FAIL={0}" -f $fail)
 }
