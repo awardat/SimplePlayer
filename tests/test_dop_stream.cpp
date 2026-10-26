@@ -176,3 +176,58 @@ HRP_TEST(dop_stream_rejects_mono_and_odd_rates) {
     std::error_code ec;
     std::filesystem::remove(mono, ec);
 }
+
+// ★ 尾部残余必须自报（2026-10-26 审核 C9）★
+// 以前 `total_frames_ = data_samples / 16` 直接整除、`read()` 遇到奇数字节也只取 got/2 ——
+// 丢掉的位**一声不响**。用户只会觉得"结尾短了一点"，没有任何线索。
+// 这条判据要求：尾部不足一帧时必须置 ended_short()，并把丢掉的位数报出来。
+HRP_TEST(dop_stream_reports_trailing_residue) {
+    // 造一个尾部只有"半帧"的 DSF：每通道 data_samples 不是 16 的整数倍
+    const unsigned kBlock = 4096;
+    const unsigned kTail = 5;   // 5 字节/通道 ⇒ 40 位，不是 16 的倍数（余 8 位）
+    std::vector<std::uint8_t> data;
+    data.insert(data.end(), kBlock, 0x96);
+    data.insert(data.end(), kBlock, 0x96);
+    for (unsigned i = 0; i < kTail; ++i) { data.push_back(0x96); }
+    for (unsigned i = 0; i < kTail; ++i) { data.push_back(0x96); }
+    std::vector<std::uint8_t> f;
+    f.insert(f.end(), {'D', 'S', 'D', ' '});
+    auto put64 = [&f](std::uint64_t v) { for (int i = 0; i < 8; ++i) { f.push_back(static_cast<std::uint8_t>((v >> (8 * i)) & 0xFF)); } };
+    auto put32 = [&f](std::uint32_t v) { for (int i = 0; i < 4; ++i) { f.push_back(static_cast<std::uint8_t>((v >> (8 * i)) & 0xFF)); } };
+    put64(28);
+    put64(28 + 52 + 12 + data.size());
+    put64(0);
+    f.insert(f.end(), {'f', 'm', 't', ' '});
+    put64(52);
+    put32(1);
+    put32(0);
+    put32(2);
+    put32(2);
+    put32(2822400);
+    put32(1);
+    const std::uint64_t samples = (static_cast<std::uint64_t>(kBlock) + kTail) * 8ull;
+    put64(samples);
+    put32(kBlock);
+    put32(0);
+    f.insert(f.end(), {'d', 'a', 't', 'a'});
+    put64(12 + data.size());
+    f.insert(f.end(), data.begin(), data.end());
+
+    const std::string p = std::string("sp_test_fixtures/hrp_dop_residue.dsf");
+    {
+        std::FILE* w = std::fopen(p.c_str(), "wb");
+        HRP_CHECK(w != nullptr);
+        if (w == nullptr) { return; }
+        std::fwrite(f.data(), 1, f.size(), w);
+        std::fclose(w);
+    }
+    DsfDopStream s;
+    std::string err;
+    HRP_CHECK_EQ(s.open(p, &err), true);
+    // 每通道 (4096+5) 字节 = 4101 位；4101/16 = 256 帧，余 5 位
+    HRP_CHECK_EQ(s.ended_short(), true);
+    HRP_CHECK_EQ(s.dropped_bits() != 0, true);
+
+    std::error_code ec;
+    std::filesystem::remove(p, ec);
+}

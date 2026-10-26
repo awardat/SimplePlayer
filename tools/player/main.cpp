@@ -905,8 +905,14 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
         std::printf("上限       : %u ms（--device-timeout-ms 可调，0 = 不设上限）\n", opt.device_timeout_ms);
         std::printf("处置       : 会话线程留在驱动里无法安全中断（COM 对象不能跨线程释放），"
                     "进程退出时一并结束\n");
-        // 不 join（线程还卡在驱动里）；detach 后直接返回，让进程按失败退出
-        session.detach();
+        // ★ 不能 detach 后正常返回（2026-10-26 审核 C5）★
+        //   会话线程是 `[&]` 捕获：`res`、`fill` 捕获的 `&buf`/`&planar`/`last_step` 都在
+        //   `run_asio` 的栈帧上。detach 之后函数返回，栈帧销毁；若驱动稍后从打开调用
+        //   里返回，线程会继续写这些已销毁的对象 ⇒ use-after-free。
+        //   而 main 在退出前还要 finish() 写报告、跑析构，这段时间足够长。
+        //   处置：与其它"设备超时"路径一致 —— 打印原因后 _Exit（进程一结束端点即释放，
+        //   栈帧不会被任何线程再碰到）。
+        device_timeout_abort("ASIO 打开阶段", opt.device_timeout_ms);
         return 1;
     }
     session.join();
@@ -1503,6 +1509,11 @@ int main(int argc, char** argv) {
         });
         std::printf("空闲帧    : DoP 合法空帧（载荷 0x6969 + 标记接续，不用裸 0）\n");
         std::printf("DoP 布局  : 24 位字 = [标记(最高 8 位) | DSD 16 位]，标记 0x05/0xFA 逐帧交替\n");
+        // ★ 尾部残余自报（2026-10-26 审核 C9）★ 不足一个 DoP 帧的位会被丢弃，必须说出来
+        if (src.ended_short()) {
+            std::printf("★ 注意    : 源尾部有 %llu 位不足一个 DoP 帧 ⇒ 已丢弃（文件末尾不完整）\n",
+                        static_cast<unsigned long long>(src.dop_dropped_bits()));
+        }
     }
     // ★ DoP 载体必须 ≥24 位（2026-10-26 审核 C7）★
     //   DoP 的字是 24 位（标记 8 + 载荷 16）；设备若只给 16 位容器，标记会被压坏 ⇒
@@ -1523,6 +1534,15 @@ int main(int argc, char** argv) {
                 opt.device_id.empty() ? "系统默认渲染端点" : opt.device_id.c_str());
     std::printf("实际格式  : %u Hz / %u ch / %s\n", neg.sample_rate, neg.channels,
                 format_desc(neg.bits, neg.valid_bits).c_str());
+    // ★ 预填自报（2026-10-26 审核 C10）★ 独占模式下 padding 语义存疑：
+    //   若 padding 一直是整个缓冲，prefill 就是空操作。这里把两个数字都打出来，
+    //   现场就能判断"起播前到底填了多少"。
+    std::printf("预填      : padding %u / 缓冲 %zu ⇒ 写入 %llu 帧%s（GetBuffer=0x%lX）\n",
+                out.stats().prefill_padding, out.buffer_frames(),
+                static_cast<unsigned long long>(out.stats().prefill_frames),
+                !out.stats().prefill_called ? "（本路径不调用 prefill）"
+                    : (out.stats().prefill_frames == 0 ? " ★ 空操作（调用了但写了 0 帧）" : ""),
+                out.stats().prefill_hr);
     std::printf("缓冲      : %zu 帧（%.2f ms），设备周期 %.2f ms%s\n", out.buffer_frames(),
                 out.buffer_ms(), out.device_period_ms(),
                 out.diagnostics().empty() ? "" : ("；" + out.diagnostics()).c_str());

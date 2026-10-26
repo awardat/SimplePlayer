@@ -43,6 +43,9 @@ class DsfDopReader {
     [[nodiscard]] unsigned channels() const noexcept { return stream_.channels(); }
     // ★ 载体率（不是 DSD 率）★
     [[nodiscard]] unsigned rate() const noexcept { return stream_.carrier_rate(); }
+    // ★ 尾部残余（2026-10-26 审核 C9）★ 不足一个 DoP 帧的位会被丢弃，必须能自报
+    [[nodiscard]] bool ended_short() const noexcept { return stream_.ended_short(); }
+    [[nodiscard]] std::uint64_t dropped_bits() const noexcept { return stream_.dropped_bits(); }
     // ★ 24 位（DoP 的字宽）★
     [[nodiscard]] unsigned bits() const noexcept { return 24u; }
     [[nodiscard]] std::size_t frame_count() const noexcept {

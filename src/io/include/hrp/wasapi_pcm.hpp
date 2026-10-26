@@ -209,6 +209,13 @@ public:
         std::uint64_t timeouts = 0;        // 等待超时次数（欠载的直接证据）
         std::uint64_t wakes = 0;           // 被设备唤醒次数
         std::uint64_t no_space = 0;        // 唤醒后仍无空间（设备不消费的典型征兆）
+        // ★ 预填自报（2026-10-26 审核 C10）★ 独占模式下 GetCurrentPadding 的语义存疑：
+        //   若它真的返回"整个缓冲"，prefill() 算出的可用空间就是 0，循环立刻 break ⇒
+        //   "起播前填静音"变成空操作，而文档却把它当防欠载措施。这两个数字能一次定性。
+        std::uint64_t prefill_frames = 0;   // prefill 实际写进去的帧数（0 = 什么都没写）
+        unsigned prefill_padding = 0;       // prefill 之前读到的 padding
+        unsigned long prefill_hr = 0;       // prefill 里 GetBuffer 的 HRESULT（0 = 没失败）
+        bool prefill_called = false;        // 区分"没调用"与"调用了但写了 0 帧"
     std::uint64_t cancelled = 0;       // 等待被取消次数（停止时应有）
         std::uint64_t discontinuities = 0; // 共享模式的欠载计数（本仓库只做独占，保留字段供将来）
         // ★ 提交失败必须被看见 ★：`GetBuffer` 失败时数据**没有**送出去。

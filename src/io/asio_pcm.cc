@@ -1023,6 +1023,11 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
         ASIOSampleRate rate_before = 0.0;
         ASIOSampleRate restore_rate = 0.0;   // 0 = 用 rate_before
         bool switched = false;
+            // ★ 只要**改过采样率**就必须恢复（2026-10-26 审核 C6）★
+            //   原来只看 switched（切过 DSD 格式才置真）：若"设率成功、切格式失败"，
+            //   守卫直接 return，驱动就被留在 2.8224 MHz 上，而 IO 格式还是 PCM ——
+            //   系统里其它播放会跟着出问题。
+        bool rate_changed = false;
         bool buffers = false;
         bool started = false;
         bool done = false;
@@ -1033,7 +1038,7 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
             if (started) { (void)asio->stop(); started = false; }
             if (buffers) { (void)asio->disposeBuffers(); buffers = false; }
             g_dsd = nullptr;
-            if (!switched) { return; }
+            if (!switched && !rate_changed) { return; }
             switched = false;
             ASIOIoFormat pcm{};
             pcm.FormatType = kASIOPCMFormat;
@@ -1058,6 +1063,14 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
         }
         ~DsdRestore() { finish(); }
     } guard;
+    // ★ 失败路径也必须**先 finish() 再返回**（2026-10-26 审核 C6 的连带发现）★
+    //   `return r;` 会在局部对象析构**之前**把 r 拷贝出去，所以只在析构里 finish() 的话，
+    //   失败时"采样率有没有恢复"这个结果**传不出去**（实测：注入切格式失败时收尾全是 0/未恢复）。
+    //   成功路径末尾本来就显式调了 finish()，这里补齐失败路径。
+    auto fail_dsd = [&](const std::string& m) {
+        guard.finish();
+        return fail(m);
+    };
     guard.asio = asio;
     guard.out = &r;
     guard.restore_rate = static_cast<ASIOSampleRate>(options.restore_rate);
@@ -1074,12 +1087,13 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
     }
     {
         const ASIOError ce = asio->canSampleRate(dsd_rate);
-        if (ce != ASE_OK) { return fail("驱动不接受 DSD 率 " + std::to_string(dsd_rate)); }
+        if (ce != ASE_OK) { return fail_dsd("驱动不接受 DSD 率 " + std::to_string(dsd_rate)); }
         // ★ 设率失败时的回退（2026-10-21，TOPPING 实测）★
         //   用户另一台机器（TOPPING USB DAC，native 支持到 DSD512）上，**先设率**这一步直接失败；
         //   有些驱动（Thesycon 系的常见行为）只在**切到 DSD 格式之后**才接受 DSD 率。
         //   所以：先按 SDK 顺序试；失败了就"先切格式、再设率"再试一次，两种顺序都记进自报。
         bool rate_ok = (asio->setSampleRate(dsd_rate) == ASE_OK);
+        if (rate_ok) { guard.rate_changed = true; }   // 改过率 ⇒ 收尾必须恢复
         const char* rate_order = "先设率";
         if (!rate_ok) {
             ASIOIoFormat pre{};
@@ -1088,11 +1102,12 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
             if (pfe == ASE_OK || pfe == ASE_SUCCESS) {
                 guard.switched = true;   // 切过 DSD ⇒ 收尾必须切回 PCM
                 rate_ok = (asio->setSampleRate(dsd_rate) == ASE_OK);
+                if (rate_ok) { guard.rate_changed = true; }
                 rate_order = "先切 DSD 格式、再设率";
             }
         }
         if (!rate_ok) {
-            return fail("setSampleRate(" + std::to_string(dsd_rate) +
+            return fail_dsd("setSampleRate(" + std::to_string(dsd_rate) +
                         ") 失败（先设率、先切 DSD 格式两种顺序都试过）—— 驱动不接受这个 DSD 率");
         }
         r.note = std::string("设率顺序：") + rate_order;
@@ -1106,20 +1121,26 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
         // ② 切 DSD 格式（**必须 rate 之后、createBuffers 之前**）
         ASIOIoFormat fmt{};
         fmt.FormatType = kASIODSDFormat;
-        const ASIOError fe = asio->future(kAsioSetIoFormat, &fmt);
-        if (fe != ASE_OK && fe != ASE_SUCCESS) { return fail("驱动拒绝切到 DSD 格式"); }
+        // ★ 判据钩子（2026-10-26 审核 C6）★ `SP_ASIO_FAIL_IOFORMAT=1` 让这一步失败，
+        //   用来验证"设率成功、切格式失败"时采样率**仍然被恢复**（守卫只看 switched 时不会恢复）。
+        ASIOError fe = asio->future(kAsioSetIoFormat, &fmt);
+        if (const char* inj = std::getenv("SP_ASIO_FAIL_IOFORMAT"); inj != nullptr && inj[0] != 0 &&
+            inj[0] != '0') {
+            fe = ASE_NotPresent;
+        }
+        if (fe != ASE_OK && fe != ASE_SUCCESS) { return fail_dsd("驱动拒绝切到 DSD 格式"); }
         guard.switched = true;   // ⇒ 从这里往后，任何返回都必须经过守卫切回 PCM
         // ★ 切换之后再读类型（切换之前读到的是 PCM 的类型）★
         {
             ASIOChannelInfo info{};
             info.channel = 0;
             info.isInput = ASIOFalse;
-            if (asio->getChannelInfo(&info) != ASE_OK) { return fail("ASIOGetChannelInfo 失败"); }
+            if (asio->getChannelInfo(&info) != ASE_OK) { return fail_dsd("ASIOGetChannelInfo 失败"); }
             r.sample_type = static_cast<long>(info.type);
             const SampleTypeInfo ti = describe_sample_type_impl(r.sample_type);
             r.sample_type_name = ti.name;
             if (!ti.is_dsd) {
-                return fail("切到 DSD 后驱动报的不是 DSD 类型：" + std::string(ti.name));
+                return fail_dsd("切到 DSD 后驱动报的不是 DSD 类型：" + std::string(ti.name));
             }
         }
         // ★ 切换之后再确认一次采样率（2026-10-21 实测）★ 驱动有时把率留在 **176,400（= 载体率）**上，
@@ -1136,7 +1157,7 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
             }
             r.actual_rate = static_cast<double>(after);
             if (after != dsd_rate) {
-                return fail("切到 DSD 后驱动把采样率停在 " + std::to_string(static_cast<double>(after)) +
+                return fail_dsd("切到 DSD 后驱动把采样率停在 " + std::to_string(static_cast<double>(after)) +
                             " Hz（请求 " + std::to_string(dsd_rate) +
                             "）—— 码率会不对，明确失败（而不是静默播噪声）");
             }
@@ -1146,15 +1167,15 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
     step("[DSD 3/6] 读通道采样类型");
     step("[DSD 5/6] createBuffers");
     long bmin = 0, bmax = 0, bpref = 0, bgran = 0;
-    if (asio->getBufferSize(&bmin, &bmax, &bpref, &bgran) != ASE_OK) { return fail("getBufferSize 失败"); }
+    if (asio->getBufferSize(&bmin, &bmax, &bpref, &bgran) != ASE_OK) { return fail_dsd("getBufferSize 失败"); }
     r.buffer_frames = bpref;
     // ★ bufferSize 的单位是 **DSD 样本数**（参考实现 reference/asio_play-完整版.cpp:23），
     //   每 8 个样本 = 1 字节 ⇒ 每通道的**字节数** = bpref / 8 ★
     const long buffer_bytes = (bpref > 0) ? (bpref / 8) : 0;
-    if (buffer_bytes == 0) { return fail("驱动给的 bufferSize 为 0"); }
+    if (buffer_bytes == 0) { return fail_dsd("驱动给的 bufferSize 为 0"); }
     long ch_in = 0, ch_out = 0;
-    if (asio->getChannels(&ch_in, &ch_out) != ASE_OK) { return fail("getChannels 失败"); }
-    if (ch_out < options.channels) { return fail("输出通道不足"); }
+    if (asio->getChannels(&ch_in, &ch_out) != ASE_OK) { return fail_dsd("getChannels 失败"); }
+    if (ch_out < options.channels) { return fail_dsd("输出通道不足"); }
 
     static ASIOBufferInfo infos[kMaxCh];
     for (long c = 0; c < options.channels; ++c) {
@@ -1165,7 +1186,7 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
     }
     static ASIOCallbacks cb = dsd_callbacks();
     const ASIOError cb_err = asio->createBuffers(infos, options.channels, bpref, &cb);
-    if (cb_err != ASE_OK) { return fail("createBuffers 失败"); }
+    if (cb_err != ASE_OK) { return fail_dsd("createBuffers 失败"); }
     guard.buffers = true;
 
     // 每通道一个字节环（时长 ring_ms）
@@ -1185,7 +1206,7 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
     guard.st = &st;
 
     step("[DSD 6/6] start");
-    if (asio->start() != ASE_OK) { st.running.store(false); g_dsd = nullptr; return fail("ASIO start 失败"); }
+    if (asio->start() != ASE_OK) { st.running.store(false); g_dsd = nullptr; return fail_dsd("ASIO start 失败"); }
     guard.started = true;
     // ★ D-2 实测起点：驱动自己的样本时钟（stop 之后可能归零，所以现在取）★
     ASIOSamples sp0{};

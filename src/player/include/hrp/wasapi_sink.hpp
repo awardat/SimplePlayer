@@ -92,10 +92,19 @@ class WasapiSink : public Sink {
                 return false;
             }
             // 显式档**不允许降级**：协商结果必须就是我们要求的位深
-            if (ch.config.bits != bits_mode_) {
+            // ★ 显式档要看**归一化后的 (容器, 有效位) 二元组**（2026-10-26 审核 C14）★
+            //   原来只比容器位宽：设备只给"32 容器 + 24 有效"时会被当成"32 位"成功，
+            //   而用户选的是 32 ⇒ **静默把有效位从 32 降到 24**（量化底 ≈ −144 dB），
+            //   与"显式档不降级"的注释和用户选择都矛盾。
+            //   规则：valid_bits == 0 先归一化成 bits，再逐项比。
+            const unsigned want_bits = bits_mode_;
+            const unsigned got_bits = ch.config.bits;
+            const unsigned got_valid = (ch.config.valid_bits == 0) ? ch.config.bits : ch.config.valid_bits;
+            if (got_bits != want_bits || got_valid != want_bits) {
                 if (error != nullptr) {
-                    *error = "设备只接受 " + std::to_string(ch.config.bits) + " 位容器，而选的是 " +
-                             std::to_string(bits_mode_) + " 位 ⇒ 明确失败（不静默降级）";
+                    *error = "设备只接受 " + std::to_string(got_bits) + " 位容器 / " +
+                             std::to_string(got_valid) + " 位有效，而选的是 " +
+                             std::to_string(want_bits) + " 位 ⇒ 明确失败（不静默降有效位）";
                 }
                 return false;
             }

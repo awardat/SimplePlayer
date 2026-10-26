@@ -851,6 +851,7 @@ bool WasapiOutput::open(const OutputConfig& config, std::string* error) {
 }
 
 bool WasapiOutput::prefill(std::string* error) {
+    stats_.prefill_called = true;   // 审核 C10：区分"没调用"和"空操作"
 #ifdef _WIN32
     if (!is_open()) {
         if (error != nullptr) {
@@ -864,17 +865,21 @@ bool WasapiOutput::prefill(std::string* error) {
         if (FAILED(impl_->client->GetCurrentPadding(&padding))) {
             break;
         }
+        if (attempt == 0) { stats_.prefill_padding = padding; }   // 审核 C10：自报
         const UINT32 space = static_cast<UINT32>(buffer_frames_) - padding;
         if (space == 0) {
             break;
         }
         BYTE* data = nullptr;
-        if (FAILED(impl_->render->GetBuffer(space, &data)) || data == nullptr) {
+        const HRESULT hg = impl_->render->GetBuffer(space, &data);
+        if (FAILED(hg) || data == nullptr) {
+            stats_.prefill_hr = static_cast<unsigned long>(hg);   // 审核 C10：失败原因要能看见
             break;
         }
         // ★ 空闲帧走 fill_idle_bytes：PCM 仍是裸 0；DoP 用调用方给的合法 DoP 静音 ★
         //   （原来这里**无条件 memset 0** ⇒ DoP 的预填帧没有标记，DAC 掉出 DoP 锁 ⇒ 噪声）
         (void)fill_idle_bytes(data, static_cast<std::size_t>(space));
+        stats_.prefill_frames += static_cast<std::uint64_t>(space);   // 审核 C10：自报
         impl_->render->ReleaseBuffer(space, 0);
     }
     return true;

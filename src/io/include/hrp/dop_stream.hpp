@@ -61,6 +61,10 @@ class DsfDopStream {
             return false;
         }
         total_frames_ = f.data_samples / static_cast<std::uint64_t>(kDopBitsPerFrame);
+        // ★ 尾部不足一个 DoP 帧的位会被丢弃 —— 必须**自报**（2026-10-26 审核 C9）★
+        //   以前直接整除，丢了也不说：用户只会觉得"结尾短了一点点"，没有任何线索。
+        dropped_bits_ = f.data_samples % static_cast<std::uint64_t>(kDopBitsPerFrame);
+        if (dropped_bits_ != 0) { short_ = true; }
         raw_.assign(static_cast<std::size_t>(f.channels) * kChunkBytes, 0);
         bits_.assign(static_cast<std::size_t>(f.channels) * kChunkBytes, 0);
         words_.assign(static_cast<std::size_t>(f.channels) * kChunkFrames * 3u, 0);
@@ -74,6 +78,10 @@ class DsfDopStream {
     [[nodiscard]] unsigned channels() const noexcept { return reader_.format().channels; }
     // DoP 载体率（= DSD 率 / 16）
     [[nodiscard]] unsigned carrier_rate() const noexcept { return carrier_rate_; }
+    // ★ 尾部残余自报（审核 C9）★
+    [[nodiscard]] std::uint64_t dropped_bits() const noexcept { return dropped_bits_; }
+    [[nodiscard]] bool ended_short() const noexcept { return short_; }
+
     [[nodiscard]] std::uint64_t total_frames() const noexcept { return total_frames_; }
     [[nodiscard]] std::uint64_t frames_read() const noexcept { return frames_read_; }
     [[nodiscard]] bool at_end() const noexcept { return frames_read_ >= total_frames_; }
@@ -93,6 +101,7 @@ class DsfDopStream {
             // ① 读 n*2 字节/通道（末块不满时 DsfReader 会少给 ⇒ 按实际读到的处理）
             const std::size_t got = reader_.read(raw_.data(), n * 2u);
             const std::size_t got_frames = got / 2u;
+            if ((got % 2u) != 0) { short_ = true; }   // 奇数字节：多出的那 1 字节不是完整 DoP 帧
             if (got_frames == 0) { break; }
             // ② 位序反转（DSF 的 LSB-first → DoP 的 MSB-first）
             // ★ 步长必须是**本次实读的字节数 got**，不是固定的 kChunkBytes ★
@@ -167,6 +176,8 @@ class DsfDopStream {
     DsfReader reader_;
     unsigned carrier_rate_ = 0;
     std::uint64_t total_frames_ = 0;
+    std::uint64_t dropped_bits_ = 0;   // 尾部不足一个 DoP 帧的位数（审核 C9）
+    bool short_ = false;               // 尾部有残余（奇数字节或不足一帧）
     std::uint64_t frames_read_ = 0;
     // ★ 整条流的帧相位（2026-10-21）★ 标记必须**连续交替**：预填的空帧、数据、收尾排空
     //   共用这一个计数。原来每次 dop_pack 都从 0 起算 ⇒ 只要某次帧数是奇数就会连着两个 0x05。
