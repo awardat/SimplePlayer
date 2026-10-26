@@ -23,6 +23,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
+#include <cstdarg>   // 切曲决策日志
 
 #include <atomic>
 #include <cmath>
@@ -850,7 +851,32 @@ void worker_dsd_native(Playback* p) {
 //   条件：当前 WASAPI、未在释放中、新曲目格式与已开设备一致（率/通道）。
 //   做法：停 worker → 换 Source → prepare_reuse（**不 open**）→ 重新起 worker。
 //   这样避开 4 秒释放，古典多轨可以连着放。
+// 切曲决策日志（2026-10-26：WASAPI 切曲问题需要"到底走了哪条路"的证据，不能靠猜）
+void log_switch(const wchar_t* fmt, ...) {
+    std::FILE* f = std::fopen("sp-gui-switch.log", "a");
+    if (f == nullptr) { return; }
+    va_list ap;
+    va_start(ap, fmt);
+    wchar_t buf[512] = {};
+    _vsnwprintf_s(buf, sizeof(buf) / sizeof(buf[0]), _TRUNCATE, fmt, ap);
+    va_end(ap);
+    std::fprintf(f, "%s\n", hrp::core::wide_to_utf8(buf).c_str());
+    std::fclose(f);
+}
 bool switch_track_inplace(int index, std::wstring* why) {
+    // ★ 暂时禁用"就地复用"（2026-10-26 用户实测后决定）★
+    //   现象：复用成功后第二首 `时间 0:00`、电平不跳、4 秒后卡顿、个别曲目满幅噪声。
+    //   复用路径（prepare_reuse 在已开设备上换源）在 WASAPI 上从来没稳定过；
+    //   宁可走"释放 + 重开"多花 ~4 秒，也不能**悄悄播错**（噪声比等待更糟）。
+    //   ⚠ 待办：见计划 §10.45 —— 复用要重新验证（判据：切曲后 written/pos 正常增长、
+    //   且与"释放重开"路径的字节一致）。
+    if (why != nullptr) { *why = L"就地复用已禁用（见计划 §10.45）"; }
+    log_switch(L"禁用就地复用 ⇒ 走释放重开");
+    (void)index;
+    return false;
+}
+
+bool switch_track_inplace_legacy(int index, std::wstring* why) {
     if (!g.pb || g.pb->use_asio || g.releasing) { return false; }
     if (index < 0 || index >= static_cast<int>(g.tracks.size())) { return false; }
     const Track& tr = g.tracks[static_cast<std::size_t>(index)];
@@ -868,9 +894,25 @@ bool switch_track_inplace(int index, std::wstring* why) {
     g.pb->stop.store(false);
     g.pb->pause.store(false);
 
+    // ★ 复用只比"声道 + 采样率"是不够的 ★（2026-10-26 用户实测：有的曲子切过去**很大的噪声**）
+    //   设备一旦用某个位深打开，写进去的字节就按那个宽度解释；16 位的样值写进 24 位容器
+    //   = 满幅噪声。所以复用前必须**连位深/有效位一起比**，不同就走释放路径重开设备。
+    {
+        const hrp::io::OutputConfig& neg = g.pb->sink->output().negotiated();
+        const unsigned src_valid = src->bits();   // 源位深（我们按源位深请求容器）
+        // 设备侧的 valid_bits == 0 表示"有效位 = 容器位"，先归一化再比，否则 16 位素材会被误判成"不同"
+        const unsigned eff_valid = (neg.valid_bits == 0) ? neg.bits : neg.valid_bits;
+        if (neg.bits != src_valid || eff_valid != src_valid) {
+            log_switch(L"格式不同（设备 %u 位/%u 有效，源 %u 位）⇒ 释放重开",
+                       neg.bits, eff_valid, src_valid);
+            return false;
+        }
+    }
     if (!g.pb->sink->is_reusable_for(src->channels(), src->rate())) {
+        log_switch(L"声道/采样率不同 ⇒ 释放重开");
         return false;                                   // 格式不同：让调用方走释放路径
     }
+    log_switch(L"复用设备切曲（%u Hz / %u ch / %u 位）", src->rate(), src->channels(), src->bits());
     auto eng = std::make_unique<hrp::player::Engine>(*src, *g.pb->sink);
     if (!eng->prepare_reuse(&err)) {
         *why = L"复用设备失败：" + utf8_to_wide(err);
