@@ -230,6 +230,8 @@ Regions g_regions;
 
 // 前向声明（on_space_key 等交互函数定义在前，界面刷新/列表函数在后）
 void update_info_panels();
+void timer_playing();   // 播放中：40 ms
+void timer_waiting();   // 等待/释放中：250 ms
 void refresh_list();
 std::wstring album_cell_text(const std::wstring& album);
 void add_track(const std::wstring& path);
@@ -453,7 +455,7 @@ void on_space_key(HWND hwnd) {
     std::wstring why;
     if (!start_track(g.sel, &why)) { set_status(L"无法播放：" + why); return; }
     g.transport.set_loaded(true);
-    SetTimer(g.hwnd, 1, 40, nullptr);   // 40 ms：电平表要跟手（峰值悬停由 dt 计算，与刷新率无关）
+    timer_playing();
     refresh_transport_ui();
 }
 
@@ -604,6 +606,13 @@ std::wstring album_cell_text(const std::wstring& album) {
 //   根因：这两个块每 tick（现在 40 ms）都无条件 `SetWindowTextW`。
 //   即使内容一模一样，STATIC 也会**擦掉背景再重画** ⇒ 肉眼看到的就是不规律闪动
 //   （两首曲子的文本长度不同时更明显）。比较后再设置，闪动就没有了。
+// ★ 定时器周期只有两种含义，别在别处写裸数字 ★
+//   · 播放中 40 ms：电平表要跟手、时间要连续；
+//   · 等待/释放中 250 ms：只是刷倒计时文案，快也没用。
+//   2026-10-26 用户实测「切曲后电平表变慢」的根因就是：进了 250 ms 的那个分支之后，
+//   **起播成功时没有人把周期改回 40 ms**（按停止再播放走的是另一条路，所以正常）。
+void timer_playing() { SetTimer(g.hwnd, 1, 40, nullptr); }
+void timer_waiting() { SetTimer(g.hwnd, 1, 250, nullptr); }
 void set_text_if_changed(HWND h, const std::wstring& text) {
     if (h == nullptr) { return; }
     const int cur = GetWindowTextLengthW(h);
@@ -1866,7 +1875,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                std::to_wstring((now_ms - since) / 1000) + L" 秒");
                 }
             }
-            // 释放中：显示倒计时，完成后解锁播放键
+                        // 释放中：显示倒计时，完成后解锁播放键
             if (g.releasing) {
                 if (g.released->load()) {
                     g.releasing = false;
@@ -1887,6 +1896,11 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             return 0;
                         }
                         refresh_transport_ui();
+                        // ★ 起播成功必须把周期改回 40 ms ★（2026-10-26 用户实测：
+                        //   "切到下一曲后电平表刷新变慢" —— 根因就是这里漏了这一步：
+                        //   切曲时为了刷释放倒计时把周期压到 250 ms，起播后没人改回来，
+                        //   于是电平表只剩 4 fps；按停止再播放走的是另一条路，所以正常。）
+                        timer_playing();
                         return 0;                  // 定时器继续（新曲目播放中）
                     }
                     KillTimer(hwnd, 1);
@@ -1918,11 +1932,12 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                               LVIS_SELECTED | LVIS_FOCUSED);
                         update_info_panels();
                         refresh_transport_ui();
+                        timer_playing();          // 就地切换成功 ⇒ 仍是播放中，周期必须是 40 ms
                         return 0;
                     }
                     g.pending_index = next;
                     stop_playback();
-                    SetTimer(hwnd, 1, 250, nullptr);
+                    timer_waiting();
                     set_status(last.empty() ? std::wstring(L"曲终：正在切到下一曲…")
                                             : (L"曲终：" + last + L"｜正在切到下一曲…"));
                     return 0;
@@ -1930,7 +1945,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 // 最后一首播完 ⇒ 停止（不循环）
                 g.pending_index = -1;
                 stop_playback();
-                SetTimer(hwnd, 1, 250, nullptr);
+                timer_waiting();
                 set_status(last.empty() ? std::wstring(L"曲终：已停止")
                                         : (L"曲终：" + last + L"｜已停止"));
                 return 0;
@@ -2070,19 +2085,19 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (g.sel < 0 || g.releasing) { return 0; }
                 std::wstring why;
                 if (g.pb && switch_track_inplace(g.sel, &why)) {
-                    SetTimer(hwnd, 1, 40, nullptr);    // 40 ms：播放中电平表刷新率
+                    timer_playing();
                     refresh_transport_ui();
                 } else if (g.pb) {
                     stop_playback();
                     g.pending_index = g.sel;
                     set_status(L"切曲：释放设备中…");
-                    SetTimer(hwnd, 1, 250, nullptr);
+                    timer_waiting();
                     refresh_transport_ui();
                 } else if (!start_track(g.sel, &why)) {
                     set_status(L"无法播放：" + why);
                 } else {
                     g.transport.set_loaded(true);
-                    SetTimer(hwnd, 1, 40, nullptr);    // 40 ms：播放中电平表刷新率
+                    timer_playing();
                     refresh_transport_ui();
                 }
                 return 0;
@@ -2167,7 +2182,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 const bool was_playing = (g.pb != nullptr);
                 if (was_playing) {
                     stop_playback();
-                    if (g.releasing) { SetTimer(hwnd, 1, 250, nullptr); } else { KillTimer(hwnd, 1); }
+                    if (g.releasing) { timer_waiting(); } else { KillTimer(hwnd, 1); }
                 }
                 g.tracks.clear();
                 g.sel = -1;
@@ -2203,7 +2218,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         return 0;
                     }
                     g.transport.set_loaded(true);
-                    SetTimer(hwnd, 1, 40, nullptr);    // 40 ms：播放中电平表刷新率
+                    timer_playing();
                 } else {
                     g.pb->pause.store(!g.pb->pause.load());
                 }
@@ -2235,7 +2250,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     stop_playback();
                     g.pending_index = idx;
                     set_status(L"切曲：释放设备中…");
-                    SetTimer(hwnd, 1, 250, nullptr);
+                    timer_waiting();
                 } else {
                     g.sel = idx;
                     ListView_SetItemState(g.list, idx, LVIS_SELECTED | LVIS_FOCUSED,
@@ -2247,7 +2262,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         refresh_transport_buttons();   // 只回正按钮：refresh_transport_ui 会把错误文字覆盖成"停止"
                         return 0;
                     }
-                    SetTimer(hwnd, 1, 40, nullptr);    // 40 ms：播放中电平表刷新率
+                    timer_playing();
                 }
                 update_info_panels();
                 refresh_transport_ui();
@@ -2258,7 +2273,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     stop_playback();
                     set_status(L"释放设备中…");
                     if (!g.releasing) { KillTimer(hwnd, 1); }
-                    else { SetTimer(hwnd, 1, 250, nullptr); }   // 倒计时刷新
+                    else { timer_waiting(); }   // 倒计时刷新
                     refresh_transport_ui();
                 }
                 return 0;
@@ -2321,20 +2336,20 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         g.sel = act->iItem;
                         ListView_SetItemState(g.list, act->iItem, LVIS_SELECTED | LVIS_FOCUSED,
                                               LVIS_SELECTED | LVIS_FOCUSED);
-                        SetTimer(g.hwnd, 1, 40, nullptr);   // 40 ms：电平表要跟手（峰值悬停由 dt 计算，与刷新率无关）
+                        timer_playing();
                         refresh_transport_ui();
                     } else if (g.pb) {
                         // 不能就地切（格式变了 / DSD / ASIO）⇒ 释放后由定时器起播
                         stop_playback();
                         g.pending_index = act->iItem;
                         set_status(L"切曲：释放设备中…");
-                        SetTimer(g.hwnd, 1, 250, nullptr);
+                        timer_waiting();
                         refresh_transport_ui();
                     } else if (!start_track(act->iItem, &why)) {
                         set_status(L"无法播放：" + why);
                     } else {
                         g.transport.set_loaded(true);
-                        SetTimer(g.hwnd, 1, 40, nullptr);   // 40 ms：电平表要跟手（峰值悬停由 dt 计算，与刷新率无关）
+                        timer_playing();
                         refresh_transport_ui();
                     }
                     update_info_panels();
