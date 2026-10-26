@@ -133,11 +133,13 @@ SrcTarget choose_src_target(const std::vector<ExclusiveFormat>& supported, unsig
     }
 
     unsigned rate = 0;
+    // ★ max_rate == 0 ⇒ 不设额外上限 ★（2026-10-25 用户口径：能力范围内最高）
+    const bool unlimited = (max_rate == 0);
     if (tier == SrcTier::Auto) {
-        // ① 整数倍优先（用户口径 2026-10-19）：取**最大的** k，使 源率×k ≤ max_rate 且设备可用
+        // ① 整数倍优先（用户口径 2026-10-19）：取**最大的** k，使 源率×k ≤ 上限 且设备可用
         for (unsigned k = 32; k >= 2; k /= 2) {
             const unsigned cand = source_rate * k;
-            if (cand > max_rate) { continue; }
+            if (!unlimited && cand > max_rate) { continue; }
             if (rate_usable(supported, cand)) {
                 rate = cand;
                 r.integer_multiple = true;
@@ -145,19 +147,27 @@ SrcTarget choose_src_target(const std::vector<ExclusiveFormat>& supported, unsig
             }
         }
         if (rate == 0) {
-            // ② 没有整数倍 ⇒ 取设备支持的、≤max_rate 且 **≥ 源率** 的最高率（不静默降采样）
+            // ② 没有整数倍 ⇒ 取设备支持的、上限内且 **≥ 源率** 的最高率（不静默降采样）
             for (const ExclusiveFormat& f : supported) {
-                if (f.channels != 2 || f.rate > max_rate || f.rate < source_rate) { continue; }
+                if (f.channels != 2 || f.rate < source_rate) { continue; }
+                if (!unlimited && f.rate > max_rate) { continue; }
                 if (!rate_usable(supported, f.rate)) { continue; }
                 if (f.rate > rate) { rate = f.rate; }
             }
             if (rate != 0) {
                 r.degraded = true;
                 char buf[256] = {};
-                std::snprintf(buf, sizeof(buf),
-                              "没有可用的整数倍（源率 %u 的 2/4/8/16/32 倍都不在设备支持内）⇒ "
-                              "取 ≤%u 且不低于源率的最高可用率 %u（非整数比会让 phases 变大、系数变多）",
-                              source_rate, max_rate, rate);
+                if (unlimited) {
+                    std::snprintf(buf, sizeof(buf),
+                                  "没有可用的整数倍（源率 %u 的 2/4/8/16/32 倍都不在设备支持内）⇒ "
+                                  "取不低于源率的最高可用率 %u（非整数比会让 phases 变大、系数变多）",
+                                  source_rate, rate);
+                } else {
+                    std::snprintf(buf, sizeof(buf),
+                                  "没有可用的整数倍（源率 %u 的 2/4/8/16/32 倍都不在设备支持内）⇒ "
+                                  "取 ≤%u 且不低于源率的最高可用率 %u（非整数比会让 phases 变大、系数变多）",
+                                  source_rate, max_rate, rate);
+                }
                 r.note = buf;
             }
         }
@@ -228,10 +238,17 @@ SrcTarget choose_src_target(const std::vector<ExclusiveFormat>& supported, unsig
     // auto 且走了整数倍：把"为什么这条更省"说清楚（用户口径：优先整数倍）
     if (tier == SrcTier::Auto && r.integer_multiple && r.ratio_m == 1 && r.ratio_l >= 2) {
         char buf[256] = {};
-        std::snprintf(buf, sizeof(buf),
-                      "auto 选了整数倍 %u×（%u Hz）⇒ phases = L = %u，精确多相、系数最少；"
-                      "若改取上限 %u Hz 会变成非整数比（phases 大得多、系数成倍增加）",
-                      r.ratio_l, r.rate, r.ratio_l, max_rate);
+        if (max_rate == 0) {
+            std::snprintf(buf, sizeof(buf),
+                          "auto 选了整数倍 %u×（%u Hz）⇒ phases = L = %u，精确多相、系数最少；"
+                          "上限不设（以设备能力为准）",
+                          r.ratio_l, r.rate, r.ratio_l);
+        } else {
+            std::snprintf(buf, sizeof(buf),
+                          "auto 选了整数倍 %u×（%u Hz）⇒ phases = L = %u，精确多相、系数最少；"
+                          "若改取上限 %u Hz 会变成非整数比（phases 大得多、系数成倍增加）",
+                          r.ratio_l, r.rate, r.ratio_l, max_rate);
+        }
         r.note = r.note.empty() ? buf : (r.note + "；" + buf);
     }
     return r;

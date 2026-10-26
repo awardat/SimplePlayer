@@ -76,8 +76,9 @@ HRP_TEST(src_auto_prefers_integer_multiple) {
     // ★ 用户口径 ②：auto 如果有可能，优先选整数倍 ★
     // 44.1k 源 + 本机设备（上限内既有 352800 又有 384000）⇒ 必须选 **352800（8×）**：
     // 整数比 ⇒ phases = L = 8、精确多相、系数最少；而 384000 是非整数比 1280/147。
+    // 这里**显式**给 max_rate=384000（旧口径），验证"给了上限就守上限"。
     std::vector<ExclusiveFormat> caps = measured_device();
-    caps.push_back(fmt(768000, 32, 0));   // 超出"32/384"上限 ⇒ 不许选
+    caps.push_back(fmt(768000, 32, 0));   // 超出给定上限 ⇒ 不许选
     const SrcTarget t = hrp::io::choose_src_target(caps, 44100, SrcTier::Auto, 384000);
     HRP_CHECK_EQ(t.ok, true);
     HRP_CHECK_EQ(t.rate, 352800u);                 // ← 不是 384000
@@ -94,6 +95,31 @@ HRP_TEST(src_auto_prefers_integer_multiple) {
     HRP_CHECK_EQ(t48.integer_multiple, true);
     HRP_CHECK_EQ(t48.ratio_l, 8u);
     HRP_CHECK_EQ(t48.ratio_m, 1u);
+}
+
+// ★ 新口径（2026-10-25 用户）：去掉 384k 硬上限 ⇒ 设备能到多高就选多高 ★
+// 这条用例咬的就是那个旧上限：设备同时支持 352.8k / 384k / 705.6k / 768k 时，
+// 44.1k 源必须选 **705600（16×）**（旧代码会停在 352800），48k 源必须选 **768000（16×）**。
+HRP_TEST(src_auto_uses_device_max_beyond_384k) {
+    std::vector<ExclusiveFormat> caps{fmt(44100, 32, 0),  fmt(48000, 32, 0),
+                                      fmt(352800, 32, 0), fmt(384000, 32, 0),
+                                      fmt(705600, 32, 0), fmt(768000, 32, 0)};
+    const SrcTarget t = hrp::io::choose_src_target(caps, 44100, SrcTier::Auto);   // 默认 = 不设上限
+    HRP_CHECK_EQ(t.ok, true);
+    HRP_CHECK_EQ(t.rate, 705600u);
+    HRP_CHECK_EQ(t.integer_multiple, true);
+    HRP_CHECK_EQ(t.ratio_l, 16u);
+    HRP_CHECK_EQ(t.ratio_m, 1u);
+    HRP_CHECK_EQ(t.note.find("上限不设") != std::string::npos, true);
+
+    const SrcTarget t48 = hrp::io::choose_src_target(caps, 48000, SrcTier::Auto);
+    HRP_CHECK_EQ(t48.ok, true);
+    HRP_CHECK_EQ(t48.rate, 768000u);
+    HRP_CHECK_EQ(t48.ratio_l, 16u);
+
+    // 显式上限仍然有效（0 = 不设；其余照旧）
+    const SrcTarget capped = hrp::io::choose_src_target(caps, 44100, SrcTier::Auto, 384000);
+    HRP_CHECK_EQ(capped.rate, 352800u);
 }
 
 HRP_TEST(src_auto_prefers_full_32_valid_bits) {

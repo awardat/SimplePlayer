@@ -85,6 +85,23 @@ struct EndpointCapabilities {
 //     另一个报 16 项，用户看到的就是"两个程序说法不同"。
 [[nodiscard]] EndpointCapabilities probe_endpoint_capabilities(const std::string& device_id);
 
+// ---- 端点音量（**只读**，诊断用；2026-10-25 用户实测 Topping + DSD 无声后加）----
+//
+// 为什么需要它：**我们从不设置音量**，但端点的"硬件音量"仍可能作用于流 ——
+// 实测现象（Topping，WASAPI 独占 + DoP）：系统音量 <100% 时开始播放**没有声音**；
+// 拉到 100% 立刻有声（且是最大声），再拉小也不影响；下一曲又回到没声音。ASIO 正常。
+// 这看起来是**驱动在 DSD/DoP 下对端点音量的处理不同**，但至少要能**量出来**：
+// 报告里写明"端点音量 62.3%（未静音）"，就不用靠猜。
+// ★ 只读：不设置、不修改任何状态 ★
+struct EndpointVolumeInfo {
+    bool ok = false;
+    double scalar = 0.0;   // 0..1（1.0 = 100%）
+    bool muted = false;
+    std::string error;     // ok=false 时的原因
+};
+
+[[nodiscard]] EndpointVolumeInfo query_endpoint_volume(const std::string& device_id);
+
 // ---- DSD 载体可用性（Q-1 的一部分：把"能不能放 DSD"变成可判据的事实）----
 //
 // 判据口径（2026-10-20，写死在这里，避免每个调用方各写一套）：

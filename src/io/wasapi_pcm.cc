@@ -46,6 +46,7 @@
 #include <windows.h>
 
 #include <audioclient.h>
+#include <endpointvolume.h>   // 端点音量（只读诊断）
 #include <mmdeviceapi.h>
 #include <propidl.h>
 #endif
@@ -426,9 +427,63 @@ EndpointCapabilities probe_endpoint_capabilities(const std::string& device_id) {
 #endif
 }
 
+// ★ 端点音量（只读）★ 见头文件里的说明：我们从不设置音量，但要能**量出来**，
+//   否则"驱动是不是把 DSD 静音了"只能靠猜。
+EndpointVolumeInfo query_endpoint_volume(const std::string& device_id) {
+    EndpointVolumeInfo out;
+#ifdef _WIN32
+    ComGuard com;
+    if (!com.usable()) {
+        out.error = "COM 初始化失败：" + hex(com.hr);
+        return out;
+    }
+    IMMDeviceEnumerator* en = nullptr;
+    if (FAILED(::CoCreateInstance(CLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL,
+                                  IID_IMMDeviceEnumerator, reinterpret_cast<void**>(&en))) ||
+        en == nullptr) {
+        out.error = "创建 MMDeviceEnumerator 失败";
+        return out;
+    }
+    std::string err;
+    IMMDevice* dev = find_device(en, device_id, &err);
+    if (dev == nullptr) {
+        out.error = err.empty() ? "找不到该端点" : err;
+        en->Release();
+        return out;
+    }
+    IAudioEndpointVolume* vol = nullptr;
+    if (FAILED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                             reinterpret_cast<void**>(&vol))) ||
+        vol == nullptr) {
+        out.error = "IAudioEndpointVolume 激活失败（该端点没有音量控制）";
+        dev->Release();
+        en->Release();
+        return out;
+    }
+    BOOL mute = FALSE;
+    float scalar = 0.0F;
+    const HRESULT hm = vol->GetMute(&mute);
+    const HRESULT hs = vol->GetMasterVolumeLevelScalar(&scalar);
+    if (SUCCEEDED(hm)) { out.muted = (mute != FALSE); }
+    if (SUCCEEDED(hs)) { out.scalar = static_cast<double>(scalar); }
+    out.ok = SUCCEEDED(hm) || SUCCEEDED(hs);
+    if (!out.ok) { out.error = "读端点音量失败：" + hex(hs); }
+    vol->Release();
+    dev->Release();
+    en->Release();
+    return out;
+#else
+    out.error = "非 Windows 平台：端点音量不可用";
+    return out;
+#endif
+}
 std::vector<ExclusiveFormat> candidate_pcm_formats() {
     std::vector<ExclusiveFormat> v;
-    const unsigned rates[] = {44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000};
+    // ★ 候选率表就是"能力探测"的天花板 ★ 2026-10-25 用户口径：auto 要"能力范围内最高"，
+    //   所以这张表必须覆盖常见的 PCM 上限。以前只到 384k ⇒ 支持 705.6k/768k 的 DAC
+    //   永远不会被枚举出来，auto 也就选不到（不是 choose_src_target 的问题，是这里先截断了）。
+    const unsigned rates[] = {44100,  48000,  88200,  96000,  176400,
+                              192000, 352800, 384000, 705600, 768000};
     const unsigned bits[] = {16, 24, 32};
     for (const unsigned r : rates) {
         for (const unsigned b : bits) {
@@ -755,6 +810,24 @@ bool WasapiOutput::open(const OutputConfig& config, std::string* error) {
         return fail("取 IAudioRenderClient 失败：" + hex(hr));
     }
     impl_->first_submit = true;
+    // ★ 端点音量：只读自报（2026-10-25）★
+    //   我们从不设置音量；但 Topping + WASAPI 独占 + DoP 实测过"系统音量 <100% 就没声音、
+    //   拉到 100% 才有声"的现象 ⇒ 至少要让报告里能看见端点音量，别让人靠猜。
+    {
+        const EndpointVolumeInfo vi = query_endpoint_volume(config.device_id);
+        if (vi.ok) {
+            char buf[256] = {};
+            std::snprintf(buf, sizeof(buf), "端点音量 %.1f%%%s", vi.scalar * 100.0,
+                          vi.muted ? "（**已静音**）" : "");
+            note(diagnostics_, buf);
+            if (vi.muted || vi.scalar < 0.999) {
+                note(diagnostics_, "★ 端点音量不是 100%：某些驱动在 DSD/DoP 下会压住输出（实测 Topping + "
+                                   "WASAPI 独占）。若 DSD 无声，先把系统音量拉到 100% 再试 ★");
+            }
+        } else if (!vi.error.empty()) {
+            note(diagnostics_, ("端点音量读不到：" + vi.error).c_str());
+        }
+    }
     return true;
 #else
     (void)fail;

@@ -190,8 +190,10 @@ void query_one(HKEY root, const wchar_t* root_name, const std::wstring& subkey,
                               &report.granularity);
     (void)asio->getSampleRate(&report.current_rate);
 
-    const double candidates[] = {44100.0, 48000.0, 88200.0, 96000.0, 176400.0, 192000.0,
-                                 352800.0, 384000.0};
+    // ★ 候选率表跟着 auto 的口径走 ★ 2026-10-25：去掉 384k 天花板，覆盖 705.6k / 768k，
+    //   否则 `--list` 里看不到这些率，auto 也就无从选择。
+    const double candidates[] = {44100.0,  48000.0,  88200.0,  96000.0,  176400.0, 192000.0,
+                                 352800.0, 384000.0, 705600.0, 768000.0};
     for (const double rate : candidates) {
         if (asio->canSampleRate(rate) == ASE_OK) {
             report.supported_rates.push_back(rate);

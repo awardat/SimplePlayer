@@ -69,10 +69,14 @@ struct SrcTarget {
 // 在给定的设备独占能力表里挑 SRC 目标格式。
 //   · `supported` 来自 `probe_endpoint_capabilities().exclusive_supported`；
 //   · `source_rate` 是**源**采样率；
-//   · `max_rate` 是 auto 的上限（默认 384000，即"32/384"里的 384）。
+//   · `max_rate` 是 auto 的额外上限：**0 = 不设上限**（默认）。
+//     ★ 2026-10-25 用户口径：去掉原来的 384000 硬上限，改为"设备能力范围内最高" ★
+//     原来的 384k 是我们自己的假设（"32 位 / 384k"），不是设备事实：
+//     实际可达 705.6k / 768k 的 DAC 被这条假设挡在了外面。
+//     现在真正的上限只由 `supported`（设备真的接受的格式）决定。
 [[nodiscard]] SrcTarget choose_src_target(const std::vector<ExclusiveFormat>& supported,
                                          unsigned source_rate, SrcTier tier,
-                                         unsigned max_rate = 384000);
+                                         unsigned max_rate = 0);
 
 // ★ ASIO 路径：**只支持显式档**（2026-10-19 用户口径）★
 //   "之前提到的 ASIO 无法实现 src auto，作为功能保留；ASIO 只用手动，不为这个功能扩大开发。"
