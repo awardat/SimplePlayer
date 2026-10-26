@@ -23,7 +23,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
-#include <cstdarg>   // 切曲决策日志
+
 
 #include <atomic>
 #include <cmath>
@@ -874,18 +874,6 @@ void worker_dsd_native(Playback* p) {
 //   条件：当前 WASAPI、未在释放中、新曲目格式与已开设备一致（率/通道）。
 //   做法：停 worker → 换 Source → prepare_reuse（**不 open**）→ 重新起 worker。
 //   这样避开 4 秒释放，古典多轨可以连着放。
-// 切曲决策日志（2026-10-26：WASAPI 切曲问题需要"到底走了哪条路"的证据，不能靠猜）
-void log_switch(const wchar_t* fmt, ...) {
-    std::FILE* f = std::fopen("sp-gui-switch.log", "a");
-    if (f == nullptr) { return; }
-    va_list ap;
-    va_start(ap, fmt);
-    wchar_t buf[512] = {};
-    _vsnwprintf_s(buf, sizeof(buf) / sizeof(buf[0]), _TRUNCATE, fmt, ap);
-    va_end(ap);
-    std::fprintf(f, "%s\n", hrp::core::wide_to_utf8(buf).c_str());
-    std::fclose(f);
-}
 // ★ "无缝现在到底生效吗"的唯一判据 ★（2026-10-26 用户口径：WASAPI 下禁用）
 //   存的是**用户意愿**（按钮状态），实际生效还要看输出路径：
 //   WASAPI 的无缝依赖"复用设备"，而那条路不可靠（计划 §10.46）⇒ 只有 ASIO 才真无缝。
@@ -901,7 +889,6 @@ bool switch_track_inplace(int index, std::wstring* why) {
     //   ⚠ 待办：见计划 §10.45 —— 复用要重新验证（判据：切曲后 written/pos 正常增长、
     //   且与"释放重开"路径的字节一致）。
     if (why != nullptr) { *why = L"就地复用已禁用（见计划 §10.45）"; }
-    log_switch(L"禁用就地复用 ⇒ 走释放重开");
     (void)index;
     return false;
 }
