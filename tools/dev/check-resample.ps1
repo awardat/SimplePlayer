@@ -1,3 +1,4 @@
+#requires -Version 7
 # check-resample.ps1 -- judgements for the offline resampler (sp-resample)
 #
 # ASCII-only messages on purpose (console code pages must not decide pass/fail).

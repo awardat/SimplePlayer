@@ -1,3 +1,4 @@
+#requires -Version 7
 # M1 check (needs a real audio device; it actually plays and makes sound).
 #
 # WHY THIS SCRIPT IS ASCII-ONLY, AND WHY IT READS A REPORT FILE

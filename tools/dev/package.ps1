@@ -1,3 +1,4 @@
+#requires -Version 7
 # Packaging for a release (repeatable; run from the repo root).
 #
 # WHY THIS SCRIPT EXISTS

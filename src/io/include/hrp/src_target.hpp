@@ -85,7 +85,7 @@ struct SrcTarget {
 //     驱动不接受就在 `start()` 之后**读回**时明确失败（ASIO 没有 WASAPI 那种能力枚举，
 //     所以"能不能升"只能在设置之后才知道 —— 这不是我们扩大开发的理由）。
 //   · `Off`：返回 false（调用方按"不升频"处理）。
-//   · `Auto`：**返回 false** —— ASIO 不支持 auto，**作为保留项**，调用方据此明确失败
+//   · `Auto`：**返回 false** —— 注意这是**本函数**的边界：ASIO 的 auto 由调用方用\n//     "设一次再读回"（`asio::probe_driver_rates`，2026-10-21 已实现）自己算，算完再以显式档传进来。
 //     （绝不静默退化成某个显式档）。
 // 溢出（源率 × 倍数超过 unsigned）同样返回 false。
 [[nodiscard]] bool src_manual_target_rate(unsigned source_rate, SrcTier tier,

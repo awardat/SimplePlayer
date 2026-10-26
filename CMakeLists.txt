@@ -8,7 +8,8 @@
 # 命名空间仍沿用 `hrp::dsp` / `hrp::io` / `hrp::core`，方便两边对照。
 #
 # 刻意不做的事：不引入 Google Highway（旧仓库证明可以关掉；见 SP_USE_HIGHWAY 注释）、
-# 不引入 DSD/DoP/SDM/EQ/电平表，也不做"滤波器菜单/多种滤波器口味"
+# 依赖边界（2026-10-26 更新）：DSD/DoP **已实现**、电平表**已实现**（只读）；
+# 仍然不引入：SDM 调制、EQ、耳机曲线、滤波器菜单 —— 见 AGENTS.md §1 的"已明确丢弃"清单。
 # （原 M3 已取消：HQPlayer 系数不可观察 ⇒ 复刻不可验收；理由见 README §2）。
 
 cmake_minimum_required(VERSION 3.20)
@@ -212,6 +213,15 @@ target_compile_definitions(sp-tests PRIVATE SP_FIXTURE_DIR="${CMAKE_SOURCE_DIR}/
 # 就会失败 —— 那正是应该有人解释一下的时刻。
 #
 # 加/删用例后请同步这个数字（一次有意的改动，而不是无声的漂移）。
+# ★ 版本号只有一个来源（2026-10-26 审核 C12）★
+#   以前 `--version` 与横幅里写死 "v0.4"，包已经是 v0.8 —— 二进制自报的版本
+#   无法用来确认身份。现在统一从构建系统注入：
+#   包名带时间戳（v0.8-20261026-1652），二进制只报 vX.Y（用户口径：两段版本号）。
+set(SP_VERSION_MAJOR 0)
+set(SP_VERSION_MINOR 8)
+target_compile_definitions(simpleplayer PRIVATE
+    "SP_VERSION_STR=\"v${SP_VERSION_MAJOR}.${SP_VERSION_MINOR}\"")
+
 set(SP_TEST_CASE_COUNT 231)
 add_test(NAME sp-tests COMMAND sp-tests)
 set_tests_properties(sp-tests PROPERTIES

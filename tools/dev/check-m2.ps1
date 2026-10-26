@@ -1,3 +1,4 @@
+#requires -Version 7
 # M2 check (needs a real audio device, and an ASIO driver for the second half).
 #
 # ASCII-only on purpose: see the header of check-m1.ps1 for the measured reason

@@ -1,3 +1,4 @@
+#requires -Version 7
 # check-dsd.ps1 -- M4 的自动判据（**不需要声卡**）
 #
 # 判据链（全部走 CLI，不碰设备）：

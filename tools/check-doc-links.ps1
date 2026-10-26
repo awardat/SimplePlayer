@@ -1,3 +1,4 @@
+#requires -Version 7
 # 文档链接检查器
 #
 # 为什么要有它：本项目把结论都沉淀在 markdown 里（docs/ 与根目录），而 markdown 链接不会因为

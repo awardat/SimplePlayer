@@ -1038,6 +1038,13 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
 
 }  // namespace
 
+// ★ 版本号来自构建系统（2026-10-26 审核 C12）★ 唯一来源是 CMakeLists 的 SP_VERSION_MAJOR/MINOR；
+//   以前这里写死 "v0.4"，与发布包（v0.8-…）对不上，二进制自报的版本没法用来确认身份。
+#ifndef SP_VERSION_STR
+#define SP_VERSION_STR "v0.0"   // 只用 cmake 构建；直接编译单文件时才落到这里
+#endif
+constexpr const char* kVersionStr = SP_VERSION_STR;
+
 int main(int argc, char** argv) {
     // ★ stdout 关缓冲 ★：管道/重定向下默认是块缓冲，进程被中断会把输出整段丢掉
     // （实测教训：一次 163 秒的 ASIO 播放被中断后，控制台上只剩一行"=== 播放（ASIO）==="）。
@@ -1081,7 +1088,7 @@ int main(int argc, char** argv) {
             return 0;
         } else if (a == "--version" || a == "-V") {
             // ★ 二进制自证身份（2026-10-21 加）★ 目的：一眼分清"这是不是支持 .dsf 的那一版"。
-            std::printf("SimplePlayer v0.4\n");
+            std::printf("SimplePlayer %s\n", kVersionStr);
             std::printf("  支持格式    : WAV（RIFF）、FLAC（fLaC）、DSF（DSD ）\n");
             std::printf("  DSD 路径    : 默认 native（ASIO）；DoP 需 --dop（DoP over ASIO 用 --dop --asio）\n");
             std::printf("  构建        : %s %s\n", __DATE__, __TIME__);
@@ -1203,7 +1210,7 @@ int main(int argc, char** argv) {
     // ★ 横幅要能自证身份（2026-10-21 修）★ 原来这里写死 "M2"，于是**M4 之后的二进制**
     //   和旧二进制在输出上分不出来 —— 用户把旧 exe 拷到另一台机器，看到的还是"M2"。
     //   现在写出：支持哪些格式 + 构建日期。进一步确认用 `--version`。
-    std::printf("=== SimplePlayer v0.4（WAV/FLAC/DSF；DSD 默认 native）===\n");
+    std::printf("=== SimplePlayer %s（WAV/FLAC/DSF；DSD 默认 native）===\n", kVersionStr);
     std::printf("构建      : %s %s\n", __DATE__, __TIME__);
     std::printf("源文件    : %s\n", opt.path.c_str());
     std::fflush(stdout);

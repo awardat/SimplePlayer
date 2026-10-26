@@ -1,3 +1,4 @@
+#requires -Version 7
 # make-tones.ps1 -- generate the manual single-frequency observation set
 #
 # Purpose: build WAV files for PLAYING and OBSERVING ON AN OSCILLOSCOPE

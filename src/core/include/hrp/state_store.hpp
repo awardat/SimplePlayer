@@ -31,7 +31,7 @@ struct UiState {
     std::string device_id;
     double gain_db = 0.0;
     int src_tier = 0;
-    int bits_mode = 0;      // 0=auto(32→24→16)；16/24/32=指定
+    int bits_mode = 0;      // ★ 2026-10-23 起 0 = **旁通**（按源位深）；1 = auto(32→24→16)；16/24/32 = 指定
     int gapless = 0;        // 1 = 无缝播放（预读下一曲、流不中断）；默认关
     int last_index = -1;              // -1 = 没有
     std::string last_path;

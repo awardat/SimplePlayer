@@ -1,3 +1,4 @@
+#requires -Version 7
 # 量控件几何（开发期工具）：GetWindowRect / GetComboBoxInfo 都是**结构化查询**，
 # 跨进程安全、不发会阻塞的编辑类消息。用来在改界面前后对比"下拉框到底多高"。
 param([string]$Gui = 'build\bin\sp-gui.exe')
