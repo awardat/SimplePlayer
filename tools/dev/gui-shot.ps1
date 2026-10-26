@@ -7,6 +7,7 @@ param(
     [string]$Out = 'build\gui-shot\shot.png',
     [string]$Play = '',      # 给一个媒体路径：写进 cfg 并双击第一行，截"播放中"的样子
     [string]$Click = '',     # 点一个按钮（按文字包含匹配）后再截图，例如 -Click 清空
+    [int]$WaitMs = 1200,     # 点完按钮后再等多久才截图（默认 1200 ms）
     [string]$Open = '',      # 用**命令行参数**打开一个媒体文件（不写 cfg，避免上一次实例退出时把 cfg 覆盖掉）
     # print  = PrintWindow(hdc, 0)：让窗口自己画到内存 DC（子控件不一定响应 WM_PRINTCLIENT）
     # full   = PrintWindow(hdc, 2)：PW_RENDERFULLCONTENT，DWM 合成后的真实外观
@@ -94,7 +95,7 @@ try {
         if ($target -eq [IntPtr]::Zero) { throw "no button containing '$Click'" }
         Write-Output ("click   : '" + [Shot]::T($target) + "'")
         $null = [Shot]::PostMessageW($target, 0x00F5, [IntPtr]0, [IntPtr]0)   # BM_CLICK
-        Start-Sleep -Milliseconds 1200
+        Start-Sleep -Milliseconds $WaitMs
     }
 
     $r = New-Object Shot+RECT

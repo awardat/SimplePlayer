@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 
 #include <hrp/channel_buffer.hpp>
@@ -115,20 +116,63 @@ class Reader {
 class Source {
   public:
     [[nodiscard]] bool open(const std::string& path, std::string* error) {
-        return reader_.open(path, error);
+        auto r = std::make_unique<Reader>();
+        const bool ok = r->open(path, error);
+        if (!ok) { return false; }
+        reader_ = std::move(r);
+        path_ = path;
+        return true;
     }
-    [[nodiscard]] const std::string& kind() const noexcept { return reader_.kind(); }
-    [[nodiscard]] unsigned channels() const noexcept { return reader_.channels(); }
-    [[nodiscard]] unsigned rate() const noexcept { return reader_.rate(); }
-    [[nodiscard]] unsigned bits() const noexcept { return reader_.bits(); }
-    [[nodiscard]] std::size_t frame_count() const noexcept { return reader_.frame_count(); }
-    [[nodiscard]] bool frame_count_known() const noexcept { return reader_.frame_count_known(); }
-    [[nodiscard]] bool is_dsd() const noexcept { return reader_.is_dsd(); }
+    [[nodiscard]] const std::string& path() const noexcept { return path_; }
+
+    // ---- 无缝播放（2026-10-26 用户口径）----
+    // 把"下一曲"挂到当前源上：当前曲读到尽头时，`top_up()` **在同一次调用里**接上它，
+    // `take()` 于是跨曲边界连续交样 —— 音频线程看到的始终是**一个连续的源**，
+    // 不需要 stop/start，也不需要重开设备。
+    //
+    // 为什么必须在库层做：界面上"切下一曲"是显示逻辑，可以晚一个块；但音频一旦断，
+    // 就是听得见的缝。缝只能消在"取数"这一层。
+    //
+    // 约束（硬性）：**采样率 / 声道 / 位深 / 是否 DSD 必须完全一致**。
+    // 独占模式的格式是锁死的，格式一变就必须重开设备 ⇒ 那种情况调用方要**明确说出来**，
+    // 库层不偷偷降级、也不假装无缝。
+    [[nodiscard]] bool attach_next(std::unique_ptr<Source> next, std::string* error) {
+        if (next == nullptr) {
+            if (error != nullptr) { *error = "下一曲为空"; }
+            return false;
+        }
+        if (next->channels() != channels() || next->rate() != rate() ||
+            next->bits() != bits() || next->is_dsd() != is_dsd()) {
+            if (error != nullptr) {
+                *error = "格式不一致（当前 " + std::to_string(rate()) + "Hz/" +
+                         std::to_string(channels()) + "ch/" + std::to_string(bits()) + "位" +
+                         (is_dsd() ? "/DSD" : "") + "，下一曲 " + std::to_string(next->rate()) +
+                         "Hz/" + std::to_string(next->channels()) + "ch/" +
+                         std::to_string(next->bits()) + "位" + (next->is_dsd() ? "/DSD" : "") +
+                         "）⇒ 不能无缝，必须重开设备";
+            }
+            return false;
+        }
+        next->set_block_frames(block_frames_);
+        next->prefetch();
+        next_ = std::move(next);
+        return true;
+    }
+    [[nodiscard]] bool has_next() const noexcept { return next_ != nullptr; }
+    // 越过曲边界的次数：界面据此把"当前曲"切到下一首（audio 已经过去了，显示可以晚一点）
+    [[nodiscard]] unsigned boundary_switches() const noexcept { return boundary_switches_; }
+    [[nodiscard]] const std::string& kind() const noexcept { return reader_->kind(); }
+    [[nodiscard]] unsigned channels() const noexcept { return reader_->channels(); }
+    [[nodiscard]] unsigned rate() const noexcept { return reader_->rate(); }
+    [[nodiscard]] unsigned bits() const noexcept { return reader_->bits(); }
+    [[nodiscard]] std::size_t frame_count() const noexcept { return reader_->frame_count(); }
+    [[nodiscard]] bool frame_count_known() const noexcept { return reader_->frame_count_known(); }
+    [[nodiscard]] bool is_dsd() const noexcept { return reader_->is_dsd(); }
 
     // 分配预读块（帧数须不小于实时路径单次取用的量）
     void set_block_frames(std::size_t n) {
         block_frames_ = (n == 0) ? 1 : n;
-        front_ = hrp::dsp::ChannelBuffer(reader_.channels(), block_frames_);
+        front_ = hrp::dsp::ChannelBuffer(reader_->channels(), block_frames_);
         front_frames_ = 0;
         front_pos_ = 0;
         eof_ = false;
@@ -137,11 +181,14 @@ class Source {
     // I/O：装好第一块（播放开始前调用）
     void prefetch() {
         if (front_pos_ < front_frames_ || eof_) { return; }
-        const std::size_t got = reader_.read_frames(front_, block_frames_);
+        const std::size_t got = reader_->read_frames(front_, block_frames_);
         if (got == 0) {
             eof_ = true;
             front_frames_ = 0;
             front_pos_ = 0;
+            // ★ 无缝的关键一步 ★：当前曲读到尽头 ⇒ **在同一次 top_up 里**接上下一曲。
+            //   如果等到下一次 take() 再切，中间会漏掉一个块（听起来就是一跳）。
+            adopt_next_if_any();
             return;
         }
         front_frames_ = got;
@@ -152,30 +199,64 @@ class Source {
     void top_up() { prefetch(); }
 
     // 只拷贝：返回实际交出的帧数（0 = 当前块已空或已到末尾）
+    // ★ 跨曲连续：当前块用完后**不返回 0**，而是接着从已接上的下一曲取（同一次调用内拼满）★
+    //   仍然**不做 I/O**：块用完但还没到末尾时，返回已拿到的帧数，由调用方 top_up() 取下一块。
     std::size_t take(hrp::dsp::ChannelBuffer& out, std::size_t frames) {
-        if (front_pos_ >= front_frames_ || frames == 0) { return 0; }
-        const std::size_t avail = front_frames_ - front_pos_;
-        const std::size_t n = std::min(frames, avail);
-        for (unsigned ch = 0; ch < reader_.channels(); ++ch) {
-            std::memcpy(out.channel(ch), front_.channel(ch) + front_pos_, n * sizeof(double));
+        std::size_t done = 0;
+        while (done < frames) {
+            if (front_pos_ < front_frames_) {
+                const std::size_t avail = front_frames_ - front_pos_;
+                const std::size_t n = std::min(frames - done, avail);
+                for (unsigned ch = 0; ch < reader_->channels(); ++ch) {
+                    std::memcpy(out.channel(ch) + done, front_.channel(ch) + front_pos_,
+                                n * sizeof(double));
+                }
+                front_pos_ += n;
+                produced_ += n;
+                done += n;
+                continue;
+            }
+            if (eof_) {
+                // 走到这里说明 adopt 已经在 prefetch 里做过了（或者下一曲也是空的）
+                if (next_ != nullptr) { adopt_next_if_any(); continue; }
+                break;
+            }
+            break;   // 当前块空但要等 top_up()（实时路径不做 I/O）
         }
-        front_pos_ += n;
-        produced_ += n;
-        return n;
+        return done;
     }
 
-    [[nodiscard]] bool at_end() const noexcept { return eof_ && front_pos_ >= front_frames_; }
+    [[nodiscard]] bool at_end() const noexcept {
+        return eof_ && front_pos_ >= front_frames_;
+    }
     [[nodiscard]] std::uint64_t produced() const noexcept { return produced_; }
     [[nodiscard]] std::size_t starvation() const noexcept { return starvation_; }
     void note_starvation() noexcept { ++starvation_; }
 
     // ★ DoP 空帧 ★ 直通给 reader_；非 DSF 返回 0
     std::size_t idle_frames(hrp::dsp::ChannelBuffer& out, std::size_t frames) {
-        return reader_.idle_frames(out, frames);
+        return reader_->idle_frames(out, frames);
     }
 
   private:
-    Reader reader_;
+    // 把 next_ 的整个状态搬进来（当前曲 = 下一曲），并清空 next_
+    void adopt_next_if_any() {
+        if (next_ == nullptr) { return; }
+        Source* n = next_.get();
+        reader_ = std::move(n->reader_);
+        front_ = std::move(n->front_);
+        block_frames_ = n->block_frames_;
+        front_frames_ = n->front_frames_;
+        front_pos_ = n->front_pos_;
+        eof_ = n->eof_;
+        path_ = n->path_;
+        next_.reset();
+        ++boundary_switches_;
+        // 新曲的块如果还没装（空文件/已读完），这里补一次（仍在 I/O 上下文里）
+        if (front_pos_ >= front_frames_ && !eof_) { prefetch(); }
+    }
+
+    std::unique_ptr<Reader> reader_;   // unique_ptr：无缝播放时整块搬走（Reader 持有 FILE*，不可拷贝）
     hrp::dsp::ChannelBuffer front_;
     std::size_t block_frames_ = 0;
     std::size_t front_frames_ = 0;
@@ -183,6 +264,9 @@ class Source {
     bool eof_ = false;
     std::uint64_t produced_ = 0;
     std::size_t starvation_ = 0;
+    std::string path_;
+    std::unique_ptr<Source> next_;        // 已预读的下一曲（格式必须一致）
+    unsigned boundary_switches_ = 0;
 };
 
 }  // namespace hrp::player
