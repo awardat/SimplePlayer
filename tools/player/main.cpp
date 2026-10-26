@@ -756,8 +756,13 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
         std::vector<std::uint8_t> raw(static_cast<std::size_t>(ch) * 65536, 0);
         dopts.pull = [&](std::uint8_t* const* dst, std::size_t frames) -> std::size_t {
             const std::size_t got = dsf.read(raw.data(), frames);   // 每通道 frames 字节（已去交错）
+            // ★ 步长必须是**本次实读**的 got，不是请求的 frames ★（2026-10-26 审核 C1）
+            //   `DsfReader::read` 的布局是 `[ch0: got 字节][ch1: got 字节]…`（它按 own 的 want 写，
+            //   而不是按调用方的请求写）。用 frames 当步长时，只要尾部 got < frames，
+            //   通道 1 就会读到 raw 里**上一块残留**的位置 ⇒ 每首 DSD 曲尾右声道错一段。
+            //   同一仓库里 dop_stream.hpp 早就这么写了并留了注释，这里是漏改的两个点之一。
+            hrp::io::dsf_scatter_channels(dst, raw.data(), got, ch);   // 步长 = got（见 dsf_reader.hpp 契约）
             for (unsigned c = 0; c < ch; ++c) {
-                std::memcpy(dst[c], raw.data() + static_cast<std::size_t>(c) * frames, got);
                 hrp::io::dsf_reverse_bits(dst[c], got);              // LSB-first → MSB-first（类型 33）
                 if (dsd_dump != nullptr && c == 0) {   // 只转通道 0（与参考实现一致，便于逐字节比对）
                     std::fwrite(dst[c], 1, got, dsd_dump);

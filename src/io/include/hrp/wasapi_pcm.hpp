@@ -215,6 +215,8 @@ public:
         // 以前它是静默 `return`（不记任何东西），于是"送到设备的字节"会悄悄少一截 ——
         // 实测症状：转储比源少 3528 帧、且在块边界处内容错位（一次 508 帧的部分提交整块丢失）。
         std::uint64_t submit_failures = 0;
+        // ★ 失败原因（人可读）★ 2026-10-26 审核 C3：量化白名单拒绝时，光有计数看不出为什么
+        std::string submit_error;
         unsigned long last_submit_hr = 0;  // 最近一次失败的错误码（HRESULT）
         double render_seconds = 0.0;       // 渲染循环的墙钟耗时（不含收尾排空与 Stop）
         // ★ 内容转储的自报 ★（SP_DUMP_PCM）

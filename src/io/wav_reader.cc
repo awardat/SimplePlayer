@@ -174,12 +174,21 @@ bool WavReader::parse_header(std::string* error) {
     if (bps == 0) {
         return fail("位宽非法");
     }
-    if (!format_.is_float && format_.bits_per_sample != 8 && format_.bits_per_sample != 16 &&
-        format_.bits_per_sample != 24 && format_.bits_per_sample != 32) {
-        return fail("不支持的整数位宽：" + std::to_string(format_.bits_per_sample));
+    // ★ 只接受 16/24/32 位整数 PCM（用户口径 2026-10-26，审核 C3）★
+    //   为什么在**这里**就拒：再往里走就是量化器，而量化器只认 16/24/32；
+    //   让它"勉强通过"的后果是 8 位写 4 字节（堆越界）或 float 被静默整数化成 int32
+    //   —— 后者直接违反不变量 2「要么等于源格式，要么明确失败」。
+    //   拒绝要说明"是什么、支持什么"，不能只说"不支持"。
+    if (format_.is_float) {
+        return fail("不支持 float WAV（" + std::to_string(format_.bits_per_sample) +
+                    " 位浮点）：本播放器只送整数 PCM（16/24/32 位），"
+                    "不做浮点→整数转换（否则就不是『逐位送进设备』了）。"
+                    "请用整数格式导出，或换 flac。");
     }
-    if (format_.is_float && format_.bits_per_sample != 32 && format_.bits_per_sample != 64) {
-        return fail("不支持的浮点位宽：" + std::to_string(format_.bits_per_sample));
+    if (format_.bits_per_sample != 16 && format_.bits_per_sample != 24 &&
+        format_.bits_per_sample != 32) {
+        return fail("不支持的整数位宽：" + std::to_string(format_.bits_per_sample) +
+                    "（只接受 16/24/32 位整数 PCM；8 位与 64 位明确拒绝，不做升降位转换）");
     }
     if (block_align == 0) {
         block_align = static_cast<std::uint16_t>(bps * format_.channels);

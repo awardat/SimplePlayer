@@ -186,8 +186,19 @@ void describe(const WAVEFORMATEX* f, unsigned& channels, unsigned& rate, unsigne
 
 // double（平面）→ 交错设备缓冲。量化规则在 <hrp/pcm_format.hpp>（有单测钉住"有效位左对齐"）。
 // 本函数**没有增益参数**：本项目默认路径零处理（不变量 1）。
-void write_interleaved(const hrp::dsp::ChannelBuffer& buf, std::size_t frames, unsigned channels,
-                       unsigned bits, bool is_float, unsigned valid_bits, std::uint8_t* dst) {
+// ★ 入口白名单（2026-10-26 审核 C3）★
+//   为什么要这道守卫：`bps = bits/8` 与各分支实际写入的字节数必须一致。
+//   原来只有 float/16/24/24有效 四个分支，其余**一律写 4 字节**：
+//   `bits == 8` 时 bps 只有 1 ⇒ 每个样本覆盖后面 3 个样本的位置，**堆越界**；
+//   `bits == 64` 时 bps = 8 但只写 4 ⇒ 后 4 字节保留旧内容。
+//   现在的口径（用户 2026-10-26）：PCM 只接受 16/24/32 容器；其余**明确失败**，绝不静默转换。
+
+[[nodiscard]] bool write_interleaved(const hrp::dsp::ChannelBuffer& buf, std::size_t frames,
+                                     unsigned channels, unsigned bits, bool is_float,
+                                     unsigned valid_bits, std::uint8_t* dst) {
+    if (!hrp::io::interleave_format_supported(bits, is_float, valid_bits)) {
+        return false;   // 调用方必须把它变成"明确失败"，不许把半截字节交给设备
+    }
     const std::size_t bps = bits / 8u;
     for (std::size_t i = 0; i < frames; ++i) {
         for (unsigned ch = 0; ch < channels; ++ch) {
@@ -219,6 +230,7 @@ void write_interleaved(const hrp::dsp::ChannelBuffer& buf, std::size_t frames, u
             }
         }
     }
+    return true;
 }
 
 #endif  // _WIN32
@@ -1012,7 +1024,7 @@ std::size_t WasapiOutput::fill_idle_bytes(std::uint8_t* data, std::size_t frames
     hrp::dsp::ChannelBuffer buf(ch, frames);
     const std::size_t got = idle_(buf, frames);
     const std::size_t n = (got < frames) ? got : frames;
-    write_interleaved(buf, n, ch, bits, is_float, valid, data);
+    if (!write_interleaved(buf, n, ch, bits, is_float, valid, data)) { return false; }
     if (n < frames) {
         std::memset(data + n * stride, 0, (frames - n) * stride);
     }
@@ -1073,8 +1085,16 @@ bool WasapiOutput::submit(const hrp::dsp::ChannelBuffer& buf, std::size_t frames
         stats_.last_submit_hr = static_cast<unsigned long>(hr);
         return false;
     }
-    write_interleaved(buf, want, negotiated_.channels, negotiated_.bits, negotiated_.is_float,
-                      negotiated_.valid_bits, data);
+    if (!write_interleaved(buf, want, negotiated_.channels, negotiated_.bits,
+                           negotiated_.is_float, negotiated_.valid_bits, data)) {
+        // 走到这里说明协商出了一个我们**不支持量化**的格式 ⇒ 明确失败，不把半截字节交给设备
+        ++stats_.submit_failures;
+        stats_.submit_error = "协商结果 " + std::to_string(negotiated_.bits) + " 位" +
+                              (negotiated_.is_float ? " float" : "") + "（有效位 " +
+                              std::to_string(negotiated_.valid_bits) +
+                              "）不在支持的白名单内（只接受 16/24/32 整数容器）";
+        return false;
+    }
 
     // ★ 内容转储（SP_DUMP_PCM）★ 把**真正送给设备的字节**存下来。
     // 为什么需要：流层指标（时长/欠载/无削波）全绿也可能**内容是错的**。

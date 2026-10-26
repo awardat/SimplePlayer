@@ -146,6 +146,78 @@ HRP_TEST(dsf_reader_reports_and_skips_trailing_bytes) {
     std::filesystem::remove(p, ec);
 }
 
+// ★ 尾块不满时**每个通道**都要对（2026-10-26 审核 C1 的守卫）★
+// 被修的缺陷：两个播放器都把"请求的 frames"当通道步长，而 `DsfReader::read` 的布局是按
+// **实读的 got**。尾部 got < frames 时，通道 1 读到上一块残留 ⇒ 每首 DSD 曲尾右声道错一段。
+//
+// 这条用例之所以能咬住它：夹具的**尾部每通道图样不同**（ch0 递增 0xA0+i、ch1 递增 0x50+i）。
+// 只用一个 0x00 尾巴是抓不到的 —— 任何步长偏移在"全零"上都看起来一样（我第一版就犯了这个错）。
+std::string build_dsf_tail2(unsigned block, unsigned tail_per_ch) {
+    std::vector<std::uint8_t> data;
+    // 1 个整块：ch0 = 0xA5、ch1 = 0x5A
+    data.insert(data.end(), block, static_cast<std::uint8_t>(0xA5));
+    data.insert(data.end(), block, static_cast<std::uint8_t>(0x5A));
+    // 尾部：每通道**不同**图样（这是能分辨步长的关键）
+    for (unsigned i = 0; i < tail_per_ch; ++i) {
+        data.push_back(static_cast<std::uint8_t>(0xA0u + (i & 0x0Fu)));
+    }
+    for (unsigned i = 0; i < tail_per_ch; ++i) {
+        data.push_back(static_cast<std::uint8_t>(0x50u + (i & 0x0Fu)));
+    }
+    std::vector<std::uint8_t> f;
+    f.insert(f.end(), {'D', 'S', 'D', ' '});
+    put_u64(f, 28);
+    put_u64(f, 28 + 52 + 12 + data.size());
+    put_u64(f, 0);
+    f.insert(f.end(), {'f', 'm', 't', ' '});
+    put_u64(f, 52);
+    put_u32(f, 1);
+    put_u32(f, 0);
+    put_u32(f, 2);
+    put_u32(f, 2);
+    put_u32(f, 2822400);
+    put_u32(f, 1);
+    put_u64(f, (static_cast<std::uint64_t>(block) + tail_per_ch) * 8ull);
+    put_u32(f, block);
+    put_u32(f, 0);
+    f.insert(f.end(), {'d', 'a', 't', 'a'});
+    put_u64(f, 12 + data.size());
+    f.insert(f.end(), data.begin(), data.end());
+    return write_fixture("hrp_dsf_tail2.dsf", std::string(f.begin(), f.end()));
+}
+
+HRP_TEST(dsf_reader_tail_chunk_is_correct_per_channel) {
+    const unsigned kBlock = 4096;
+    const unsigned kTail = 96;
+    const std::string p = build_dsf_tail2(kBlock, kTail);
+    DsfReader r;
+    std::string err;
+    HRP_CHECK_EQ(r.open(p, &err), true);
+
+    std::vector<std::uint8_t> raw(2 * kBlock, 0xEE);   // 0xEE 哨兵：读错位置就会露出来
+    HRP_CHECK_EQ(r.read(raw.data(), kBlock), static_cast<std::size_t>(kBlock));   // 整块
+    const std::size_t got = r.read(raw.data(), kBlock);                          // 末块（不满）
+    HRP_CHECK_EQ(got, static_cast<std::size_t>(kTail));
+
+    // 摊通道：必须走库函数（规则可执行，不靠注释）
+    std::vector<std::uint8_t> ch0(kBlock, 0xEE), ch1(kBlock, 0xEE);
+    std::uint8_t* dst[2] = {ch0.data(), ch1.data()};
+    hrp::io::dsf_scatter_channels(dst, raw.data(), got, 2);
+
+    // ① 两通道都必须是**自己的**尾部图样（不是 0xEE、不是对方的图样）
+    for (std::size_t i = 0; i < got; ++i) {
+        HRP_CHECK_EQ(ch0[i], static_cast<std::uint8_t>(0xA0u + (i & 0x0Fu)));
+        HRP_CHECK_EQ(ch1[i], static_cast<std::uint8_t>(0x50u + (i & 0x0Fu)));
+    }
+    // ② 只写 got 字节，不许越写
+    for (std::size_t i = got; i < kBlock; ++i) {
+        HRP_CHECK_EQ(ch0[i], 0xEE);
+        HRP_CHECK_EQ(ch1[i], 0xEE);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(p, ec);
+}
 HRP_TEST(dsf_reader_accepts_multiple_blocks) {
     // 两块/通道，每块图样不同 ⇒ 块交错的偏移公式必须跨块也对：
     //   (byte_index/block)*block*ch + c*block + in_block ✓

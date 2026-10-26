@@ -14,6 +14,27 @@
 
 #include <hrp/pcm_format.hpp>
 
+// ★ 量化白名单（2026-10-26 审核 C3）★
+// 这条测的是"**允许哪些格式进量化器**"，与 wav_reader 的入口拒绝是两道独立的闸：
+// 入口管"能打开什么"，这里管"就算拿到了也绝不写错字节"。
+HRP_TEST(pcm_interleave_whitelist_rejects_unsafe_widths) {
+    using hrp::io::interleave_format_supported;
+    // 支持：16 / 24 / 32 整数；32 容器允许 0 / 24 / 32 有效位
+    HRP_CHECK_EQ(interleave_format_supported(16, false, 0), true);
+    HRP_CHECK_EQ(interleave_format_supported(24, false, 0), true);
+    HRP_CHECK_EQ(interleave_format_supported(32, false, 0), true);
+    HRP_CHECK_EQ(interleave_format_supported(32, false, 24), true);   // 24 有效 / 32 容器（DoP 也走这条）
+    HRP_CHECK_EQ(interleave_format_supported(32, false, 32), true);
+    // 拒绝：8 位（bps=1 却写 4 字节 ⇒ 越界）、64 位（bps=8 只写 4 字节）、一切 float
+    HRP_CHECK_EQ(interleave_format_supported(8, false, 0), false);
+    HRP_CHECK_EQ(interleave_format_supported(64, false, 0), false);
+    HRP_CHECK_EQ(interleave_format_supported(32, true, 0), false);    // float32 ⇒ 不做整数化
+    HRP_CHECK_EQ(interleave_format_supported(64, true, 0), false);    // float64
+    // 拒绝：32 容器配一个奇怪的有效位（24/32/0 之外）
+    HRP_CHECK_EQ(interleave_format_supported(32, false, 16), false);
+    // 拒绝：16 容器声称 24 位有效（自相矛盾）
+    HRP_CHECK_EQ(interleave_format_supported(16, false, 24), false);
+}
 HRP_TEST(pcm_quantize_is_reversible_at_exact_values) {
     // 量化规则与解码端一致 -> 对**可精确表示**的值必须逐位可逆。
     // 判据用 x = k / 2^(n-1)（k 取遍一整圈），量化再反量化必须回到原位。

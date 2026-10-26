@@ -64,6 +64,18 @@ struct DsfFormat {
     }
 };
 
+// ★ 把 `DsfReader::read` 的输出摊到每通道指针 ★（2026-10-26 审核 C1）
+//   存在的唯一理由：这条"步长是 got"的规则**必须可执行**，不能只写在注释里。
+//   实测缺陷（两个播放器各写了一遍错版）：用请求的 `frames` 当步长，尾部不满块时
+//   通道 1 读到**上一块残留** ⇒ 每首 DSD 曲尾右声道错一段，而 `SP_DUMP_DSD` 只转 ch0 抓不到。
+//   调用方统一走这里，判据在 tests/test_dsf_reader.cpp（用 0xEE 哨兵逐通道验）。
+inline void dsf_scatter_channels(std::uint8_t* const* dst, const std::uint8_t* raw,
+                                 std::size_t got_per_channel, unsigned channels) noexcept {
+    for (unsigned c = 0; c < channels; ++c) {
+        std::memcpy(dst[c], raw + static_cast<std::size_t>(c) * got_per_channel,
+                    got_per_channel);
+    }
+}
 class DsfReader {
   public:
     DsfReader() = default;
@@ -174,6 +186,14 @@ class DsfReader {
 
     // 读 bytes_per_channel 字节/通道；dst 布局 = [ch0 连续][ch1 连续]…
     // 返回**每通道实际读到的字节数**（尾部可能少于请求）；0 = 数据读完。
+    //
+    // ★ 契约（2026-10-26 审核 C1 定死，改它必须先改所有调用点）★
+    //   布局的**步长是返回值 `got`，不是入参 `bytes_per_channel`**：
+    //   尾块不满时这里是 `[ch0: got][ch1: got]…`，因为 `want = min(bytes_per_channel, 剩余)`。
+    //   调用方必须写 `raw + c * got`；写成 `raw + c * frames` 会读到**上一块残留**
+    //   （症状：每首 DSD 曲尾右声道重复前面一小段）。
+    //   参考正确写法：src/io/include/hrp/dop_stream.hpp（那里这段契约写了很多年）。
+    //   判据：tests/test_playlist_source.cpp 之外见 tests/test_dsf_reader.cpp 的尾块两通道用例。
     // 内部把"按块交错"的文件布局去交错成"每通道连续"—— 这一步就是 D-1/块交错那类错误的现场。
     std::size_t read(std::uint8_t* dst, std::size_t bytes_per_channel) {
         if (file_ == nullptr || dst == nullptr || bytes_per_channel == 0) { return 0; }

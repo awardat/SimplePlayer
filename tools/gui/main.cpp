@@ -833,8 +833,11 @@ void worker_dsd_native(Playback* p) {
         }
         const std::size_t got = p->dsf->read(raw.data(), frames);
         if (got == 0) { return 0; }
+        // ★ 步长 = 本次实读的 got（不是请求的 frames）★（2026-10-26 审核 C1）
+        //   规则已抽成库函数 dsf_scatter_channels()，两个播放器都走它 ——
+        //   只写在注释里的规则，实测出现过两份错版的拷贝。
+        hrp::io::dsf_scatter_channels(dst, raw.data(), got, ch);
         for (unsigned c = 0; c < ch; ++c) {
-            std::memcpy(dst[c], raw.data() + static_cast<std::size_t>(c) * frames, got);
             hrp::io::dsf_reverse_bits(dst[c], got);   // LSB-first → MSB-first（类型 33）
         }
         p->written += got;

@@ -194,22 +194,20 @@ HRP_TEST(wav_pcm24_sign_extension) {
     remove_temp(path);
 }
 
-HRP_TEST(wav_pcm8_is_unsigned_and_pcm32) {
-    // 8 位：WAV 里是无符号，0 应映到 -1.0，128 映到 0.0
+HRP_TEST(wav_pcm8_is_rejected_with_reason) {
+    // ★ 口径变更（2026-10-26 用户 + 审核 C3）★ 8 位 WAV **明确拒绝**。
+    //   为什么不再"能解码就行"：解码出来只是"能过"，而量化器只认 16/24/32 ——
+    //   8 位走到量化器时 bps=1 却写 4 字节 ⇒ 堆越界（审核报告 C3 现象 A）。
+    //   所以入口就拒绝，并且**原因要可读**（说清是什么、支持什么）。
     WavSpec s8;
     s8.bits = 8;
     s8.channels = 1;
     const std::string p8 = write_temp(build_wav(s8, {0, 128, 255, 1}), "pcm8");
     hrp::io::WavReader r8;
     std::string err;
-    HRP_CHECK_EQ(r8.open(p8, &err), true);
-    HRP_CHECK_EQ(r8.format().is_unsigned, true);
-    hrp::dsp::ChannelBuffer b8(1, 8);
-    HRP_CHECK_EQ(r8.read_frames(b8, 8) == 4, true);
-    HRP_CHECK_EQ(b8.channel(0)[0] == -1.0, true);
-    HRP_CHECK_EQ(b8.channel(0)[1] == 0.0, true);
-    HRP_CHECK_EQ(b8.channel(0)[2] == 127.0 / 128.0, true);
-    HRP_CHECK_EQ(b8.channel(0)[3] == -127.0 / 128.0, true);
+    HRP_CHECK_EQ(r8.open(p8, &err), false);
+    HRP_CHECK(err.find("8") != std::string::npos);          // 说清是哪个位宽
+    HRP_CHECK(err.find("16/24/32") != std::string::npos);   // 说清支持什么
     remove_temp(p8);
 
     // 32 位整数
@@ -230,27 +228,39 @@ HRP_TEST(wav_pcm8_is_unsigned_and_pcm32) {
     remove_temp(p32);
 }
 
-HRP_TEST(wav_float32_passthrough) {
+HRP_TEST(wav_float32_is_rejected_with_reason) {
+    // ★ 口径变更（2026-10-26 用户 + 审核 C3）★ float WAV **明确拒绝**，不做浮点→整数转换。
+    //   为什么：以前 `is_float` 根本没进 `Source`/`OutputConfig`，协商固定要整数容器，
+    //   32 位 float 样值被**静默四舍五入成 int32** —— 直接违反不变量 2。
+    //   现在在入口拒绝，并说明"只送整数 PCM"。
     WavSpec s;
     s.bits = 32;
     s.is_float = true;
     s.channels = 1;
-    const std::vector<std::int32_t> bits = {f32_bits(0.5F), f32_bits(-0.25F), f32_bits(1.0F),
-                                            f32_bits(-1.0F), f32_bits(0.0F)};
+    const std::vector<std::int32_t> bits = {f32_bits(0.5F), f32_bits(-0.25F)};
     const std::string path = write_temp(build_wav(s, bits), "f32");
     hrp::io::WavReader r;
     std::string err;
-    HRP_CHECK_EQ(r.open(path, &err), true);
-    HRP_CHECK_EQ(r.format().is_float, true);
-    hrp::dsp::ChannelBuffer buf(1, 8);
-    HRP_CHECK_EQ(r.read_frames(buf, 8) == 5, true);
-    HRP_CHECK_EQ(buf.channel(0)[0] == 0.5, true);
-    HRP_CHECK_EQ(buf.channel(0)[1] == -0.25, true);
-    HRP_CHECK_EQ(buf.channel(0)[2] == 1.0, true);
-    HRP_CHECK_EQ(buf.channel(0)[3] == -1.0, true);
+    HRP_CHECK_EQ(r.open(path, &err), false);
+    HRP_CHECK(err.find("float") != std::string::npos);       // 说清是 float
+    HRP_CHECK(err.find("整数") != std::string::npos);        // 说清只送整数
     remove_temp(path);
 }
 
+HRP_TEST(wav_float64_is_rejected_with_reason) {
+    // 64 位 float：同样是 float ⇒ 拒绝。单列一条是为了让"三种不支持格式"各有一条判据
+    // （审核 C3 要求：8 位 / float32 / float64 都要有端到端判据，不能只测一种）。
+    WavSpec s;
+    s.bits = 64;
+    s.is_float = true;
+    s.channels = 1;
+    const std::string path = write_temp(build_wav(s, {0, 0, 0, 0}), "f64");
+    hrp::io::WavReader r;
+    std::string err;
+    HRP_CHECK_EQ(r.open(path, &err), false);
+    HRP_CHECK(err.find("float") != std::string::npos);
+    remove_temp(path);
+}
 HRP_TEST(wav_extensible_matches_plain) {
     // 同一批样本，一次用普通 fmt，一次用 EXTENSIBLE 包裹，解码结果必须一致
     WavSpec plain;

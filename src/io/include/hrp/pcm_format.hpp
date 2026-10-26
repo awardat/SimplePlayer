@@ -68,4 +68,22 @@ namespace hrp::io {
     return 1.0 / static_cast<double>(static_cast<std::int64_t>(1) << (eff - 1u));
 }
 
+// ★ 能不能把这个格式**逐位**送进设备（2026-10-26 审核 C3）★
+//   存在的理由：量化器（wasapi_pcm.cc 的 write_interleaved）用 `bps = bits/8` 定位每个样本，
+//   而各分支实际写入的字节数必须与 bps 一致。历史缺陷：
+//     · `bits == 8` ⇒ bps=1 却写 4 字节 ⇒ **堆越界**（每个样本盖掉后面 3 个）；
+//     · `bits == 64` ⇒ bps=8 却只写 4 字节 ⇒ 后 4 字节留旧内容；
+//     · `is_float` ⇒ 32 位浮点被静默四舍五入成 int32（违反"要么等于源格式，要么明确失败"）。
+//   现在这颗函数是**唯一判据**：白名单通过才允许量化，否则调用方必须明确失败。
+//   ★ 这是纯函数、平台无关、有单测（tests/test_pcm_format.cpp）⇒ 不会只靠注释活着。
+[[nodiscard]] constexpr bool interleave_format_supported(unsigned bits, bool is_float,
+                                                         unsigned valid_bits) noexcept {
+    if (is_float) { return false; }                       // 不做浮点→整数
+    if (bits != 16u && bits != 24u && bits != 32u) { return false; }
+    if (bits == 32u && valid_bits != 0u && valid_bits != 24u && valid_bits != 32u) {
+        return false;
+    }
+    if (bits != 32u && valid_bits != 0u && valid_bits != bits) { return false; }
+    return true;
+}
 }  // namespace hrp::io
