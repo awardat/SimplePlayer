@@ -27,6 +27,7 @@
 // 而且它**必须自报**（写在哪、多少字节、失败原因）—— 静默的转储等于没有转储。
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -157,6 +158,12 @@ public:
     void close();
     [[nodiscard]] bool is_open() const noexcept;
 
+    // ★ 当前阶段（诊断用；2026-10-26 查"切曲卡死"）★
+    //   worker 卡在某个 Win32 调用里时，光看 written/pos 冻结是分不出是哪一个的。
+    //   这里把"正在做什么 + 什么时候进去的"记下来，界面/看门狗一采就知道卡在哪一步。
+    [[nodiscard]] const char* stage_name() const noexcept;   // "idle" / "wait" / "getbuffer" / "release" / "submit"
+    [[nodiscard]] unsigned long long stage_ms() const noexcept;   // 进入该阶段的 GetTickCount64（0 = 空闲）
+
     // open() 之后：**实际**协商到的格式
     [[nodiscard]] const OutputConfig& negotiated() const noexcept { return negotiated_; }
     [[nodiscard]] std::size_t buffer_frames() const noexcept { return buffer_frames_; }
@@ -228,6 +235,23 @@ private:
     std::size_t fill_idle_bytes(std::uint8_t* data, std::size_t frames);
     struct Impl;
     Impl* impl_ = nullptr;
+    // ★ 诊断阶段（2026-10-26 查"切曲卡死"）★ 0=idle 1=wait 2=getbuffer 3=release
+    //   worker 卡在某个 Win32 调用里时，只看到 written/pos 冻结是分不出哪一个的；
+    //   记下"正在做什么 + 什么时候进去的"，看门狗一采就知道。
+    std::atomic<int> stage_{0};
+    std::atomic<unsigned long long> stage_ms_{0};
+    void set_stage(int s) noexcept {
+        // 用 steady_clock（头文件不依赖 windows.h）：只用来算"卡了多久"
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+        stage_ms_.store(static_cast<unsigned long long>(ms), std::memory_order_relaxed);
+        stage_.store(s, std::memory_order_relaxed);
+    }
+    void clear_stage() noexcept {
+        stage_.store(0, std::memory_order_relaxed);
+        stage_ms_.store(0, std::memory_order_relaxed);
+    }
     OutputConfig negotiated_{};
     std::size_t buffer_frames_ = 0;
     double device_period_ms_ = 0.0;

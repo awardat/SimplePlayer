@@ -1832,6 +1832,31 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp != 1) { return 0; }
             // 电平表要动：定时器每轮重画音量面板（只重画那个子窗口，代价可忽略）
             InvalidateRect(g.vol, nullptr, FALSE);
+            // ★ 看门狗（2026-10-26 查"WASAPI 切曲卡死"）★
+            //   worker 卡在某个 Win32 调用里时，界面只看到"播放中但数字不动"。
+            //   这里把 sink 的当前阶段（wait / getbuffer / release）和信息面板之外的状态写进文件，
+            //   卡超过 2 秒就把阶段名字显示到状态栏 —— 卡在哪一步，一眼就能看出来。
+            if (g.pb && g.pb->sink) {
+                const auto& out = g.pb->sink->output();
+                const unsigned long long since = out.stage_ms();
+                const unsigned long long now_ms = static_cast<unsigned long long>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count());
+                if (since != 0 && now_ms > since + 2000) {
+                    static std::FILE* dog = std::fopen("sp-gui-watchdog.txt", "w");
+                    if (dog != nullptr) {
+                        std::fprintf(dog, "stuck in %s for %llu ms; wr=%llu pos=%llu done=%d\n",
+                                     out.stage_name(), now_ms - since,
+                                     static_cast<unsigned long long>(g.pb->written.load()),
+                                     static_cast<unsigned long long>(g.pb->pos.load()),
+                                     g.pb->done.load() ? 1 : 0);
+                        std::fflush(dog);
+                    }
+                    set_status(L"卡在 " + utf8_to_wide(out.stage_name()) + L" 已 " +
+                               std::to_wstring((now_ms - since) / 1000) + L" 秒");
+                }
+            }
             // 释放中：显示倒计时，完成后解锁播放键
             if (g.releasing) {
                 if (g.released->load()) {

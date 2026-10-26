@@ -97,6 +97,9 @@ class Engine {
     EngineStats stats_;
     std::size_t block_ = 0;
     bool open_ = false;
+    // ★ 曲末（源已取尽）★ 2026-10-26：**不在这里关设备** —— 关设备的代价是本机 ~4 秒，
+    //   而 GUI 的无缝切曲正要复用这台设备。关设备交给 owner 的 stop()。
+    bool at_end_ = false;
 };
 
 }  // namespace hrp::player

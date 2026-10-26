@@ -61,6 +61,7 @@ bool Engine::prepare_reuse(std::string* error) {
     src_.prefetch();
     // 位置/统计从零起算（新曲目）
     transport_ = Transport();
+    at_end_ = false;
     open_ = true;
     transport_.set_loaded(true);
     transport_.set_total_frames(static_cast<std::uint64_t>(src_.frame_count()));
@@ -107,6 +108,7 @@ bool Engine::tick(std::string* error) {
         if (error != nullptr) { *error = "还没 prepare"; }
         return false;
     }
+    if (at_end_) { return false; }   // 源已取尽：不再推进（设备仍开着，等 owner 决定复用还是关闭）
     if (transport_.idle()) {
         // 停止状态：不再推进，调用方应先 play()。这里不偷偷开始播。
         return true;
@@ -160,8 +162,12 @@ bool Engine::tick(std::string* error) {
         // 源暂时没数据：如果是**真的结束**（且块已排空）⇒ 曲终
         if (src_.at_end()) {
             transport_.stop();
-            sink_.close();
-            open_ = false;
+            // ★ 只标记"唱完了"，**不关设备**（2026-10-26）★
+            //   原来这里 `sink_.close()`：关设备在本机要 ~4 秒，而它发生在 **worker 线程**里 ⇒
+            //   `done` 迟迟不置位（界面停在"播放中"、计时冻结），随后 GUI 又走一次停止/释放再关一遍。
+            //   现在把"关设备"留给 owner 的 `stop()`：GUI 因此能在曲末**立即**复用同一台设备切下一曲，
+            //   这本来就是"无间隙切曲"的设计意图。
+            at_end_ = true;
             return false;
         }
         ++stats_.starvations;

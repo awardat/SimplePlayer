@@ -917,6 +917,18 @@ std::size_t WasapiOutput::writable_frames() {
 #endif
 }
 
+const char* WasapiOutput::stage_name() const noexcept {
+    switch (stage_.load(std::memory_order_relaxed)) {
+        case 1: return "wait";
+        case 2: return "getbuffer";
+        case 3: return "release";
+        default: return "idle";
+    }
+}
+
+unsigned long long WasapiOutput::stage_ms() const noexcept {
+    return stage_ms_.load(std::memory_order_relaxed);
+}
 std::size_t WasapiOutput::wait_for_space_or_cancel(unsigned timeout_ms,
                                                    const std::atomic<bool>* cancel) {
 #ifdef _WIN32
@@ -925,6 +937,7 @@ std::size_t WasapiOutput::wait_for_space_or_cancel(unsigned timeout_ms,
     }
     const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
     cancel_requested_ = false;
+    set_stage(1);   // 诊断：正在等设备空间
     for (;;) {
         if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) {
             cancel_requested_ = true;
@@ -1016,7 +1029,9 @@ bool WasapiOutput::submit_silence(std::size_t frames) {
         return false;
     }
     BYTE* data = nullptr;
+    set_stage(2);   // 诊断：正在 GetBuffer（独占模式下这里可能阻塞）
     const HRESULT hr = impl_->render->GetBuffer(want, &data);
+    clear_stage();
     if (FAILED(hr) || data == nullptr) {
         ++stats_.submit_failures;
         stats_.last_submit_hr = static_cast<unsigned long>(hr);
@@ -1047,7 +1062,9 @@ bool WasapiOutput::submit(const hrp::dsp::ChannelBuffer& buf, std::size_t frames
         return false;
     }
     BYTE* data = nullptr;
+    set_stage(2);   // 诊断：正在 GetBuffer（独占模式下这里可能阻塞）
     const HRESULT hr = impl_->render->GetBuffer(want, &data);
+    clear_stage();
     if (FAILED(hr) || data == nullptr) {
         // ★ 绝不能静默 ★ GetBuffer 失败 = 这块数据**没送出去**。
         // 以前这里直接 `return`（什么都不记），于是"送到设备的字节"会悄悄少一截：

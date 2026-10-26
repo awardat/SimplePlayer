@@ -113,6 +113,10 @@ struct FakeSink : hrp::player::Sink {
         idle_frames += frames;
         return true;
     }
+    // 复用判据要**同时**比"设备打开着"和"格式一致"（真 device 的本机语义）
+    [[nodiscard]] bool is_reusable_for(unsigned ch, unsigned r) const override {
+        return closes < opens && ch == channels && r == rate;
+    }
 };
 
 }  // namespace
@@ -143,7 +147,43 @@ HRP_TEST(engine_plays_to_end_and_closes) {
         HRP_CHECK(std::abs(sink.right[i] + want) < 1e-12);
     }
     HRP_CHECK_EQ(eng.transport().idle(), true);
-    HRP_CHECK_EQ(sink.closes, 1u);
+    // ★ 2026-10-26 契约变更：曲末**不关设备** ★
+    //   关设备的代价在本机是 ~4 秒（驱动边界），而它原先发生在 worker 线程里 ⇒
+    //   "唱完了"这件事迟迟传不到界面（done 不置位、计时冻结），并且随后 GUI 又关一遍。
+    //   现在设备保持打开，交给 owner 决定：无缝切曲**复用**它，真正"停止"才 `stop()` 关。
+    HRP_CHECK_EQ(sink.closes, 0u);
+    HRP_CHECK_EQ(eng.tick(&err), false);   // 已到末尾：再 tick 也是 false（不偷偷推进）
+    eng.stop();
+    HRP_CHECK_EQ(sink.closes, 1u);         // 真正停止时才关
+}
+
+// ①b 曲末**复用**：设备没关的情况下，下一个 Engine 能直接复用同一台设备
+//   （这条就是"WASAPI 切下一曲卡死/计时不走"的回归判据 —— 它不依赖任何真实声卡）
+HRP_TEST(engine_reuse_after_end_of_stream) {
+    const std::string wav = make_ramp_wav(300, "reuse");
+    FakeSink sink;
+    std::string err;
+    {
+        hrp::player::Source src;
+        HRP_CHECK_EQ(src.open(wav, &err), true);
+        hrp::player::Engine eng(src, sink);
+        HRP_CHECK_EQ(eng.prepare(64, &err), true);
+        HRP_CHECK_EQ(eng.play(&err), true);
+        int guard = 0;
+        while (eng.tick(&err)) {
+            if (++guard > 10000) { break; }
+        }
+        HRP_CHECK_EQ(sink.closes, 0u);   // 曲末没关设备
+    }                                    // 旧 Engine 析构（它只是"不再推进"，不关设备）
+    HRP_CHECK_EQ(sink.opens, 1u);        // 依然只开过一次
+    hrp::player::Source src2;
+    HRP_CHECK_EQ(src2.open(wav, &err), true);
+    hrp::player::Engine eng2(src2, sink);
+    HRP_CHECK_EQ(eng2.prepare_reuse(&err), true);   // ← 关键：能复用，不用重开
+    HRP_CHECK_EQ(eng2.play(&err), true);
+    HRP_CHECK_EQ(eng2.tick(&err), true);
+    HRP_CHECK_EQ(sink.opens, 1u);        // 没有第二次 open
+    eng2.stop();
 }
 
 // ② 暂停（语义 A）：不取源、吐空闲帧、位置冻结；恢复后不丢不重
