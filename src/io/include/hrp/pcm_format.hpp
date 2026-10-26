@@ -86,4 +86,16 @@ namespace hrp::io {
     if (bits != 32u && valid_bits != 0u && valid_bits != bits) { return false; }
     return true;
 }
+// ★ DoP 载体必须 ≥24 位有效（2026-10-26 审核 C7）★
+//
+// DoP 的字是"标记(8 位) + DSD 载荷(16 位)" = **24 位**。若协商结果只有 16 位容器，
+// 量化会把标记和载荷一起压坏 —— 设备要么掉出 DoP 锁（出噪声），要么干脆不认。
+// 这个判断以前只写在文档和 `evaluate_dsd_carriers()` 里，**播放路径没有执行**。
+// 现在做成纯函数：DoP 协商完成后必须过这一关，不过就**明确失败**（绝不静默降位）。
+[[nodiscard]] constexpr bool dop_carrier_ok(unsigned bits, unsigned valid_bits,
+                                            bool is_float) noexcept {
+    if (is_float) { return false; }
+    const unsigned eff = (valid_bits == 0u) ? bits : valid_bits;   // 0 = 与容器相同
+    return bits >= 24u && eff >= 24u;
+}
 }  // namespace hrp::io

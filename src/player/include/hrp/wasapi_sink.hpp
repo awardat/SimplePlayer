@@ -117,6 +117,21 @@ class WasapiSink : public Sink {
         //   只 prefill 不 start 的后果（2026-10-21 实测）：设备不消费，但 `GetBuffer` 照样
         //   立刻返回空间 ⇒ 提交"成功"、written 飞涨（2 秒里写出 50 秒音频），实际一个字节都没播。
         //   这种"看起来在跑、其实没跑"是最难查的一类，所以写在这里当判据。
+        // ★ DoP 载体必须 ≥24 位（2026-10-26 审核 C7）★ 协商结果不够就直接失败，
+        //   不要把标记压坏后送去设备（那会掉出 DoP 锁：出声但是噪声，且不报错）。
+        if (require_dop_) {
+            const hrp::io::OutputConfig& neg = out_.negotiated();
+            if (!hrp::io::dop_carrier_ok(neg.bits, neg.valid_bits, neg.is_float)) {
+                if (error != nullptr) {
+                    *error = "DoP 需要 >=24 位载体，而设备只给 " + std::to_string(neg.bits) +
+                             " 位（有效 " + std::to_string(neg.valid_bits) +
+                             "）⇒ 明确失败（把标记压到 16 位会掉出 DoP 锁，听起来是噪声）";
+                }
+                out_.stop();
+                out_.close();
+                return false;
+            }
+        }
         if (!out_.prefill(error)) { return false; }
         if (!out_.start()) {
             if (error != nullptr) { *error = "WASAPI Start 失败（设备可能被抢占）"; }
@@ -155,6 +170,12 @@ class WasapiSink : public Sink {
 
     void set_cancel(const std::atomic<bool>* cancel) override { cancel_ = cancel; }
 
+    // ★ 这一段数据是 **DoP**（2026-10-26 审核 C7）★
+    //   DoP 的字是 24 位（标记 8 + 载荷 16）。若设备只接受 16 位容器，量化会把标记压坏，
+    //   设备掉出 DoP 锁（出噪声）却不报错 ⇒ 必须在协商之后**明确失败**。
+    //   以前这条只写在文档和 `evaluate_dsd_carriers()` 里，播放路径没有执行。
+    void set_dop(bool v) noexcept { require_dop_ = v; }
+
     [[nodiscard]] bool is_reusable_for(unsigned channels, unsigned rate) const override {
         if (!out_.is_open()) { return false; }
         const hrp::io::OutputConfig& neg = out_.negotiated();
@@ -191,6 +212,7 @@ class WasapiSink : public Sink {
     unsigned buffer_ms_ = 500;
     unsigned bits_mode_ = 0;   // 0=auto(32→24→16)；16/24/32=只认那一个
     unsigned src_bits_ = 24;
+    bool require_dop_ = false;   // true ⇒ 协商结果必须能承载 24 位 DoP 字
     std::string note_;
     const std::atomic<bool>* cancel_ = nullptr;
 };

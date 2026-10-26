@@ -33,6 +33,7 @@
 #include <hrp/byte_ring.hpp>
 #include <hrp/asio_info.hpp>
 #include <hrp/asio_pcm.hpp>
+#include <hrp/dsd_native.hpp>   // 位序由驱动采样类型决定（审核 C2）
 #include <hrp/pcm_format.hpp>
 #include <hrp/utf8_path.hpp>
 
@@ -1199,6 +1200,7 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
     std::uint64_t pulled_total = 0;
     auto last_progress = std::chrono::steady_clock::now();
     bool stalled = false;
+    bool failed_type = false;   // 驱动类型不支持 ⇒ 明确失败（不是欠载、不是曲终）
     while (options.pull && (options.max_frames == 0 || pulled_total < options.max_frames)) {
         // ★ 中断（Ctrl+C）：**以前这里没有这一检查** ⇒ native 路径吞掉中断，只能等整首放完 ★
         if (options.should_stop && options.should_stop()) {
@@ -1232,6 +1234,19 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
         for (long c = 0; c < options.channels; ++c) { dsts[static_cast<std::size_t>(c)] = chunk.data() + static_cast<std::size_t>(c) * chunk_cap; }
         const std::size_t got = options.pull(dsts.data(), want);
         if (got == 0) { break; }
+        // ★ 位序在这里定，不在播放器里写死（2026-10-26 审核 C2）★
+        //   pull 交来的是 **DSF 字节**（LSB-first）；驱动可能要 MSB-first（类型 33，逐字节反转）
+        //   或 LSB-first（类型 32，原样）；类型 40 明确拒绝。
+        //   以前两个播放器都在入口无条件反转 ⇒ 遇到类型 32 会**多反转一次**：
+        //   驱动不报错、欠载为 0，听感却是噪声。
+        if (!hrp::io::dsd_native_ready(r.sample_type, dsts.data(),
+                                       static_cast<unsigned>(options.channels), got)) {
+            r.note = std::string("驱动报告的采样类型不支持 native DSD：") + r.sample_type_name +
+                     "（ASIOSampleType " + std::to_string(r.sample_type) +
+                     "）⇒ 明确失败，不猜位序";
+            failed_type = true;
+            break;
+        }
         for (long c = 0; c < options.channels; ++c) {
             (void)rings[static_cast<std::size_t>(c)]->write(dsts[static_cast<std::size_t>(c)], got);
         }
@@ -1276,8 +1291,9 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
 
     r.frames_written = st.bytes.load();
     r.callbacks = st.callbacks.load();
-    r.ok = !stalled;
-    if (stalled && r.error.empty()) { r.error = r.note; }
+    // ★ 类型不支持也算失败（2026-10-26 审核 C2）★ 否则会显示"PASS"却一个正确字节都没送出去
+    r.ok = !stalled && !failed_type;
+    if ((stalled || failed_type) && r.error.empty()) { r.error = r.note; }
     return r;
 }
 

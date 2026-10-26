@@ -47,6 +47,20 @@
 
 namespace hrp::io {
 
+// ★ "读完的帧数少于头里声明的帧数" ⇒ 损坏/截断（2026-10-26 审核 C4）★
+//
+// 为什么需要它：dr_flac 遇到**帧 CRC 不匹配**时会 `continue`/`goto next_iteration`
+// （third_party/dr_flac.h 里三处），即"假装这一帧不存在"，**不会向上报错**。
+// 于是中途坏一个字节的 FLAC：open 成功、读取正常结束、只是**少了若干帧**
+// （审核实测：12,828,396 帧的文件少 4,096 帧 ≈ 92.9 ms），而调用方看不到任何错误。
+//
+// 判据只能建在"声明 vs 实得"上（dr_flac 不给我们 CRC 结论）：
+//   声明帧数已知、且读完仍少于声明 ⇒ **明确报"可能损坏"**，不许当正常曲终。
+[[nodiscard]] constexpr bool flac_stream_ended_short(std::size_t frames_read,
+                                                     std::size_t frame_count,
+                                                     bool frame_count_known) noexcept {
+    return frame_count_known && frame_count > 0 && frames_read < frame_count;
+}
 struct FlacFormat {
     unsigned channels = 0;
     unsigned sample_rate = 0;
@@ -119,6 +133,9 @@ public:
     }
 
     [[nodiscard]] bool is_open() const noexcept { return flac_ != nullptr; }
+    // ★ 曲末帧数少于声明 ⇒ 可能损坏（2026-10-26 审核 C4）★ 由调用方决定怎么报
+    [[nodiscard]] bool ended_short() const noexcept { return short_eof_; }
+
     [[nodiscard]] const FlacFormat& format() const noexcept { return format_; }
 
     // 交错 int32（**左对齐到 32 位容器**，见文件头第 2 条）。
@@ -131,6 +148,11 @@ public:
             flac_, static_cast<drflac_uint64>(max_frames), interleaved);
         const auto frames = static_cast<std::size_t>(got);
         frames_read_ += frames;
+        // ★ 提前结束 = 损坏/截断（dr_flac 会静默跳过 CRC 坏帧）★ 2026-10-26 审核 C4
+        if (flac_stream_ended_short(frames_read_, format_.frame_count, format_.frame_count_known) &&
+            frames < max_frames) {
+            short_eof_ = true;
+        }
         return frames;
     }
 
@@ -180,7 +202,7 @@ public:
         return true;
     }
 
-    [[nodiscard]] std::size_t frames_read() const noexcept { return frames_read_; }
+
 
 private:
     // dr_flac 的元数据回调（C 函数指针，必须 static）。只关心 STREAMINFO 的 MD5。
@@ -198,6 +220,7 @@ private:
     drflac* flac_ = nullptr;
     FlacFormat format_{};
     std::size_t frames_read_ = 0;
+    bool short_eof_ = false;   // 声明帧数没读满（损坏/截断）
     std::vector<std::int32_t> interleaved_s32_;
 };
 

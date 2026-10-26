@@ -763,7 +763,8 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
             //   同一仓库里 dop_stream.hpp 早就这么写了并留了注释，这里是漏改的两个点之一。
             hrp::io::dsf_scatter_channels(dst, raw.data(), got, ch);   // 步长 = got（见 dsf_reader.hpp 契约）
             for (unsigned c = 0; c < ch; ++c) {
-                hrp::io::dsf_reverse_bits(dst[c], got);              // LSB-first → MSB-first（类型 33）
+                // 位序**不在这里做**（2026-10-26 审核 C2）：驱动采样类型要等 start() 后才知道，
+                // 由 hrp::io::play_dsd_native 按类型映射（32 原样 / 33 反转 / 40 拒绝）。
                 if (dsd_dump != nullptr && c == 0) {   // 只转通道 0（与参考实现一致，便于逐字节比对）
                     std::fwrite(dst[c], 1, got, dsd_dump);
                 }
@@ -978,7 +979,12 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
     } else if (res.interrupted) {
         std::printf("结束方式   : 用户中断（Ctrl+C；中断点之前的数据是完整的）\n");
     } else {
-        std::printf("结束方式   : %s\n", source_complete ? "已播完" : "提前结束（异常）");
+        // ★ 区分"截断/损坏"与"正常结束"（2026-10-26 审核 C4）★ FLAC 中途坏帧时
+        //   dr_flac 会静默跳过，只表现为**变短** ⇒ 这里必须把"少读"说成可能损坏。
+        const bool short_src = src.ended_short();
+        std::printf("结束方式   : %s\n",
+                    short_src ? "源提前结束（★ 可能损坏：声明帧数没读满）"
+                              : (source_complete ? "已播完" : "提前结束（异常）"));
     }
     std::printf("判定       : %s\n", pass ? "PASS（无欠载、数据已完整送出）" : "FAIL");
     if (!pass && !res.error.empty()) {
@@ -1497,6 +1503,20 @@ int main(int argc, char** argv) {
         });
         std::printf("空闲帧    : DoP 合法空帧（载荷 0x6969 + 标记接续，不用裸 0）\n");
         std::printf("DoP 布局  : 24 位字 = [标记(最高 8 位) | DSD 16 位]，标记 0x05/0xFA 逐帧交替\n");
+    }
+    // ★ DoP 载体必须 ≥24 位（2026-10-26 审核 C7）★
+    //   DoP 的字是 24 位（标记 8 + 载荷 16）；设备若只给 16 位容器，标记会被压坏 ⇒
+    //   设备掉出 DoP 锁（出声但是噪声）却不报错。这条以前只写在文档里，播放路径没执行。
+    if (src.kind() == "DSF/DoP") {
+        const hrp::io::OutputConfig& n0 = out.negotiated();
+        if (!hrp::io::dop_carrier_ok(n0.bits, n0.valid_bits, n0.is_float)) {
+            const std::string m = "DoP 需要 >=24 位载体，而设备只给 " +
+                                  std::to_string(n0.bits) + " 位（有效 " +
+                                  std::to_string(n0.valid_bits) + "）";
+            std::fprintf(stderr, "  ✗ %s ⇒ 明确失败\\n", m.c_str());
+            out.close();
+            return finish(1, m);
+        }
     }
     const hrp::io::OutputConfig& neg = out.negotiated();
     std::printf("设备      : %s（独占模式）\n",

@@ -185,3 +185,96 @@ HRP_TEST(flac_non_flac_is_rejected) {
     HRP_CHECK_EQ(reader.open(tmp, &err), false);
     HRP_CHECK_EQ(err.size() > 0, true);
 }
+
+// ★ "声明帧数没读满"= 损坏/截断（2026-10-26 审核 C4）★
+//
+// 这是 dr_flac"静默跳过 CRC 坏帧"在**我们这一层**的唯一可判定信号：
+// 帧 CRC 坏掉时 dr_flac 会 `continue`（third_party/dr_flac.h 三处），不向上报错，
+// 于是 open 成功、读取正常结束、只是**少了几帧** —— 必须靠"声明 vs 实得"发现。
+//
+// 断言用审核报告实测的那组数字：12,828,396 帧的文件坏一个字节后只读到 12,824,300（少 4,096）。
+HRP_TEST(flac_short_stream_predicate) {
+    using hrp::io::flac_stream_ended_short;
+    HRP_CHECK_EQ(flac_stream_ended_short(12824300, 12828396, true), true);   // 审核实测的那一组
+    HRP_CHECK_EQ(flac_stream_ended_short(12828396, 12828396, true), false);  // 读满 ⇒ 正常
+    HRP_CHECK_EQ(flac_stream_ended_short(0, 0, false), false);               // 声明未知 ⇒ 不臆断
+    HRP_CHECK_EQ(flac_stream_ended_short(100, 0, false), false);             // 同上
+    HRP_CHECK_EQ(flac_stream_ended_short(0, 1000, true), true);              // 一帧没读到但声明有 ⇒ 损坏
+}
+
+// ★ 端到端：真文件翻一个字节 ⇒ 必须被判成"提前结束"★
+// 用 res/ 下的真素材（不在库里则跳过，与既有用例同一约定）。
+HRP_TEST(flac_corrupted_middle_byte_is_reported_short) {
+    const char* cands[] = {
+        "res/33. 翼をください.flac",
+        "../res/33. 翼をください.flac",
+    };
+    std::string found;
+    for (const char* c : cands) {
+        std::error_code ec;
+        if (std::filesystem::exists(c, ec)) { found = c; break; }
+    }
+    if (found.empty()) {
+        std::printf("  [skip] 真 FLAC 样本不在预期位置（纯函数判据已覆盖规则）\n");
+        return;
+    }
+    // 读原文件，按声明帧数读满 → 记基线
+    hrp::io::FlacReader base;
+    std::string err;
+    HRP_CHECK_EQ(base.open(found, &err), true);
+    const std::size_t declared = base.format().frame_count;
+    HRP_CHECK(declared > 0);
+    hrp::dsp::ChannelBuffer buf(2, 4096);
+    std::size_t total = 0;
+    for (;;) {
+        const std::size_t got = base.read_frames(buf, 4096);
+        if (got == 0) { break; }
+        total += got;
+    }
+    HRP_CHECK_EQ(base.ended_short(), false);   // 好文件不许报损坏
+    HRP_CHECK_EQ(total, declared);
+
+    // 复制一份，在音频区 10% 处翻一个字节
+    std::vector<unsigned char> bytes;
+    {
+        std::FILE* f = hrp::core::open_utf8_read(found);
+        HRP_CHECK(f != nullptr);
+        if (f == nullptr) { return; }
+        unsigned char tmp[65536];
+        std::size_t n = 0;
+        while ((n = std::fread(tmp, 1, sizeof(tmp), f)) > 0) { bytes.insert(bytes.end(), tmp, tmp + n); }
+        std::fclose(f);
+    }
+    const std::size_t at = bytes.size() / 10u;
+    bytes[at] = static_cast<unsigned char>(bytes[at] ^ 0xFFu);
+    const std::string bad = std::string("sp_test_fixtures/hrp_flac_bad.flac");
+    {
+        std::FILE* w = hrp::core::open_utf8_write(bad);
+        HRP_CHECK(w != nullptr);
+        if (w == nullptr) { return; }
+        std::fwrite(bytes.data(), 1, bytes.size(), w);
+        std::fclose(w);
+    }
+
+    hrp::io::FlacReader r;
+    std::string e2;
+    if (!r.open(bad, &e2)) {
+        std::printf("  [info] 坏文件在打开阶段就被拒了（也是明确失败 ✓）：%s\n", e2.c_str());
+        std::error_code ec;
+        std::filesystem::remove(bad, ec);
+        return;
+    }
+    std::size_t got_total = 0;
+    for (;;) {
+        const std::size_t got = r.read_frames(buf, 4096);
+        if (got == 0) { break; }
+        got_total += got;
+    }
+    // ★ 两个都要成立 ★ 只断言"帧数少了"会漏掉"我们**没把这件事报出来**"这个缺陷：
+    //   注入"不记 short_eof_"时，got_total 仍然 < declared，但用户得不到任何提示。
+    HRP_CHECK_EQ(got_total < declared, true);
+    HRP_CHECK_EQ(r.ended_short(), true);
+
+    std::error_code ec;
+    std::filesystem::remove(bad, ec);
+}

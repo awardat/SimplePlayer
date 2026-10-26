@@ -74,6 +74,30 @@ enum class NativeDsdOrder {
     }
 }
 
+// ★ 一次 pull 之后，把 DSF 字节变成"驱动要的字节"（2026-10-26 审核 C2）★
+//
+// 为什么必须在**库层**做：驱动采样类型（32/33/40）要等 `start()` 之后才读得到，
+//   而播放器在 pull 里已经把那块字节交出去了。以前两个播放器都在入口**无条件反转**
+//   （"类型 33"是写死的）：
+//     · 本机（MUSILAND）确实返回 33 ⇒ 恰好正确，所以一直没暴露；
+//     · 若设备返回 **32**（LSB-first，与 DSF 相同）⇒ 被多反转一次 ⇒ 位序镜像的 DSD，
+//       驱动不报错、欠载为 0，听感是**噪声**；
+//     · 若返回 **40**（NER8）⇒ `is_dsd` 为真，被当成 DSD 收下，然后按 33 反转 ⇒ 同样错。
+//   规则只写在这一处，播放器不再自己动手（`tests/test_dsd_native.cpp` 钉住三种类型）。
+//
+// `dst` = 每通道指针；`bytes` = **每通道**字节数（就是 pull 的返回值 got）。
+// 返回 false ⇒ 该类型不支持，调用方必须**明确失败**（不许把未映射的字节交给设备）。
+[[nodiscard]] inline bool dsd_native_ready(long asio_sample_type, std::uint8_t* const* dst,
+                                           unsigned channels, std::size_t bytes) noexcept {
+    if (dst == nullptr || channels == 0) { return false; }
+    if (native_dsd_order_for(asio_sample_type) == NativeDsdOrder::Unsupported) { return false; }
+    for (unsigned c = 0; c < channels; ++c) {
+        if (dst[c] == nullptr) { return false; }
+        // 原地映射（32 = 原样、33 = 逐字节反转）
+        if (!native_dsd_map(asio_sample_type, dst[c], dst[c], bytes)) { return false; }
+    }
+    return true;
+}
 // ---- D-2 的独立判据：`bufferSize` 的单位是"DSD 样本"还是"字节" ----
 //
 // 旧仓库的教训：这个错误**不会表现为欠载**（欠载计数永远是 0），听感却是明显失真 ✗。

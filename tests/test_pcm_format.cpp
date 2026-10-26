@@ -127,3 +127,16 @@ HRP_TEST(pcm_quantize_rejects_illegal_widths) {
     HRP_CHECK_EQ(hrp::io::quantize_sample(0.5, 16, 16) == hrp::io::quantize_sample(0.5, 16), true);
     HRP_CHECK_EQ(hrp::io::quantize_sample(0.5, 16, 32) == hrp::io::quantize_sample(0.5, 16), true);
 }
+
+// ★ DoP 载体 ≥24 位（2026-10-26 审核 C7）★
+// DoP 的字 = 标记(8) + 载荷(16) = 24 位。设备只给 16 位容器时，量化会把标记压坏：
+// 设备掉出 DoP 锁（出声但是噪声），而流层指标全绿。这条判据把"≥24"钉死。
+HRP_TEST(dop_carrier_requires_24_valid_bits) {
+    using hrp::io::dop_carrier_ok;
+    HRP_CHECK_EQ(dop_carrier_ok(24, 0, false), true);    // 纯 24 位容器 ✓
+    HRP_CHECK_EQ(dop_carrier_ok(32, 24, false), true);   // 32 容器 / 24 有效 ✓（本机就是这个）
+    HRP_CHECK_EQ(dop_carrier_ok(32, 0, false), true);    // 32 容器 / 32 有效 ✓
+    HRP_CHECK_EQ(dop_carrier_ok(16, 0, false), false);   // ★ 16 位 ⇒ 拒绝（标记会被压坏）
+    HRP_CHECK_EQ(dop_carrier_ok(32, 16, false), false);  // 32 容器但只有 16 有效 ⇒ 拒绝
+    HRP_CHECK_EQ(dop_carrier_ok(32, 24, true), false);   // float ⇒ 拒绝（不做整数化）
+}

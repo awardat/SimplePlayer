@@ -107,6 +107,7 @@ struct Playback {
     std::unique_ptr<hrp::player::Engine> eng;
     std::thread worker;
     std::atomic<bool> stop{false};
+    std::atomic<bool> damaged{false};   // 曲末发现"少读了帧" ⇒ 可能损坏（审核 C4）
     std::atomic<bool> pause{false};
     std::atomic<bool> done{false};
     std::atomic<std::uint64_t> written{0};
@@ -710,6 +711,13 @@ void worker_loop(Playback* p) {
         std::string err;
         if (want_pause != p->eng->transport().paused()) { (void)p->eng->pause(&err); }
         if (!p->eng->tick(&err)) {
+            // ★ 曲末"少读了帧" ⇒ 标可能损坏（审核 C4）：dr_flac 会静默跳过 CRC 坏帧，
+
+            //   于是坏文件只是"变短"，不报错；这里把它记下来，界面据此不当正常曲终。
+            if (p->src && p->src->ended_short()) { p->damaged.store(true); }
+            if (p->src && p->src->frame_count_known() && p->src->produced() < p->src->frame_count()) {
+                p->damaged.store(true);   // 声明帧数没送到 ⇒ 也算异常
+            }
             p->done.store(true);
             break;
         }
@@ -806,7 +814,14 @@ void worker_asio(Playback* p) {
         std::lock_guard<std::mutex> lk(p->info_mu);
         p->info = msg;
     }
-    p->done.store(true);
+            // ★ 曲末"少读了帧" ⇒ 标可能损坏（审核 C4）：dr_flac 会静默跳过 CRC 坏帧，
+
+            //   于是坏文件只是"变短"，不报错；这里把它记下来，界面据此不当正常曲终。
+            if (p->src && p->src->ended_short()) { p->damaged.store(true); }
+            if (p->src && p->src->frame_count_known() && p->src->produced() < p->src->frame_count()) {
+                p->damaged.store(true);   // 声明帧数没送到 ⇒ 也算异常
+            }
+            p->done.store(true);
 }
 
 // native DSD（ASIO）：设备自驱，pull 交的是**每通道字节**（LSB-first ⇒ 按类型 33 反转成 MSB-first）。
@@ -838,7 +853,7 @@ void worker_dsd_native(Playback* p) {
         //   只写在注释里的规则，实测出现过两份错版的拷贝。
         hrp::io::dsf_scatter_channels(dst, raw.data(), got, ch);
         for (unsigned c = 0; c < ch; ++c) {
-            hrp::io::dsf_reverse_bits(dst[c], got);   // LSB-first → MSB-first（类型 33）
+            // 位序由库层按驱动类型决定（2026-10-26 审核 C2）：32 原样 / 33 反转 / 40 拒绝。
         }
         p->written += got;
         return got;
@@ -870,7 +885,14 @@ void worker_dsd_native(Playback* p) {
         std::lock_guard<std::mutex> lk(p->info_mu);
         p->info = msg;
     }
-    p->done.store(true);
+            // ★ 曲末"少读了帧" ⇒ 标可能损坏（审核 C4）：dr_flac 会静默跳过 CRC 坏帧，
+
+            //   于是坏文件只是"变短"，不报错；这里把它记下来，界面据此不当正常曲终。
+            if (p->src && p->src->ended_short()) { p->damaged.store(true); }
+            if (p->src && p->src->frame_count_known() && p->src->produced() < p->src->frame_count()) {
+                p->damaged.store(true);   // 声明帧数没送到 ⇒ 也算异常
+            }
+            p->done.store(true);
 }
 
 // ★ 无间隙切曲（不释放设备）★
@@ -1012,6 +1034,7 @@ bool start_track(int index, std::wstring* why) {
         pb->src_note = sc.note;
     }
     pb->sink = std::make_unique<hrp::player::WasapiSink>(dev, 100, static_cast<unsigned>(g.bits_mode), src->bits());
+        if (src->is_dsd()) { pb->sink->set_dop(true); }   // DoP 载体必须 ≥24 位（审核 C7）
     pb->eng = std::make_unique<hrp::player::Engine>(*src, *pb->sink);
     if (src_target != 0) { pb->eng->set_src_target(src_target); }
     if (!pb->eng->prepare(0, &err)) {
@@ -1901,6 +1924,9 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (!g.pb) { KillTimer(hwnd, 1); return 0; }
             if (g.pb->done.load()) {
+                // ★ 可能损坏（审核 C4）：dr_flac 对 CRC 坏帧是"跳过继续"，只会表现为变短。
+                //   这里把它显式说出来，别让用户以为"这首歌就这么长"。
+                const bool damaged = g.pb->damaged.load();
                 // ★ 先把结果/错误记下来再收尾 ★ 否则被后续状态覆盖，什么都看不到
                 std::wstring last;
                 {
@@ -1936,8 +1962,11 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g.pending_index = -1;
                 stop_playback();
                 timer_waiting();
-                set_status(last.empty() ? std::wstring(L"曲终：已停止")
-                                        : (L"曲终：" + last + L"｜已停止"));
+                set_status(damaged
+                                ? (last.empty() ? std::wstring(L"曲终：源提前结束（可能损坏）")
+                                               : (L"曲终：" + last + L"｜源提前结束（可能损坏）"))
+                                : (last.empty() ? std::wstring(L"曲终：已停止")
+                                        : (L"曲终：" + last + L"｜已停止")));
                 return 0;
             }
             // ★ 位置（秒）必须**先**算 ★（2026-10-23 用户实测：ASIO 下"时间"永远 0:00）

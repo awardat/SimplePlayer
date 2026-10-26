@@ -68,3 +68,46 @@ HRP_TEST(native_dsd_buffer_unit_judgement) {
     HRP_CHECK_EQ(std::string(hrp::io::judge_buffer_unit(0.0)).find("无法判定") != std::string::npos, true);
     HRP_CHECK_EQ(std::string(hrp::io::judge_buffer_unit(3.0)).find("人工") != std::string::npos, true);
 }
+
+// ★ 一次 pull 之后的映射（2026-10-26 审核 C2）★
+// 这是"播放器里写死类型 33"那个缺陷的**直接判据**：
+//   32（LSB-first，与 DSF 相同）⇒ 原样，**不许反转**；
+//   33（MSB-first）⇒ 逐字节反转；
+//   40（NER8）/ 其它 ⇒ 返回 false，并且**一个字节都不许改**。
+// 以前两个播放器都无条件反转，所以类型 32 的设备会收到镜像位序的 DSD：
+// 驱动不报错、欠载为 0，听感却是噪声 —— 只有这条判据能提前发现。
+HRP_TEST(dsd_native_ready_maps_by_driver_type) {
+    const std::vector<std::uint8_t> src = {0x01, 0x02, 0x80, 0x69, 0xFF};
+    auto rev_byte = [](std::uint8_t v) {
+        std::uint8_t r = 0;
+        for (int b = 0; b < 8; ++b) { r = static_cast<std::uint8_t>(r | (((v >> b) & 1u) << (7 - b))); }
+        return r;
+    };
+
+    // ① 类型 32：原样，两个通道都不许动
+    std::vector<std::uint8_t> c0 = src, c1 = src;
+    std::uint8_t* d32[2] = {c0.data(), c1.data()};
+    HRP_CHECK_EQ(hrp::io::dsd_native_ready(32, d32, 2, src.size()), true);
+    HRP_CHECK(c0 == src);
+    HRP_CHECK(c1 == src);
+
+    // ② 类型 33：逐字节反转，两个通道都反转
+    c0 = src;
+    c1 = src;
+    std::uint8_t* d33[2] = {c0.data(), c1.data()};
+    HRP_CHECK_EQ(hrp::io::dsd_native_ready(33, d33, 2, src.size()), true);
+    for (std::size_t i = 0; i < src.size(); ++i) {
+        HRP_CHECK_EQ(static_cast<unsigned>(c0[i]), static_cast<unsigned>(rev_byte(src[i])));
+        HRP_CHECK_EQ(static_cast<unsigned>(c1[i]), static_cast<unsigned>(rev_byte(src[i])));
+    }
+
+    // ③ 类型 40：明确拒绝，字节原样
+    std::vector<std::uint8_t> keep = src;
+    std::uint8_t* d40[1] = {keep.data()};
+    HRP_CHECK_EQ(hrp::io::dsd_native_ready(40, d40, 1, src.size()), false);
+    HRP_CHECK(keep == src);
+
+    // ④ 空指针 / 0 通道：拒绝（不许静默通过）
+    HRP_CHECK_EQ(hrp::io::dsd_native_ready(33, nullptr, 2, src.size()), false);
+    HRP_CHECK_EQ(hrp::io::dsd_native_ready(33, d33, 0, src.size()), false);
+}

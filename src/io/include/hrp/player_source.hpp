@@ -84,6 +84,11 @@ class Reader {
     [[nodiscard]] std::size_t frame_count() const noexcept { return frame_count_; }
     [[nodiscard]] bool frame_count_known() const noexcept { return frame_count_known_; }
     [[nodiscard]] bool is_dsd() const noexcept { return kind_ == "DSF/DoP"; }
+    // ★ 源提前结束（声明帧数没读完 ⇒ 可能损坏）★ 2026-10-26 审核 C4
+    //   目前只有 FLAC 能判（dr_flac 会静默跳过 CRC 坏帧，不给错误信号）。
+    [[nodiscard]] bool ended_short() const noexcept {
+        return kind_ == "FLAC" && flac_.ended_short();
+    }
 
     std::size_t read_frames(hrp::dsp::ChannelBuffer& out, std::size_t max_frames) {
         if (kind_ == "DSF/DoP") { return dop_.read_frames(out, max_frames); }
@@ -168,6 +173,8 @@ class Source {
     [[nodiscard]] std::size_t frame_count() const noexcept { return reader_->frame_count(); }
     [[nodiscard]] bool frame_count_known() const noexcept { return reader_->frame_count_known(); }
     [[nodiscard]] bool is_dsd() const noexcept { return reader_->is_dsd(); }
+    // ★ 曲末"少读了帧" ⇒ 可能损坏（FLAC 特有；其它格式暂无对应判据，明确说 false）★
+    [[nodiscard]] bool ended_short() const noexcept { return reader_->ended_short(); }
 
     // 分配预读块（帧数须不小于实时路径单次取用的量）
     void set_block_frames(std::size_t n) {
