@@ -1000,7 +1000,9 @@ bool switch_track_inplace(int index, std::wstring* why) {
     if (!g.pb || g.pb->use_asio || g.releasing) { return false; }
     if (index < 0 || index >= static_cast<int>(g.tracks.size())) { return false; }
     const Track& tr = g.tracks[static_cast<std::size_t>(index)];
-    if (tr.is_dsd) { return false; }   // DSD 的载体率/位深都不同，不能在同一台 PCM 设备上复用
+    // ★ DSD **也能复用**（2026-10-27 更正）★ 两首 DoP 的载体都是 176.4k/24、两首 native 都是同一 DSD 率，
+    //   格式一致就该复用 —— 之前一律拒绝，导致 DSD 换曲退化成"释放重开"（慢）。
+    //   下面统一用"有效位 == 源位深"判（PCM 16/24、DoP 24 都成立），格式真不同时自然被拦下。
 
     std::string err;
     auto src = std::make_unique<hrp::player::Source>();
@@ -1008,13 +1010,15 @@ bool switch_track_inplace(int index, std::wstring* why) {
         if (why != nullptr) { *why = utf8_to_wide(err); }
         return false;
     }
-    if (src->is_dsd()) { return false; }
     // ★ 位深/有效位必须一起比（缺陷 ①：只比声道+采样率会满幅噪声）★
     {
         const hrp::io::OutputConfig& neg = g.pb->sink->output().negotiated();
         const unsigned eff_valid = (neg.valid_bits == 0) ? neg.bits : neg.valid_bits;
+        // ★ 用"**有效位 == 源位深**"判，而不是"容器位 == 源位深"（2026-10-27）★
+        //   实测本机没有纯 24 位容器：24 位数据的协商结果是 32 容器 / 24 有效。
+        //   按容器位比会永远拒掉 24 位素材（含所有 DoP），等于关掉了复用。
         const unsigned src_bits = src->bits();
-        if (neg.bits != src_bits || eff_valid != src_bits) {
+        if (eff_valid != src_bits) {
             if (why != nullptr) {
                 *why = L"设备 " + std::to_wstring(neg.bits) + L" 位/" +
                        std::to_wstring(eff_valid) + L" 有效、源 " + std::to_wstring(src_bits) +
