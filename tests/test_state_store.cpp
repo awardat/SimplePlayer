@@ -22,7 +22,6 @@ HRP_TEST(state_roundtrip_keeps_everything) {
     s.device_id = "{0.0.0.00000000}.{abc}";
     s.gain_db = -12.5;
     s.src_tier = 4;
-    s.gapless = 1;
     s.last_index = 1;
     s.last_path = "D:\\音乐\\b track.dsf";
     s.tracks = {"D:\\音乐\\a track.flac", "D:\\音乐\\b track.dsf"};
@@ -34,7 +33,6 @@ HRP_TEST(state_roundtrip_keeps_everything) {
     HRP_CHECK_EQ(back.device_id, s.device_id);
     HRP_CHECK(back.gain_db < -12.49 && back.gain_db > -12.51);
     HRP_CHECK_EQ(back.src_tier, 4);
-    HRP_CHECK_EQ(back.gapless, 1);   // 无缝播放开关要能存下来（自锁按钮 C 的状态）
     HRP_CHECK_EQ(back.last_index, 1);
     HRP_CHECK_EQ(back.last_path, s.last_path);
     HRP_CHECK_EQ(back.tracks.size(), 2u);

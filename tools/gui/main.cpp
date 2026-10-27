@@ -69,7 +69,6 @@ constexpr int ID_BTN_PREV = 1002;
 constexpr int ID_BTN_PLAY = 1003;
 constexpr int ID_BTN_STOP = 1004;
 constexpr int ID_BTN_NEXT = 1005;
-constexpr int ID_BTN_GAPLESS = 1017;   // 自锁按钮 C：无缝播放开关（用户口径 2026-10-26）
 constexpr int ID_BTN_RESCAN = 1006;
 constexpr int ID_COMBO_SRC = 1012;
 constexpr int ID_BTN_PAUSE = 1013;
@@ -129,9 +128,6 @@ struct Playback {
     std::wstring src_note;    // SRC 自报（如 8× / uto：8×）
     // ---- 无缝播放记账（2026-10-26）----
     int current_index = -1;               // 这一"段连续流"的起点曲目
-    int pending_next_index = -1;          // 已挂到源上、等越过边界的下一曲
-    unsigned seen_switches = 0;           // 已处理过的边界次数（Source 侧计数）
-    std::uint64_t boundary_mark = 0;      // 上次边界时的 produced（时间按"段"折算）
     // ASIO PCM 那条路没有 Engine，所以 SRC 流放在这里（WASAPI 走 Engine 内部那份）
     std::unique_ptr<hrp::dsp::SrcStream> src_stream;
     // 电平（只读测量）：WASAPI 走 Engine 里那份，ASIO PCM 用它（在 fill 里测）。
@@ -139,15 +135,10 @@ struct Playback {
     hrp::dsp::LevelMeter meter;
     // native DSD（ASIO 类型 33）：字节流，不是 double 样值
     std::unique_ptr<hrp::io::DsfReader> dsf;
+    std::mutex dsf_mu;                 // dsf 指针的互斥（pull 线程 vs 界面线程）
     // ★ native DSD 的无缝拼接（2026-10-27）★
     //   ASIO 的 DSD 流是"字节流"，拼接就是在 pull 里接着读下一个文件 —— 设备不重开、
     //   流不断。前提是两首的 DSD 率与声道数一致（否则必须重开设备）。
-    std::unique_ptr<hrp::io::DsfReader> next_dsf;
-    std::mutex dsf_mu;                 // dsf / next_dsf 的指针交换（pull 线程 vs 界面线程）
-    std::atomic<int> dsd_pending{-1};  // 已预读好的下一首（索引）
-    std::atomic<unsigned> dsd_boundary{0};   // 已越过的曲边界次数（界面据此切曲目）
-    std::atomic<unsigned> dsd_rate_khz{0};   // 当前 DSD 率（Hz），预读时用于比格式
-    char dsd_kind[8] = {0};            // 只是为了区分位序无意义；保留占位
     bool native_dsd = false;
     std::mutex info_mu;
     std::wstring info;                 // 最近一次自报/错误（供状态栏显示）
@@ -166,7 +157,6 @@ struct App {
     HWND btn_stop = nullptr;
     HWND btn_pause = nullptr;
     HWND btn_next = nullptr;
-    HWND btn_gapless = nullptr;   // 'C'：无缝播放（按下 = 开）
     HWND btn_rescan = nullptr;
     HWND btn_clear = nullptr;    // 清空播放列表（扫把）
     HWND btn_open = nullptr;     // 打开文件夹
@@ -191,7 +181,6 @@ struct App {
     int sel = -1;            // 当前选中行
     double gain_db = 0.0;    // 界面音量（-60…+6 dB）
     int src_tier = 0;
-    bool gapless = false;       // 无缝播放（按钮 C 自锁）
     int bits_mode = 0;          // 0=旁通（按源位深，默认）/ 1=auto(32→24→16) / 16 / 24 / 32
     bool dsd_now = false;    // 当前曲目是 DSD ⇒ 音量变灰
     // 播放状态：**交给 hrp::player::Transport**（语义只有一份，GUI 不自己实现）
@@ -253,7 +242,6 @@ void stop_playback();
 void worker_loop(Playback* p);
 void worker_asio(Playback* p);
 void worker_dsd_native(Playback* p);
-bool gapless_active();   // 见下方定义（WASAPI/ASIO 都支持，2026-10-27）
 
 // ---------- 小工具 ----------
 std::wstring num_w(double v, int decimals) {
@@ -856,48 +844,12 @@ void worker_dsd_native(Playback* p) {
         if (raw.size() < static_cast<std::size_t>(ch) * frames) {
             raw.assign(static_cast<std::size_t>(ch) * frames, 0);
         }
-        // ★ native DSD 无缝：pull 是**生产者线程**（可做文件 I/O），所以拼接就放在这里 ★
-        //   ① 当前曲快读完时预读下一首（只比 DSD 率 + 声道数，不同就明确不接）；
-        //   ② 读尽时**在同一次 pull 里**换到下一首继续读 —— 设备不重开、流不断。
+        // native DSD 不再做"跨曲拼接"（2026-10-27 移除该功能：开销/收益不对等）
+        //   换曲由上层走"停止 + 重开 ASIO 流"，行为与无缝功能引入前一致。
         std::size_t got = 0;
         {
             std::lock_guard<std::mutex> lk(p->dsf_mu);
-            if (p->dsf) {
-                // 预读：剩余 < 约 2 秒（DSD64 载体率 176400×2 字节/秒）时准备下一首
-                if (gapless_active() && p->next_dsf == nullptr && p->dsd_pending.load() < 0) {
-                    const std::uint64_t total_b = p->dsf->format().data_samples / 8u;
-                    const std::uint64_t done_b = p->dsf->bytes_read_per_channel();
-                    const std::uint64_t left_b = (total_b > done_b) ? (total_b - done_b) : 0;
-                    if (left_b < 2u * 176400u * 2u) {
-                        const int nxt = p->current_index + 1;
-                        if (nxt >= 0 && nxt < static_cast<int>(g.tracks.size())) {
-                            auto cand = std::make_unique<hrp::io::DsfReader>();
-                            std::string ne;
-                            if (cand->open(hrp::core::wide_to_utf8(
-                                    g.tracks[static_cast<std::size_t>(nxt)].path.c_str()),
-                                &ne)) {
-                                // 格式必须一致：DSD 率 + 声道数（否则只能重开设备）
-                                const hrp::io::DsfFormat& a = p->dsf->format();
-                                const hrp::io::DsfFormat& b2 = cand->format();
-                                if (a.dsd_rate == b2.dsd_rate && a.channels == b2.channels) {
-                                    p->next_dsf = std::move(cand);
-                                    p->dsd_pending.store(nxt);
-                                }
-                            }
-                        }
-                    }
-                }
-                got = p->dsf->read(raw.data(), frames);
-                // 读尽且有预读好的下一首 ⇒ 在同一块里接上（字节流连续）
-                while (got == 0 && p->next_dsf != nullptr) {
-                    p->dsf = std::move(p->next_dsf);
-                    p->current_index = p->dsd_pending.load();
-                    p->dsd_pending.store(-1);
-                    p->dsd_boundary.fetch_add(1);
-                    p->written.store(0);
-                    got = p->dsf->read(raw.data(), frames);
-                }
-            }
+            if (p->dsf) { got = p->dsf->read(raw.data(), frames); }
         }
         if (got == 0) { return 0; }
         // ★ 步长 = 本次实读的 got（不是请求的 frames）★（2026-10-26 审核 C1）
@@ -964,27 +916,6 @@ void worker_dsd_native(Playback* p) {
 //     · ASIO：native 已能接上但间隔仍明显；ASIO **FLAC 反而更差**（间隔变大）
 //       ⇒ **默认关**。
 //   三条都能用环境变量单独打开，方便换声卡时逐条试：
-//     SP_GAPLESS_DSD=1（DoP/native 默认关）；ASIO PCM 默认开、`SP_GAPLESS_ASIO=0` 可关。
-bool gapless_active() {
-    if (!g.gapless) { return false; }
-    if (g.pb == nullptr) { return false; }
-    static const bool allow_dsd = [] {
-        const char* v = std::getenv("SP_GAPLESS_DSD");
-        return v != nullptr && v[0] == '1';
-    }();
-    if (g.pb->native_dsd || (g.pb->src != nullptr && g.pb->src->is_dsd())) {
-        return allow_dsd ? true : false;
-    }
-    // ★ ASIO PCM **默认开**（2026-10-27 更正）★ 它是前几版里完成度最好的一条；
-    //   上一版我把它一起关掉，用户听到的"变差"其实是功能被关，不是退化。
-    //   `SP_GAPLESS_ASIO=0` 可单独关掉做 A/B。
-    static const bool deny_asio = [] {
-        const char* v = std::getenv("SP_GAPLESS_ASIO");
-        return v != nullptr && v[0] == '0';
-    }();
-    if (g.pb->use_asio) { return !deny_asio; }
-    return true;   // WASAPI PCM：默认开（已实测）
-}
 bool switch_track_inplace(int index, std::wstring* why) {
     // ★ 就地复用切曲（2026-10-26 重新启用；`SP_GAPLESS_REUSE=0` 可回退到"释放重开"）★
     //   为什么非修不可：只有复用**不释放设备**，WASAPI 的无缝播放才可能（释放要 ~4 秒）。
@@ -1062,9 +993,6 @@ bool switch_track_inplace(int index, std::wstring* why) {
     g.pb->src_bits = g.pb->src->bits();
     g.pb->src_rate = g.pb->src->rate();
     g.pb->current_index = index;
-    g.pb->pending_next_index = -1;
-    g.pb->seen_switches = 0;
-    g.pb->boundary_mark = 0;
     g.pb->total_seconds = g.pb->src->rate() == 0
                               ? 0.0
                               : static_cast<double>(g.pb->src->frame_count()) /
@@ -1117,8 +1045,6 @@ bool start_track(int index, std::wstring* why) {
             pb->dsf = std::move(dsf);
             // ★ native DSD 的无缝记账（2026-10-27）★ 少了这三行，预读会去开"第 0 首"
             pb->current_index = g.sel;
-            pb->dsd_boundary.store(0);
-            pb->dsd_pending.store(-1);
             g.transport.set_total_frames(pb->dsf->format().sample_count);
             pb->worker = std::thread(worker_dsd_native, pb.get());
             g.pb = std::move(pb);
@@ -1172,11 +1098,6 @@ bool start_track(int index, std::wstring* why) {
         pb->gain.configure(g.gain_db);
         pb->src = std::move(src);
         pb->current_index = g.sel;
-    pb->dsd_boundary.store(0);
-    pb->dsd_pending.store(-1);
-        pb->pending_next_index = -1;
-        pb->seen_switches = 0;
-        pb->boundary_mark = 0;
         g.transport.set_total_frames(pb->src->frame_count());
         pb->worker = std::thread(worker_asio, pb.get());
         g.pb = std::move(pb);
@@ -1233,13 +1154,7 @@ bool start_track(int index, std::wstring* why) {
         });
     }
     pb->src = std::move(src);
-    // ★ 无缝播放的起点记账 ★
     pb->current_index = g.sel;
-    pb->dsd_boundary.store(0);
-    pb->dsd_pending.store(-1);
-    pb->pending_next_index = -1;
-    pb->seen_switches = 0;
-    pb->boundary_mark = 0;
     pb->sink->set_cancel(&pb->stop);          // 取消标志指向**这个对象**的成员
     pb->worker = std::thread(worker_loop, pb.get());
     g.transport = pb->eng->transport();
@@ -1294,7 +1209,6 @@ void state_save() {
     s.gain_db = g.gain_db;
     s.src_tier = g.src_tier;
     s.bits_mode = g.bits_mode;
-    s.gapless = g.gapless ? 1 : 0;   // 存**用户意愿**
     s.last_index = g.sel;
     if (g.sel >= 0 && g.sel < static_cast<int>(g.tracks.size())) {
         s.last_path = hrp::core::wide_to_utf8(g.tracks[static_cast<std::size_t>(g.sel)].path.c_str());
@@ -1332,7 +1246,6 @@ void state_load() {
     g.gain_db = s.gain_db;
     g.src_tier = s.src_tier;
     g.bits_mode = s.bits_mode;
-    g.gapless = (s.gapless != 0);
     if (s.src_tier >= 0 && s.src_tier < 6) {
         SendMessageW(g.src, CB_SETCURSEL, static_cast<WPARAM>(s.src_tier), 0);
     }
@@ -1715,7 +1628,6 @@ void layout(HWND hwnd) {
     place_btn(g.btn_pause);
     place_btn(g.btn_stop);
     place_btn(g.btn_next);
-    place_btn(g.btn_gapless);   // C：无缝播放开关（自锁）
     // 最右：SRC（短）—— 用户口径：这一条缩短放右边
     const int src_w = 104;
     const int src_label_w = 36;
@@ -1889,11 +1801,6 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                        nullptr);
             // ★ 自锁按钮 C ★（用户口径 2026-10-26）：外观与 ▶ 一样用 BS_AUTOCHECKBOX | BS_PUSHLIKE，
             //   点一下按下 = 开无缝，再点一下弹起 = 关。比复选框好看，也不占两行。
-            //   注意：勾选状态由**系统自己翻转**，所以处理函数里要读回真实状态再写 g.gapless。
-            g.btn_gapless = CreateWindowW(L"BUTTON", L"C",
-                                          WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | BS_PUSHLIKE, 0, 0, 10, 10,
-                                          hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_BTN_GAPLESS)),
-                                          nullptr, nullptr);
             g.combo = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 0,
                                     0, 10, 200, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_COMBO_DEV)),
                                     nullptr, nullptr);
@@ -1982,17 +1889,13 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             for (HWND h : {g.label_out, g.label_src, g.label_bits, g.label_play, g.status, g.status_vol}) {
                 SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g.font), TRUE);
             }
-            // 自锁按钮 C 的初始状态 = 配置里保存的开关（BST_CHECKED ⇒ 按下）
-            SendMessageW(g.btn_gapless, BM_SETCHECK, g.gapless ? BST_CHECKED : BST_UNCHECKED, 0);
             for (HWND h : {g.info_track, g.info_play}) {
                 SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g.font_big), TRUE);
             }
-            for (HWND h : {g.btn_prev, g.btn_play, g.btn_pause, g.btn_stop, g.btn_next, g.btn_gapless, g.btn_rescan, g.btn_clear,
+            for (HWND h : {g.btn_prev, g.btn_play, g.btn_pause, g.btn_stop, g.btn_next, g.btn_rescan, g.btn_clear,
                            g.btn_open, g.combo, g.src, g.bits}) {
                 SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g.font), TRUE);
             }
-            // 自锁按钮 C 的初始状态 = 配置里保存的开关（BST_CHECKED ⇒ 按下）
-            SendMessageW(g.btn_gapless, BM_SETCHECK, g.gapless ? BST_CHECKED : BST_UNCHECKED, 0);
 
             // 播放控制：
             // 三个键都可用；❚❚/■ 在未播放时由 refresh_transport_ui 置灰。
@@ -2168,81 +2071,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     const unsigned rt_now = g.pb->rate.load();
                     secs_now = rt_now == 0 ? 0.0 : static_cast<double>(g.pb->pos.load()) / static_cast<double>(rt_now);
                 }
-                // ★ 无缝播放时，时间按"本段"折算 ★
-                //   `produced` 是这条连续流的总量；边界时记下 base，否则切曲后时间会接着上一首走。
-                if (gapless_active() && g.pb->src) {
-                    const double sr_g = static_cast<double>(g.pb->src->rate());
-                    const std::uint64_t pr_g = g.pb->src->produced();
-                    const std::uint64_t base_g = g.pb->boundary_mark;
-                    secs_now = (sr_g > 0.0 && pr_g > base_g)
-                                   ? static_cast<double>(pr_g - base_g) / sr_g
-                                   : 0.0;
-                }
                 g.pb->pos_seconds.store(secs_now);
-            }
-
-            // ★ 无缝播放（2026-10-26 用户口径）：预读下一曲 + 越界时只切界面 ★
-            //   音频侧已经由 hrp::player::Source 在同一块内拼接（流没有中断）；
-            //   这里只做两件事：**提前挂下一曲**、**越过边界时把界面跟上**。
-            // ★ native DSD 的曲边界（2026-10-27）★ 音频侧已在 pull 里接上，这里只把界面跟上
-            if (g.pb && g.pb->native_dsd) {
-                const unsigned b = g.pb->dsd_boundary.load();
-                if (b != g.pb->seen_switches) {
-                    g.pb->seen_switches = b;
-                    const int idx = g.pb->current_index;
-                    if (idx >= 0 && idx < static_cast<int>(g.tracks.size())) {
-                        g.sel = idx;
-                        ListView_SetItemState(g.list, idx, LVIS_SELECTED | LVIS_FOCUSED,
-                                              LVIS_SELECTED | LVIS_FOCUSED);
-                        update_info_panels();
-                        timer_playing();
-                        set_status(L"无缝：已切到第 " + std::to_wstring(idx + 1) + L" 首（流未中断）");
-                    }
-                }
-            }
-            if (gapless_active() && g.pb->src) {
-                const unsigned sw = g.pb->src->boundary_switches();
-                if (sw != g.pb->seen_switches) {
-                    g.pb->seen_switches = sw;
-                    const int idx = g.pb->pending_next_index;
-                    if (idx >= 0 && idx < static_cast<int>(g.tracks.size())) {
-                        g.pb->current_index = idx;
-                        g.pb->pending_next_index = -1;
-                        g.pb->boundary_mark = g.pb->src->produced();
-                        g.sel = idx;
-                        ListView_SetItemState(g.list, idx, LVIS_SELECTED | LVIS_FOCUSED,
-                                              LVIS_SELECTED | LVIS_FOCUSED);
-                        const unsigned rt_g = g.pb->src->rate();
-                        g.pb->total_seconds =
-                            rt_g == 0 ? 0.0
-                                      : static_cast<double>(g.pb->src->frame_count()) / static_cast<double>(rt_g);
-                        update_info_panels();
-                        return 0;
-                    }
-                }
-                // 预读：本段剩余 < 2 s 且还没挂下一曲 ⇒ 打开下一曲并挂上（要求同格式）
-                if (!g.pb->src->has_next()) {
-                    const double sr_g = static_cast<double>(g.pb->src->rate());
-                    const std::uint64_t total_g = static_cast<std::uint64_t>(g.pb->src->frame_count());
-                    const std::uint64_t prod_g = g.pb->src->produced();
-                    const double remain = (sr_g > 0.0 && total_g > prod_g)
-                                              ? static_cast<double>(total_g - prod_g) / sr_g
-                                              : 0.0;
-                    const int next = g.pb->current_index + 1;
-                    if (remain < 2.0 && next >= 0 && next < static_cast<int>(g.tracks.size())) {
-                        auto nsrc = std::make_unique<hrp::player::Source>();
-                        std::string nerr;
-                        const std::string np = hrp::core::wide_to_utf8(
-                            g.tracks[static_cast<std::size_t>(next)].path.c_str());
-                        if (nsrc->open(np, &nerr)) {
-                            if (g.pb->src->attach_next(std::move(nsrc), &nerr)) {
-                                g.pb->pending_next_index = next;
-                            } else {
-                                set_status(L"无缝：下一首格式不同，到边界会重开设备");
-                            }
-                        }
-                    }
-                }
             }
             if (g.pb->native_dsd) {
                 std::wstring extra;
@@ -2324,14 +2153,6 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_COMMAND: {
             const int id = LOWORD(wp);
-            if (id == ID_BTN_GAPLESS) {
-                // ★ 自锁按钮：读回系统翻转后的真实状态，不要自己再翻一次 ★
-                const bool want = (SendMessageW(g.btn_gapless, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                g.gapless = want;
-                set_status(g.gapless ? L"无缝播放：开" : L"无缝播放：关");
-                state_save();
-                return 0;
-            }
             if (id == ID_BTN_RESCAN) {
                 rescan_devices();
                 return 0;
