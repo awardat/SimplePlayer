@@ -1999,20 +1999,6 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (!g.pb) { KillTimer(hwnd, 1); return 0; }
-            {   // TEMP 状态记录
-                static std::FILE* sf = std::fopen("sp-gui-state2.txt", "w");
-                if (sf != nullptr) {
-                    std::fprintf(sf, "done=%d end=%d hasnext=%d bnd=%u prod=%llu tot=%llu seq=%llu\\n",
-                                 g.pb->done.load() ? 1 : 0,
-                                 (g.pb->src && g.pb->src->at_end()) ? 1 : 0,
-                                 (g.pb->src && g.pb->src->has_next()) ? 1 : 0,
-                                 (g.pb->src ? g.pb->src->boundary_switches() : 0u),
-                                 (g.pb->src ? static_cast<unsigned long long>(g.pb->src->produced()) : 0ULL),
-                                 (g.pb->src ? static_cast<unsigned long long>(g.pb->src->frame_count()) : 0ULL),
-                                 static_cast<unsigned long long>(g.pb->written.load()));
-                    std::fflush(sf);
-                }
-            }
             if (g.pb->done.load()) {
                 // ★ 可能损坏（审核 C4）：dr_flac 对 CRC 坏帧是"跳过继续"，只会表现为变短。
                 //   这里把它显式说出来，别让用户以为"这首歌就这么长"。
