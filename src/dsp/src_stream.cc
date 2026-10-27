@@ -20,7 +20,7 @@ bool SrcStream::prepare(const ResamplerConfig& config, unsigned channels,
         return false;
     }
     // ★ 源率 == 目标率 ⇒ 真旁通（不建 Resampler）★
-    // 容差口径与 dsp_graph 的 rate_changing() 一致（相对 1e-12）。
+    // 容差口径：相对 1e-12（与"变率判定"一致；原 dsp_graph 已随 2026-10-27 清理删除）。
     bypass_ = std::abs(config.in_rate / config.out_rate - 1.0) <= 1e-12;
     if (bypass_) {
         in_buf_ = ChannelBuffer(channels, max_in_per_pull);

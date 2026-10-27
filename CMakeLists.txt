@@ -7,7 +7,7 @@
 # 与旧仓库（HRPlayer）的关系：文件是从旧仓库**裁剪搬运**来的（见 docs/交接文档.md），
 # 命名空间仍沿用 `hrp::dsp` / `hrp::io` / `hrp::core`，方便两边对照。
 #
-# 刻意不做的事：不引入 Google Highway（旧仓库证明可以关掉；见 SP_USE_HIGHWAY 注释）、
+# 刻意不做的事：不引入 Google Highway（2026-10-27 清理：Highway 后端代码已删）、
 # 依赖边界（2026-10-26 更新）：DSD/DoP **已实现**、电平表**已实现**（只读）；
 # 仍然不引入：SDM 调制、EQ、耳机曲线、滤波器菜单 —— 见 AGENTS.md §1 的"已明确丢弃"清单。
 # （原 M3 已取消：HQPlayer 系数不可观察 ⇒ 复刻不可验收；理由见 README §2）。
@@ -61,14 +61,11 @@ add_library(sp_core STATIC
     # dsp：链路骨架
     src/dsp/channel_buffer.cc
     src/dsp/dsp_state.cc
-    src/dsp/dsp_graph.cc
     # dsp：滤波器与重采样（M3 主线的主体）
     src/dsp/filter_design.cc
-    src/dsp/fir_stage.cc
-    src/dsp/fir_kernel_fallback.cc   # 标量内核；启用 Highway 时改编译 fir_kernel.cc
+    src/dsp/fir_kernel.cc   # FIR 点积内核（唯一实现）
     src/dsp/resampler.cc
     src/dsp/src_stream.cc
-    src/dsp/resampler_stage.cc
     src/dsp/fft.cc
     # io：读取器（WAV 自建、FLAC 走 dr_flac）+ 输出（WASAPI 独占）
     src/io/wav_reader.cc
@@ -100,25 +97,6 @@ endif()
 set_source_files_properties(third_party/dr_flac_impl.cc PROPERTIES COMPILE_OPTIONS "-w")
 
 # -----------------------------------------------------------------------------
-# SP_USE_HIGHWAY（默认 OFF，建议先不做）
-#   旧仓库的实测结论：关掉 Highway 是**纯构建选项**（调用方无需条件编译，
-#   因为 fir_kernel_fallback.cc 提供完整 API）。开启前先量一遍 DSP 余量。
-#   启用方式：把上面的 fir_kernel_fallback.cc 换成 fir_kernel.cc，并加：
-#     include(FetchContent)
-#     FetchContent_Declare(highway GIT_REPOSITORY https://github.com/google/highway.git
-#                          GIT_TAG 1.3.0 GIT_SHALLOW TRUE)
-#     FetchContent_MakeAvailable(highway)
-#     target_sources(sp_core PRIVATE src/dsp/fir_kernel.cc)
-#     target_include_directories(sp_core PRIVATE src/dsp)
-#     target_link_libraries(sp_core PRIVATE hwy)
-#     target_compile_definitions(sp_core PRIVATE
-#         HRP_HAVE_HIGHWAY=1 HWY_TARGET_INCLUDE="fir_kernel.cc")
-#   注意 fir_kernel.cc **不能有 include guard**（foreach_target 会重复包含它）。
-# -----------------------------------------------------------------------------
-option(SP_USE_HIGHWAY "启用 Highway SIMD 后端（默认关闭）" OFF)
-if(SP_USE_HIGHWAY)
-    message(FATAL_ERROR "SP_USE_HIGHWAY 默认关闭：启用前请按上面的注释改源文件清单并量余量")
-endif()
 
 # -----------------------------------------------------------------------------
 # 工具
@@ -164,12 +142,10 @@ add_executable(sp-tests
     tests/test_resampler.cpp
     tests/test_wav_reader.cpp
     tests/test_pcm_format.cpp
-    tests/test_true_peak.cpp
     tests/test_analysis.cpp
     tests/test_fft.cpp
     tests/test_console.cpp
     tests/test_file_offset.cpp
-    tests/test_dsp_chain.cpp
     tests/test_resampler_contract.cpp
     tests/test_md5.cpp
     tests/test_bounded_call.cpp
@@ -191,7 +167,6 @@ add_executable(sp-tests
     tests/test_engine.cpp
     tests/test_state_store.cpp
     tests/test_level_meter.cpp
-    tests/test_playlist_source.cpp
     tests/test_dsd_carrier_report.cpp
     tests/test_media_naming.cpp
     tests/test_tags.cpp
@@ -222,7 +197,7 @@ set(SP_VERSION_MINOR 8)
 target_compile_definitions(simpleplayer PRIVATE
     "SP_VERSION_STR=\"v${SP_VERSION_MAJOR}.${SP_VERSION_MINOR}\"")
 
-set(SP_TEST_CASE_COUNT 235)
+set(SP_TEST_CASE_COUNT 219)
 add_test(NAME sp-tests COMMAND sp-tests)
 set_tests_properties(sp-tests PROPERTIES
     PASS_REGULAR_EXPRESSION "用例 ${SP_TEST_CASE_COUNT} 个，失败 0 个")

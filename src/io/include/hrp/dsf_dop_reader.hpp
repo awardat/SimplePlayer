@@ -46,10 +46,6 @@ class DsfDopReader {
     // ★ 尾部残余（2026-10-26 审核 C9）★ 不足一个 DoP 帧的位会被丢弃，必须能自报
     [[nodiscard]] bool ended_short() const noexcept { return stream_.ended_short(); }
     [[nodiscard]] std::uint64_t dropped_bits() const noexcept { return stream_.dropped_bits(); }
-    // ★ 无缝拼接的标记相位（2026-10-26）★ 下一首必须接着上一首的奇偶，否则边界会连出两个 0x05
-    [[nodiscard]] std::uint64_t marker_phase() const noexcept { return stream_.marker_phase(); }
-    [[nodiscard]] std::uint64_t marker_phase_at_end() const noexcept { return stream_.marker_phase_at_end(); }
-    void set_marker_phase(std::uint64_t phase) noexcept { stream_.set_marker_phase(phase); }
     // ★ 24 位（DoP 的字宽）★
     [[nodiscard]] unsigned bits() const noexcept { return 24u; }
     [[nodiscard]] std::size_t frame_count() const noexcept {

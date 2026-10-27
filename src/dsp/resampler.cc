@@ -1,3 +1,4 @@
+#include <hrp/fir_kernel.hpp>
 #include <hrp/resampler.hpp>
 #include <string>
 #include <cstdio>
@@ -251,12 +252,12 @@ std::size_t Resampler::required_out_capacity(std::size_t in_frames) const noexce
 }
 
 double Resampler::dot_phase(std::size_t phase, const double* base) const noexcept {
-    const double* c = rev_.data() + phase * taps_;
-    double s = 0.0;
-    for (std::size_t t = 0; t < taps_; ++t) {
-        s += c[t] * base[t];
-    }
-    return s;
+    // ★ 交给 FIR 内核（2026-10-27 清理）★
+    //   以前这里自己写了一遍点积循环，于是 `fir_kernel*` 整个文件**没有任何生产调用者**
+    //   （只有测试在测它）—— 文档却写着"热路径直接交给 SIMD"，属于说一套做一套。
+    //   现在真的走内核：`fir_dot` 在标量后端下就是同一个循环（顺序也相同 ⇒ 结果逐位一致）；
+    //   将来若要向量化，改这一处（或给 `fir_dot` 加后端）即可，不用再动重采样逻辑。
+    return fir_dot(rev_.data() + phase * taps_, base, taps_);
 }
 
 std::size_t Resampler::process(const ChannelBuffer& in, std::size_t in_frames, ChannelBuffer& out,

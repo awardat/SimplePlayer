@@ -95,17 +95,6 @@ class Reader {
     [[nodiscard]] std::uint64_t dop_dropped_bits() const noexcept {
         return kind_ == "DSF/DoP" ? dop_.dropped_bits() : 0;
     }
-    // ★ DoP 标记相位（无缝拼接用；非 DoP 恒 0）★
-    // ★ 这一首**读完时**的相位（拼下一首必须用它：预读会提前读，当前相位不等于结束相位）★
-    [[nodiscard]] std::uint64_t dop_marker_phase_at_end() const noexcept {
-        return kind_ == "DSF/DoP" ? dop_.marker_phase_at_end() : 0;
-    }
-    [[nodiscard]] std::uint64_t dop_marker_phase() const noexcept {
-        return kind_ == "DSF/DoP" ? dop_.marker_phase() : 0;
-    }
-    void set_dop_marker_phase(std::uint64_t phase) noexcept {
-        if (kind_ == "DSF/DoP") { dop_.set_marker_phase(phase); }
-    }
 
     std::size_t read_frames(hrp::dsp::ChannelBuffer& out, std::size_t max_frames) {
         if (kind_ == "DSF/DoP") { return dop_.read_frames(out, max_frames); }
@@ -158,40 +147,11 @@ class Source {
     // 约束（硬性）：**采样率 / 声道 / 位深 / 是否 DSD 必须完全一致**。
     // 独占模式的格式是锁死的，格式一变就必须重开设备 ⇒ 那种情况调用方要**明确说出来**，
     // 库层不偷偷降级、也不假装无缝。
-    // ★ 注意（2026-10-27）：产品里**已不再调用**这个能力 ★
-    //   无缝播放（预读下一曲 + 跨边界拼接）已按用户口径移除 —— 实测收益（消除一块以内的间隙）
-    //   抵不过代价（DoP 噼啪、ASIO 间隔变差、以及"边界短块"带来的额外复杂度）。
-    //   代码与判据保留：它被测例覆盖着，删掉它要动 take() 的热路径，风险大于收益；
-    //   若将来重启，先补"转储与释放重开路径逐字节一致"这条判据。
-    [[nodiscard]] bool attach_next(std::unique_ptr<Source> next, std::string* error) {
-        if (next == nullptr) {
-            if (error != nullptr) { *error = "下一曲为空"; }
-            return false;
-        }
-        if (next->channels() != channels() || next->rate() != rate() ||
-            next->bits() != bits() || next->is_dsd() != is_dsd()) {
-            if (error != nullptr) {
-                *error = "格式不一致（当前 " + std::to_string(rate()) + "Hz/" +
-                         std::to_string(channels()) + "ch/" + std::to_string(bits()) + "位" +
-                         (is_dsd() ? "/DSD" : "") + "，下一曲 " + std::to_string(next->rate()) +
-                         "Hz/" + std::to_string(next->channels()) + "ch/" +
-                         std::to_string(next->bits()) + "位" + (next->is_dsd() ? "/DSD" : "") +
-                         "）⇒ 不能无缝，必须重开设备";
-            }
-            return false;
-        }
-        next->set_block_frames(block_frames_);
-        // ★ DoP 拼接：标记相位必须**接着上一首**（2026-10-26）★
-        //   DoP 规范要求 0x05/0xFA 严格交替；若下一首从相位 0 重来，
-        //   边界两侧可能连着两个相同标记 ⇒ 接收端掉出 DoP 锁（出噪声）。
-        if (is_dsd()) { next->set_dop_phase(reader_->dop_marker_phase_at_end()); }
-        next->prefetch();
-        next_ = std::move(next);
-        return true;
-    }
-    [[nodiscard]] bool has_next() const noexcept { return next_ != nullptr; }
-    // 越过曲边界的次数：界面据此把"当前曲"切到下一首（audio 已经过去了，显示可以晚一点）
-    [[nodiscard]] unsigned boundary_switches() const noexcept { return boundary_switches_; }
+    // ★ 跨曲拼接已移除（2026-10-27 清理）★
+    //   无缝播放这个功能整体被移除后，`attach_next` / `has_next` / `boundary_switches` 与
+    //   DoP 相位种子都**没有任何产品调用者**了（只剩测试在测）。按"不留孤儿代码"的口径删掉。
+    //   若将来重启无缝：先读计划 §10.53–§10.58 的实测教训（DoP 相位要在**读完时**接、
+    //   边界尾块不满一块会被独占设备拒绝），并先补"与释放重开路径逐字节一致"的判据。
     [[nodiscard]] const std::string& kind() const noexcept { return reader_->kind(); }
     [[nodiscard]] unsigned channels() const noexcept { return reader_->channels(); }
     [[nodiscard]] unsigned rate() const noexcept { return reader_->rate(); }
@@ -202,8 +162,6 @@ class Source {
     // ★ 曲末"少读了帧" ⇒ 可能损坏（FLAC 特有；其它格式暂无对应判据，明确说 false）★
     [[nodiscard]] bool ended_short() const noexcept { return reader_->ended_short(); }
     [[nodiscard]] std::uint64_t dop_dropped_bits() const noexcept { return reader_->dop_dropped_bits(); }
-    void set_dop_phase(std::uint64_t phase) noexcept { reader_->set_dop_marker_phase(phase); }
-    [[nodiscard]] std::uint64_t dop_phase() const noexcept { return reader_->dop_marker_phase(); }
 
     // 分配预读块（帧数须不小于实时路径单次取用的量）
     void set_block_frames(std::size_t n) {
@@ -222,9 +180,7 @@ class Source {
             eof_ = true;
             front_frames_ = 0;
             front_pos_ = 0;
-            // ★ 无缝的关键一步 ★：当前曲读到尽头 ⇒ **在同一次 top_up 里**接上下一曲。
-            //   如果等到下一次 take() 再切，中间会漏掉一个块（听起来就是一跳）。
-            adopt_next_if_any();
+            // 曲已到尽头：标记 eof，交给调用方收尾（跨曲拼接已移除）
             return;
         }
         front_frames_ = got;
@@ -253,8 +209,6 @@ class Source {
                 continue;
             }
             if (eof_) {
-                // 走到这里说明 adopt 已经在 prefetch 里做过了（或者下一曲也是空的）
-                if (next_ != nullptr) { adopt_next_if_any(); continue; }
                 break;
             }
             break;   // 当前块空但要等 top_up()（实时路径不做 I/O）
@@ -275,23 +229,6 @@ class Source {
     }
 
   private:
-    // 把 next_ 的整个状态搬进来（当前曲 = 下一曲），并清空 next_
-    void adopt_next_if_any() {
-        if (next_ == nullptr) { return; }
-        Source* n = next_.get();
-        reader_ = std::move(n->reader_);
-        front_ = std::move(n->front_);
-        block_frames_ = n->block_frames_;
-        front_frames_ = n->front_frames_;
-        front_pos_ = n->front_pos_;
-        eof_ = n->eof_;
-        path_ = n->path_;
-        next_.reset();
-        ++boundary_switches_;
-        // 新曲的块如果还没装（空文件/已读完），这里补一次（仍在 I/O 上下文里）
-        if (front_pos_ >= front_frames_ && !eof_) { prefetch(); }
-    }
-
     std::unique_ptr<Reader> reader_;   // unique_ptr：无缝播放时整块搬走（Reader 持有 FILE*，不可拷贝）
     hrp::dsp::ChannelBuffer front_;
     std::size_t block_frames_ = 0;
@@ -301,8 +238,6 @@ class Source {
     std::uint64_t produced_ = 0;
     std::size_t starvation_ = 0;
     std::string path_;
-    std::unique_ptr<Source> next_;        // 已预读的下一曲（格式必须一致）
-    unsigned boundary_switches_ = 0;
 };
 
 }  // namespace hrp::player

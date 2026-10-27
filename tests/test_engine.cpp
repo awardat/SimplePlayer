@@ -289,15 +289,13 @@ HRP_TEST(engine_fails_loudly) {
     HRP_CHECK(werr == "假设备：写入失败");
 }
 
-// ★ 边界处必须"凑满一块"再提交（2026-10-27）★
+// ★ 曲中必须"凑满一块"再提交，曲末短块被拒时补静音（2026-10-27 清理后重写）★
 //
-// 这是 WASAPI DoP 无缝卡住那个缺陷的单测版：真设备（独占）的 GetBuffer 只接受**整块**；
-// 拼接两首时前一首的**尾块**不满一块，旧实现直接交出去 ⇒ 设备拒绝 ⇒ `tick` 返回 false
-// ⇒ 上层当成"曲终"（实测：已送出停在 1,746,360，而源已产出 1,763,328）。
-// 判据：**曲中**不许出现"不足整块"的写入；曲末那一次允许（并会补静音重试）。
-HRP_TEST(engine_accumulates_partial_block_at_boundary) {
-    const std::string wav = make_ramp_wav(100, "blk_a");
-    const std::string wav2 = make_ramp_wav(60, "blk_b");
+// 背景：独占模式的 GetBuffer 只接受**整块**；尾块不满一块会被拒。
+// 以前这个用例靠"跨曲拼接"造出边界，拼接功能移除后改成用**单个不整除块长**的文件来钉同一件事：
+// 160 帧、块 64 ⇒ 两次整块，最后一次 32 帧（被拒 ⇒ 补 32 帧静音后成功）。
+HRP_TEST(engine_pads_tail_when_device_rejects_short_block) {
+    const std::string wav = make_ramp_wav(160, "blk_tail");
     hrp::player::Source src;
     std::string err;
     HRP_CHECK_EQ(src.open(wav, &err), true);
@@ -308,43 +306,28 @@ HRP_TEST(engine_accumulates_partial_block_at_boundary) {
     HRP_CHECK_EQ(eng.prepare(64, &err), true);
     HRP_CHECK_EQ(eng.play(&err), true);
 
-    hrp::player::Source nxt;
-    HRP_CHECK_EQ(nxt.open(wav2, &err), true);
-    HRP_CHECK_EQ(src.attach_next(std::make_unique<hrp::player::Source>(std::move(nxt)), &err), true);
-
     int guard = 0;
     while (eng.tick(&err)) {
         if (++guard > 100000) { break; }
     }
-    // ★ 关键：跨边界的那两块都必须是**整块**（64 + 64），不能被拆成 100 + 60 的短块 ★
-    HRP_CHECK(sink.writes.size() >= 2);
-    HRP_CHECK_EQ(sink.writes[0], 64u);
-    HRP_CHECK_EQ(sink.writes[1], 64u);
-    // 曲中零拒绝：只有曲末那一次短块会被拒（然后补静音重试成功）
-    HRP_CHECK_EQ(sink.rejected <= 1u, true);
-    // 总量：160 帧音频 + 补齐到 192（32 帧静音），一格不少
-    HRP_CHECK_EQ(sink.audio_frames, 192u);
-    HRP_CHECK_EQ(eng.stats().tail_padded_frames, 32u);
-    // 前 160 帧逐样值连续：**两首各自从 0 起坡**，所以按段比（不是单条 ramp）
+    // 三次提交都必须**整块**：64 + 64 + 64（最后一次是真 32 帧 + 补 32 帧静音）
+    HRP_CHECK(sink.writes.size() == 3u);
+    for (std::size_t i = 0; i < sink.writes.size(); ++i) { HRP_CHECK_EQ(sink.writes[i], 64u); }
+    HRP_CHECK_EQ(sink.rejected, 1u);                       // 只有曲末那一次被拒
+    HRP_CHECK_EQ(sink.audio_frames, 192u);                 // 160 音频 + 32 静音
+    HRP_CHECK_EQ(eng.stats().tail_padded_frames, 32u);      // 补了多少要自报
+    // 前 160 帧逐样值等于源
     bool ramp_ok = (sink.left.size() >= 160);
-    for (std::size_t i = 0; ramp_ok && i < 100; ++i) {
-        const double want = static_cast<double>(i) / 32768.0;   // 第一首 100 帧
+    for (std::size_t i = 0; ramp_ok && i < 160; ++i) {
+        const double want = static_cast<double>(i) / 32768.0;
         if (std::abs(sink.left[i] - want) > 1e-12) { ramp_ok = false; }
     }
-    for (std::size_t i = 0; ramp_ok && i < 60; ++i) {
-        const double want = static_cast<double>(i) / 32768.0;   // 第二首 60 帧，从 0 重新起坡
-        if (std::abs(sink.left[100 + i] - want) > 1e-12) { ramp_ok = false; }
-    }
     HRP_CHECK_EQ(ramp_ok, true);
-    // 补出来的部分是静音（不是脏数据）
-    for (std::size_t i = 160; i < sink.left.size(); ++i) {
-        if (sink.left[i] != 0.0) { HRP_CHECK_EQ(sink.left[i], 0.0); break; }
-    }
+    // 补出来的是静音
+    for (std::size_t i = 160; i < sink.left.size(); ++i) { HRP_CHECK_EQ(sink.left[i], 0.0); }
 }
 
-// ★ 设备**接受**短块时**不许**补静音（保持"逐位不多不少"）★
-// 这是上面那条的另一半：补静音只是"设备只收整块"时的退路，不能变成默认行为，
-// 否则每个文件末尾都多出静音，位精确就不成立了。
+// ★ 设备**接受**短块时不许补静音（保持"逐位不多不少"）★
 HRP_TEST(engine_does_not_pad_when_short_write_is_accepted) {
     const std::string wav = make_ramp_wav(150, "tail150");
     hrp::player::Source src;
@@ -358,7 +341,7 @@ HRP_TEST(engine_does_not_pad_when_short_write_is_accepted) {
     while (eng.tick(&err)) {
         if (++guard > 100000) { break; }
     }
-    HRP_CHECK_EQ(sink.audio_frames, 150u);      // 一帧不多
+    HRP_CHECK_EQ(sink.audio_frames, 150u);
     HRP_CHECK_EQ(eng.stats().tail_padded_frames, 0u);
     HRP_CHECK_EQ(sink.rejected, 0u);
 }

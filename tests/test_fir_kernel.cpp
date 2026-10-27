@@ -2,7 +2,6 @@
 
 #include "hrp/channel_buffer.hpp"
 #include "hrp/fir_kernel.hpp"
-#include "hrp/fir_stage.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -200,39 +199,6 @@ HRP_TEST(fir_process_block_single_tap_is_scale) {
     }
 }
 
-// 与主路径一致：用 FirStage 处理一段随机信号，输出必须与标量卷积参考一致
-HRP_TEST(fir_stage_output_matches_scalar_convolution) {
-    const std::size_t taps = 23;
-    const std::size_t frames = 300;
-    const std::vector<double> coeffs = random_vec(taps, 123);
-    const std::vector<double> signal = random_vec(frames, 456);
-
-    // 参考：y[n] = Σ_k c[k]·x[n−k]（x 视作前面补零）
-    std::vector<double> ref(frames, 0.0);
-    for (std::size_t n = 0; n < frames; ++n) {
-        double sum = 0.0;
-        for (std::size_t k = 0; k < taps; ++k) {
-            if (n >= k) {
-                sum += coeffs[k] * signal[n - k];
-            }
-        }
-        ref[n] = sum;
-    }
-
-    hrp::dsp::ChannelBuffer in(1, frames);
-    hrp::dsp::ChannelBuffer out(1, frames);
-    std::copy(signal.begin(), signal.end(), in.channel(0));
-
-    auto stage = std::make_shared<hrp::dsp::FirStage>(hrp::dsp::FilterPlan::make(coeffs), 1);
-    stage->prepare(48000.0, 1, frames);
-    stage->process(in, out, frames);
-
-    double worst = 0.0;
-    for (std::size_t n = 0; n < frames; ++n) {
-        worst = std::max(worst, rel_error(out.channel(0)[n], ref[n]));
-    }
-    HRP_CHECK(worst < 1e-15);
-}
 
 // ---------------------------------------------------------------------
 // 运行期降级（§11.3「回退可强制」/ §11.6「每个 ISA 档位各跑一遍」）
