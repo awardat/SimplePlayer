@@ -7,13 +7,6 @@
 namespace hrp::dsp {
 
 // ---------------------------------------------------------------------
-// FilterPlan
-// ---------------------------------------------------------------------
-FilterPlan::FilterPlan(std::vector<double> coeffs) : coeffs_(std::move(coeffs)) {}
-
-std::shared_ptr<const FilterPlan> FilterPlan::make(std::vector<double> coeffs) {
-    return std::shared_ptr<const FilterPlan>(new FilterPlan(std::move(coeffs)));
-}
 
 // ---------------------------------------------------------------------
 // ChannelState

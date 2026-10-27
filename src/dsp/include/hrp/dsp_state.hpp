@@ -16,20 +16,6 @@
 namespace hrp::dsp {
 
 // ---------------------------------------------------------------------
-// 共享的滤波方案：**系数表只存一份**
-//   8ch × 1M 抽头若每通道各存一份 = 内存爆炸。
-// ---------------------------------------------------------------------
-class FilterPlan {
-public:
-    static std::shared_ptr<const FilterPlan> make(std::vector<double> coeffs);
-
-    [[nodiscard]] const double* coeffs() const noexcept { return coeffs_.data(); }
-    [[nodiscard]] std::size_t taps() const noexcept { return coeffs_.size(); }
-
-private:
-    explicit FilterPlan(std::vector<double> coeffs);
-    std::vector<double> coeffs_;
-};
 
 // ---------------------------------------------------------------------
 // 逐通道 DSP 状态：**线性历史窗口**
