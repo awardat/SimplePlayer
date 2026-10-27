@@ -25,6 +25,9 @@ struct EngineStats {
     std::uint64_t written_frames = 0;   // 真正交给设备的**音频**帧
     std::uint64_t idle_frames = 0;      // 暂停期间交给设备的空闲帧
     std::uint64_t starvations = 0;      // 源暂时没数据（≠ 结束）
+    // ★ 曲末补齐的帧数（2026-10-27）★ 独占模式只能整块写，最后不足一块要补静音；
+    //   这个数字让"补了多少"可查（不是偷偷加的）
+    std::uint64_t tail_padded_frames = 0;
     std::uint64_t underruns = 0;        // 设备侧报告（由实现填）
 };
 

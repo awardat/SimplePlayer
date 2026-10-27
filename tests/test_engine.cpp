@@ -84,6 +84,12 @@ struct FakeSink : hrp::player::Sink {
     std::uint64_t opens = 0;
     std::uint64_t closes = 0;
     bool fail_write = false;
+    // ★ 模拟"独占模式只接受整块"（2026-10-27）★ 真设备 GetBuffer 只要整块，
+    //   不足一块直接失败；把这条约束搬进假设备，才能用单测钉住"必须凑满再写"。
+    bool require_full_block = false;
+    std::size_t block = 0;
+    std::vector<std::size_t> writes;   // 每次提交的帧数
+    std::uint64_t rejected = 0;
     // 记录音频样值序列（左声道），用于"逐位/减半"判据
     std::vector<double> left;
     std::vector<double> right;
@@ -101,6 +107,16 @@ struct FakeSink : hrp::player::Sink {
             if (error != nullptr) { *error = "假设备：写入失败"; }
             return false;
         }
+        // 独占语义：曲中只接受整块（曲末的最后一块允许不足）
+        if (require_full_block && block != 0 && frames < block) {
+            if (error != nullptr) {
+                *error = "假设备：独占模式只接受整块（收到 " + std::to_string(frames) +
+                         " 帧，块 " + std::to_string(block) + "）";
+            }
+            ++rejected;
+            return false;
+        }
+        writes.push_back(frames);
         for (std::size_t i = 0; i < frames; ++i) {
             left.push_back(buf.channel(0)[i]);
             right.push_back(buf.channel(1)[i]);
@@ -271,4 +287,78 @@ HRP_TEST(engine_fails_loudly) {
     std::string werr;
     HRP_CHECK_EQ(eng.tick(&werr), false);
     HRP_CHECK(werr == "假设备：写入失败");
+}
+
+// ★ 边界处必须"凑满一块"再提交（2026-10-27）★
+//
+// 这是 WASAPI DoP 无缝卡住那个缺陷的单测版：真设备（独占）的 GetBuffer 只接受**整块**；
+// 拼接两首时前一首的**尾块**不满一块，旧实现直接交出去 ⇒ 设备拒绝 ⇒ `tick` 返回 false
+// ⇒ 上层当成"曲终"（实测：已送出停在 1,746,360，而源已产出 1,763,328）。
+// 判据：**曲中**不许出现"不足整块"的写入；曲末那一次允许（并会补静音重试）。
+HRP_TEST(engine_accumulates_partial_block_at_boundary) {
+    const std::string wav = make_ramp_wav(100, "blk_a");
+    const std::string wav2 = make_ramp_wav(60, "blk_b");
+    hrp::player::Source src;
+    std::string err;
+    HRP_CHECK_EQ(src.open(wav, &err), true);
+    FakeSink sink;
+    sink.require_full_block = true;
+    sink.block = 64;
+    hrp::player::Engine eng(src, sink);
+    HRP_CHECK_EQ(eng.prepare(64, &err), true);
+    HRP_CHECK_EQ(eng.play(&err), true);
+
+    hrp::player::Source nxt;
+    HRP_CHECK_EQ(nxt.open(wav2, &err), true);
+    HRP_CHECK_EQ(src.attach_next(std::make_unique<hrp::player::Source>(std::move(nxt)), &err), true);
+
+    int guard = 0;
+    while (eng.tick(&err)) {
+        if (++guard > 100000) { break; }
+    }
+    // ★ 关键：跨边界的那两块都必须是**整块**（64 + 64），不能被拆成 100 + 60 的短块 ★
+    HRP_CHECK(sink.writes.size() >= 2);
+    HRP_CHECK_EQ(sink.writes[0], 64u);
+    HRP_CHECK_EQ(sink.writes[1], 64u);
+    // 曲中零拒绝：只有曲末那一次短块会被拒（然后补静音重试成功）
+    HRP_CHECK_EQ(sink.rejected <= 1u, true);
+    // 总量：160 帧音频 + 补齐到 192（32 帧静音），一格不少
+    HRP_CHECK_EQ(sink.audio_frames, 192u);
+    HRP_CHECK_EQ(eng.stats().tail_padded_frames, 32u);
+    // 前 160 帧逐样值连续：**两首各自从 0 起坡**，所以按段比（不是单条 ramp）
+    bool ramp_ok = (sink.left.size() >= 160);
+    for (std::size_t i = 0; ramp_ok && i < 100; ++i) {
+        const double want = static_cast<double>(i) / 32768.0;   // 第一首 100 帧
+        if (std::abs(sink.left[i] - want) > 1e-12) { ramp_ok = false; }
+    }
+    for (std::size_t i = 0; ramp_ok && i < 60; ++i) {
+        const double want = static_cast<double>(i) / 32768.0;   // 第二首 60 帧，从 0 重新起坡
+        if (std::abs(sink.left[100 + i] - want) > 1e-12) { ramp_ok = false; }
+    }
+    HRP_CHECK_EQ(ramp_ok, true);
+    // 补出来的部分是静音（不是脏数据）
+    for (std::size_t i = 160; i < sink.left.size(); ++i) {
+        if (sink.left[i] != 0.0) { HRP_CHECK_EQ(sink.left[i], 0.0); break; }
+    }
+}
+
+// ★ 设备**接受**短块时**不许**补静音（保持"逐位不多不少"）★
+// 这是上面那条的另一半：补静音只是"设备只收整块"时的退路，不能变成默认行为，
+// 否则每个文件末尾都多出静音，位精确就不成立了。
+HRP_TEST(engine_does_not_pad_when_short_write_is_accepted) {
+    const std::string wav = make_ramp_wav(150, "tail150");
+    hrp::player::Source src;
+    std::string err;
+    HRP_CHECK_EQ(src.open(wav, &err), true);
+    FakeSink sink;   // 默认：接受短块
+    hrp::player::Engine eng(src, sink);
+    HRP_CHECK_EQ(eng.prepare(64, &err), true);
+    HRP_CHECK_EQ(eng.play(&err), true);
+    int guard = 0;
+    while (eng.tick(&err)) {
+        if (++guard > 100000) { break; }
+    }
+    HRP_CHECK_EQ(sink.audio_frames, 150u);      // 一帧不多
+    HRP_CHECK_EQ(eng.stats().tail_padded_frames, 0u);
+    HRP_CHECK_EQ(sink.rejected, 0u);
 }

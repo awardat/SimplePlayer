@@ -1086,6 +1086,10 @@ bool start_track(int index, std::wstring* why) {
             pb->out_rate = dsf->format().dsd_rate;
             pb->total_seconds = dsf->format().seconds();
             pb->dsf = std::move(dsf);
+            // ★ native DSD 的无缝记账（2026-10-27）★ 少了这三行，预读会去开"第 0 首"
+            pb->current_index = g.sel;
+            pb->dsd_boundary.store(0);
+            pb->dsd_pending.store(-1);
             g.transport.set_total_frames(pb->dsf->format().sample_count);
             pb->worker = std::thread(worker_dsd_native, pb.get());
             g.pb = std::move(pb);

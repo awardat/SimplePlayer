@@ -36,6 +36,8 @@ bool Engine::prepare(std::size_t block_frames, std::string* error) {
         block_ = 1024;
     }
     buf_ = hrp::dsp::ChannelBuffer(src_.channels(), block_);
+    fill_ = hrp::dsp::ChannelBuffer(src_.channels(), block_);
+    pending_frames_ = 0;
     // 两段式：预读第一块（I/O 在这里发生，不在 tick 的拷贝里）
     src_.set_block_frames(block_);
     src_.prefetch();
@@ -57,6 +59,8 @@ bool Engine::prepare_reuse(std::string* error) {
     const std::size_t preferred = sink_.preferred_block();
     block_ = (preferred > 0) ? preferred : (block_ > 0 ? block_ : 1024);
     buf_ = hrp::dsp::ChannelBuffer(src_.channels(), block_);
+    fill_ = hrp::dsp::ChannelBuffer(src_.channels(), block_);
+    pending_frames_ = 0;
     src_.set_block_frames(block_);
     src_.prefetch();
     // 位置/统计从零起算（新曲目）
@@ -97,6 +101,7 @@ void Engine::stop() noexcept {
     transport_.stop();
     gate_.resume();
     level_.reset();   // 停止后界面立刻归零，不要留着最后一块的峰值
+    pending_frames_ = 0;   // 停止时丢弃未提交的余量（它是"还没送出去"的，不是丢音频）
     if (open_) {
         sink_.close();
         open_ = false;
@@ -131,32 +136,43 @@ bool Engine::tick(std::string* error) {
     //   `top_up()` 只做 I/O、`take()` 只拷贝，**一个样值都不动**。
     //   源率 == 目标率时 `SrcStream` 内部是**真旁通**（不建 Resampler、不卷积、不引入延迟），
     //   所以"选了几倍但正好相等"不会偷偷加一级滤波。
-    std::size_t got = gate_.fill(
-        buf_, block_,
-        [this](hrp::dsp::ChannelBuffer& d, std::size_t want) -> std::size_t {
-            if (src_stream_) {
-                auto pull = [this](hrp::dsp::ChannelBuffer& dst, std::size_t n) -> std::size_t {
-                    src_.top_up();               // I/O 只在这里发生
-                    return src_.take(dst, n);
-                };
-                if (src_.at_end()) { src_stream_->mark_input_end(); }
-                return src_stream_->fill(pull, d, want);
-            }
-            src_.top_up();                       // I/O 只在这里发生
-            return src_.take(d, want);            // 只拷贝
-        },
-        [this](hrp::dsp::ChannelBuffer& d, std::size_t want) {
-            (void)d;
-            (void)want;
-            // 空实现：真正的空闲帧由 Sink 生成（它知道自己是 PCM / DoP / DSD）
-        });
-
+    // ★ 取数：先攒在 `fill_`（临时），再拷进 `buf_` 的未满部分（2026-10-27）★
+    //   为什么要临时缓冲：`take()` 只能从 0 开始写，不能写到 `buf_` 的偏移上。
+    //   为什么不能直接提交短块：独占模式的 GetBuffer 只接受整块，短块会被拒 ⇒ tick 返回 false
+    //   ⇒ 上层当成曲终（实测 DoD 拼接时 已送出 停在 1,746,360，而源已产出 1,763,328）。
     if (transport_.paused()) {
-        // ② 暂停：交给 Sink 出空闲帧（语义 A：设备保持打开、不取源、位置冻结）
-        stats_.idle_frames += static_cast<std::uint64_t>(got);
-        if (!sink_.write_idle(got, error)) { return false; }
+        // 暂停：交给 Sink 出空闲帧（语义 A：设备保持打开、不取源、位置冻结）
+        const std::size_t idle_n = block_ - pending_frames_;
+        stats_.idle_frames += static_cast<std::uint64_t>(idle_n);
+        if (!sink_.write_idle(idle_n, error)) { return false; }
         return true;
     }
+    const std::size_t want = block_ - pending_frames_;
+    const std::size_t got_now = gate_.fill(
+        fill_, want,
+        [this](hrp::dsp::ChannelBuffer& d, std::size_t n) -> std::size_t {
+            if (src_stream_) {
+                auto pull = [this](hrp::dsp::ChannelBuffer& dst, std::size_t m) -> std::size_t {
+                    src_.top_up();               // I/O 只在这里发生
+                    return src_.take(dst, m);
+                };
+                if (src_.at_end()) { src_stream_->mark_input_end(); }
+                return src_stream_->fill(pull, d, n);
+            }
+            src_.top_up();                       // I/O 只在这里发生
+            return src_.take(d, n);              // 只拷贝
+        },
+        [](hrp::dsp::ChannelBuffer& d, std::size_t n) { (void)d; (void)n; });
+    if (got_now > 0) {
+        for (unsigned c = 0; c < buf_.channels(); ++c) {
+            std::memcpy(buf_.channel(c) + pending_frames_, fill_.channel(c),
+                        got_now * sizeof(double));
+        }
+        pending_frames_ += got_now;
+    }
+    // 未满一块且源还没结束 ⇒ 本轮不提交（下一轮接着攒）
+    if (pending_frames_ < block_ && !src_.at_end()) { return true; }
+    std::size_t got = pending_frames_;
 
     if (got == 0) {
         // 源暂时没数据：如果是**真的结束**（且块已排空）⇒ 曲终
@@ -185,9 +201,30 @@ bool Engine::tick(std::string* error) {
     level_.measure(buf_, got);
 
     // ④ 提交
-    if (!sink_.write(buf_, got, error)) { return false; }
+    // ★ 提交；若设备拒绝短块（独占模式只收整块）且已到曲末 ⇒ 补静音重试一次 ★
+    //   顺序很重要：**先按原样写**（保持"逐位不多不少"），只有被拒才补 —— 
+    //   否则每个文件末尾都会被加上静音，位精确就不成立了。
+    bool wrote = sink_.write(buf_, got, error);
+    if (!wrote && src_.at_end() && got > 0 && got < block_) {
+        const std::size_t pad = block_ - got;
+        const std::size_t filled = src_.idle_frames(fill_, pad);   // DoP 用合法空帧；PCM 返回 0
+        for (unsigned c = 0; c < buf_.channels(); ++c) {
+            if (filled == pad) {
+                std::memcpy(buf_.channel(c) + got, fill_.channel(c), pad * sizeof(double));
+            } else {
+                std::memset(buf_.channel(c) + got, 0, pad * sizeof(double));
+            }
+        }
+        wrote = sink_.write(buf_, block_, error);
+        if (wrote) {
+            got = block_;   // 真正送出去的是整块（多出来的是静音）
+            stats_.tail_padded_frames += static_cast<std::uint64_t>(pad);
+        }
+    }
+    if (!wrote) { return false; }
     stats_.written_frames += static_cast<std::uint64_t>(got);
     transport_.advance(static_cast<std::uint64_t>(got));
+    pending_frames_ = 0;   // 本块已提交
     return true;
 }
 

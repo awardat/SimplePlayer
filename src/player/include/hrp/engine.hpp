@@ -97,6 +97,14 @@ class Engine {
     EngineStats stats_;
     std::size_t block_ = 0;
     bool open_ = false;
+    // ★ 凑满一块再提交（2026-10-27）★ 独占模式的 GetBuffer 只接受**整块**；
+    //   无缝拼接时前一首的尾块不满一块，直接写会被拒 ⇒ `tick` 返回 false ⇒ 上层当成曲终
+    //   （实测：DoP 拼接时 已送出 停在 1,746,360，而源已产出 1,763,328）。
+    //   做法：从源取到的样值先攒在 `pending_` 里，攒满 `block_` 才提交；曲末（源已尽）允许短块。
+    hrp::dsp::ChannelBuffer fill_;      // 临时：take() 只能从 0 写，再拷进 buf_ 的偏移处
+    // 注：`buf_` 本身就是"攒满一块"的缓冲（capacity = block_），pending_frames_ 是它已填多少。
+    std::size_t pending_frames_ = 0;
+    std::uint64_t tail_padded_frames_ = 0;   // 曲末补齐了多少帧（自报用：不是偷偷加的）
     // ★ 曲末（源已取尽）★ 2026-10-26：**不在这里关设备** —— 关设备的代价是本机 ~4 秒，
     //   而 GUI 的无缝切曲正要复用这台设备。关设备交给 owner 的 stop()。
     bool at_end_ = false;
