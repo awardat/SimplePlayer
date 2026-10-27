@@ -964,7 +964,7 @@ void worker_dsd_native(Playback* p) {
 //     · ASIO：native 已能接上但间隔仍明显；ASIO **FLAC 反而更差**（间隔变大）
 //       ⇒ **默认关**。
 //   三条都能用环境变量单独打开，方便换声卡时逐条试：
-//     SP_GAPLESS_DSD=1（DoP/native）、SP_GAPLESS_ASIO=1（ASIO PCM）。
+//     SP_GAPLESS_DSD=1（DoP/native 默认关）；ASIO PCM 默认开、`SP_GAPLESS_ASIO=0` 可关。
 bool gapless_active() {
     if (!g.gapless) { return false; }
     if (g.pb == nullptr) { return false; }
@@ -972,14 +972,17 @@ bool gapless_active() {
         const char* v = std::getenv("SP_GAPLESS_DSD");
         return v != nullptr && v[0] == '1';
     }();
-    static const bool allow_asio = [] {
-        const char* v = std::getenv("SP_GAPLESS_ASIO");
-        return v != nullptr && v[0] == '1';
-    }();
     if (g.pb->native_dsd || (g.pb->src != nullptr && g.pb->src->is_dsd())) {
         return allow_dsd ? true : false;
     }
-    if (g.pb->use_asio) { return allow_asio ? true : false; }
+    // ★ ASIO PCM **默认开**（2026-10-27 更正）★ 它是前几版里完成度最好的一条；
+    //   上一版我把它一起关掉，用户听到的"变差"其实是功能被关，不是退化。
+    //   `SP_GAPLESS_ASIO=0` 可单独关掉做 A/B。
+    static const bool deny_asio = [] {
+        const char* v = std::getenv("SP_GAPLESS_ASIO");
+        return v != nullptr && v[0] == '0';
+    }();
+    if (g.pb->use_asio) { return !deny_asio; }
     return true;   // WASAPI PCM：默认开（已实测）
 }
 bool switch_track_inplace(int index, std::wstring* why) {
