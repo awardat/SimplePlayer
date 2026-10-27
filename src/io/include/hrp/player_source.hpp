@@ -96,6 +96,10 @@ class Reader {
         return kind_ == "DSF/DoP" ? dop_.dropped_bits() : 0;
     }
     // ★ DoP 标记相位（无缝拼接用；非 DoP 恒 0）★
+    // ★ 这一首**读完时**的相位（拼下一首必须用它：预读会提前读，当前相位不等于结束相位）★
+    [[nodiscard]] std::uint64_t dop_marker_phase_at_end() const noexcept {
+        return kind_ == "DSF/DoP" ? dop_.marker_phase_at_end() : 0;
+    }
     [[nodiscard]] std::uint64_t dop_marker_phase() const noexcept {
         return kind_ == "DSF/DoP" ? dop_.marker_phase() : 0;
     }
@@ -175,7 +179,7 @@ class Source {
         // ★ DoP 拼接：标记相位必须**接着上一首**（2026-10-26）★
         //   DoP 规范要求 0x05/0xFA 严格交替；若下一首从相位 0 重来，
         //   边界两侧可能连着两个相同标记 ⇒ 接收端掉出 DoP 锁（出噪声）。
-        if (is_dsd()) { next->set_dop_phase(reader_->dop_marker_phase()); }
+        if (is_dsd()) { next->set_dop_phase(reader_->dop_marker_phase_at_end()); }
         next->prefetch();
         next_ = std::move(next);
         return true;

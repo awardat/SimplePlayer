@@ -232,3 +232,61 @@ HRP_TEST(playlist_source_dop_marker_phase_continues) {
     std::filesystem::remove(pa, ec);
     std::filesystem::remove(pb, ec);
 }
+
+// ★ DoP 相位必须按"这一首**读完时**的相位"接，不是"attach 时的相位"（2026-10-27）★
+//
+// 为什么单列：标记是在**打包进缓冲时**写死的，而 `attach_next` 通常发生在边界前 ~2 秒。
+// 如果直接拿 `marker_phase()`（当前已读到的相位），就会算错奇偶 —— 实测症状是
+// 边界两侧标记相同 ⇒ 接收端掉出 DoP 锁 ⇒ 只剩"间断的噼啪声"。
+// 判据：第一首 **4** 帧（偶数⇒结束相位 0）、第二首 3 帧；预读块故意设小（2 帧）让 attach 发生在中途，
+// 再检查跨边界那一对标记仍交替。
+HRP_TEST(playlist_source_dop_phase_uses_end_of_stream_parity) {
+    const std::string pa = build_dop_fixture("hrp_dop_ph_a.dsf", 4096, 3, 0x96);   // 3 帧（奇数）
+    const std::string pb = build_dop_fixture("hrp_dop_ph_b.dsf", 4096, 3, 0x96);
+    HRP_CHECK_EQ(pa.empty(), false);
+    HRP_CHECK_EQ(pb.empty(), false);
+    if (pa.empty() || pb.empty()) { return; }
+
+    pl::Source src;
+    std::string err;
+    HRP_CHECK_EQ(src.open(pa, &err), true);
+    src.set_block_frames(2);      // 小块 ⇒ attach 会发生在读到中途（相位已不是 0）
+    src.prefetch();
+    pl::Source nxt;
+    HRP_CHECK_EQ(nxt.open(pb, &err), true);
+    // ★ 第一首共 **3** 帧（奇数）：prefetch(2 帧) 之后"当前相位"= 0，
+    //   而"读完时的相位"= (2 + 1) % 2 = 1 ⇒ 两者不同，判据才有牙 ★
+    HRP_CHECK_EQ(src.attach_next(std::make_unique<pl::Source>(std::move(nxt)), &err), true);
+    hrp::dsp::ChannelBuffer out(2, 2);
+    std::vector<double> got;
+    std::size_t first_after = 0;
+    unsigned prev_sw = 0;
+    bool crossed = false;
+    for (int guard = 0; guard < 1000; ++guard) {
+        if (src.at_end()) { break; }
+        src.top_up();
+        const std::size_t n = src.take(out, 2);
+        for (std::size_t i = 0; i < n; ++i) {
+            const unsigned sw = src.boundary_switches();
+            if (sw > prev_sw && !crossed) { first_after = got.size(); crossed = true; }
+            prev_sw = sw;
+            got.push_back(out.channel(0)[i]);
+        }
+        if (crossed && got.size() > first_after + 2) { break; }
+    }
+    HRP_CHECK_EQ(crossed, true);
+    if (!crossed || first_after == 0) { return; }
+    auto marker_at = [&got](std::size_t idx) {
+        const auto word = static_cast<std::uint32_t>(std::llround(got[idx] * 8388608.0));
+        return static_cast<unsigned>((word >> 16) & 0xFFu);
+    };
+    const unsigned m_last = marker_at(first_after - 1);
+    const unsigned m_first = marker_at(first_after);
+    HRP_CHECK((m_last == 0x05u || m_last == 0xFAu));
+    HRP_CHECK((m_first == 0x05u || m_first == 0xFAu));
+    HRP_CHECK(m_last != m_first);   // ← 用"当前相位"接就会在这里红
+
+    std::error_code ec;
+    std::filesystem::remove(pa, ec);
+    std::filesystem::remove(pb, ec);
+}

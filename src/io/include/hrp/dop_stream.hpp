@@ -88,6 +88,14 @@ class DsfDopStream {
     //   边界两侧可能连着两个 0x05 ⇒ 接收端掉出 DoP 锁（出噪声）。
     //   所以"下一首"必须**接着上一首的相位**开始（相位只需奇偶，取模 2）。
     [[nodiscard]] std::uint64_t marker_phase() const noexcept { return phase_ % 2u; }
+    // ★ 拼下一首时该从哪个相位开始（2026-10-27 修）★
+    //   标记是在**打包进缓冲时**就写死的，所以这条流"输出完"时的相位 = 全部读完时的相位。
+    //   预读会提前读，因此 attach 时不能用"当前 phase"，必须用 **phase + 剩余帧数**（取奇偶）。
+    //   实测症状：按当前 phase 接 ⇒ 边界两侧标记可能相同 ⇒ 接收端掉出 DoP 锁 ⇒ 只剩噼啪声。
+    [[nodiscard]] std::uint64_t marker_phase_at_end() const noexcept {
+        const std::uint64_t left = (total_frames_ > frames_read_) ? (total_frames_ - frames_read_) : 0;
+        return (phase_ + left) % 2u;
+    }
     void set_marker_phase(std::uint64_t phase) noexcept { phase_ = phase % 2u; }
     [[nodiscard]] std::uint64_t frames_read() const noexcept { return frames_read_; }
     [[nodiscard]] bool at_end() const noexcept { return frames_read_ >= total_frames_; }
