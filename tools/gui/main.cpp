@@ -956,9 +956,31 @@ void worker_dsd_native(Playback* p) {
 //   ★ 2026-10-26 变更：设备复用已修好（位深守卫 + 曲末不关设备），
 //   所以 WASAPI 也能无缝 —— 无缝靠的是"源层拼接"（Source::attach_next），
 //   与"切曲是否复用设备"是两件事。
+// ★ "无缝现在到底对**这一条路径**生效吗" ★（2026-10-27 收紧）
+//   实机结论分三档：
+//     · WASAPI PCM：**已验证无缝**（已送出跨边界连续增长，无欠载）⇒ 默认开；
+//     · WASAPI DoP：接下一首后驱动面板在 PCM/DoP 之间**快速跳动**、只剩噼啪声
+//       ⇒ **默认关**（退回"释放重开"，虽然有几秒间隔，但不会出错）；
+//     · ASIO：native 已能接上但间隔仍明显；ASIO **FLAC 反而更差**（间隔变大）
+//       ⇒ **默认关**。
+//   三条都能用环境变量单独打开，方便换声卡时逐条试：
+//     SP_GAPLESS_DSD=1（DoP/native）、SP_GAPLESS_ASIO=1（ASIO PCM）。
 bool gapless_active() {
     if (!g.gapless) { return false; }
-    return g.pb != nullptr;   // 两种输出都支持（DSD 走各自的拼接路径）
+    if (g.pb == nullptr) { return false; }
+    static const bool allow_dsd = [] {
+        const char* v = std::getenv("SP_GAPLESS_DSD");
+        return v != nullptr && v[0] == '1';
+    }();
+    static const bool allow_asio = [] {
+        const char* v = std::getenv("SP_GAPLESS_ASIO");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (g.pb->native_dsd || (g.pb->src != nullptr && g.pb->src->is_dsd())) {
+        return allow_dsd ? true : false;
+    }
+    if (g.pb->use_asio) { return allow_asio ? true : false; }
+    return true;   // WASAPI PCM：默认开（已实测）
 }
 bool switch_track_inplace(int index, std::wstring* why) {
     // ★ 就地复用切曲（2026-10-26 重新启用；`SP_GAPLESS_REUSE=0` 可回退到"释放重开"）★
