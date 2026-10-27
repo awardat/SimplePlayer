@@ -241,8 +241,12 @@ void describe(const WAVEFORMATEX* f, unsigned& channels, unsigned& rate, unsigne
 // 端点枚举与独占格式查询
 // ---------------------------------------------------------------------------
 
-std::vector<AudioEndpointInfo> enumerate_endpoints(std::string* error) {
-    std::vector<AudioEndpointInfo> out;
+// ★ 渲染/采集共用的枚举实现（2026-10-27 抽出来给 sp-list 用）★
+//   两者只有 EDataFlow 不同（默认端点、枚举方向），其余完全一致；
+//   写两份的话，将来的字段迟早只加在一边。
+template <typename InfoT>
+std::vector<InfoT> enumerate_by_flow(EDataFlow flow, std::string* error) {
+    std::vector<InfoT> out;
 #ifdef _WIN32
     ComGuard com;
     if (!com.usable()) {
@@ -263,7 +267,7 @@ std::vector<AudioEndpointInfo> enumerate_endpoints(std::string* error) {
     std::string default_id;
     {
         IMMDevice* def = nullptr;
-        if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, &def)) && def != nullptr) {
+        if (SUCCEEDED(en->GetDefaultAudioEndpoint(flow, eConsole, &def)) && def != nullptr) {
             LPWSTR id = nullptr;
             if (SUCCEEDED(def->GetId(&id)) && id != nullptr) {
                 default_id = hrp::core::wide_to_utf8(id);
@@ -273,10 +277,10 @@ std::vector<AudioEndpointInfo> enumerate_endpoints(std::string* error) {
         }
     }
     IMMDeviceCollection* coll = nullptr;
-    hr = en->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &coll);
+    hr = en->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &coll);
     if (FAILED(hr) || coll == nullptr) {
         if (error != nullptr) {
-            *error = "枚举渲染端点失败：" + hex(hr);
+            *error = "枚举端点失败：" + hex(hr);
         }
         en->Release();
         return out;
@@ -288,7 +292,7 @@ std::vector<AudioEndpointInfo> enumerate_endpoints(std::string* error) {
         if (FAILED(coll->Item(i, &dev)) || dev == nullptr) {
             continue;
         }
-        AudioEndpointInfo info;
+        InfoT info;
         LPWSTR id = nullptr;
         if (SUCCEEDED(dev->GetId(&id)) && id != nullptr) {
             info.id = hrp::core::wide_to_utf8(id);
@@ -296,7 +300,7 @@ std::vector<AudioEndpointInfo> enumerate_endpoints(std::string* error) {
         }
         info.is_default = (!default_id.empty() && info.id == default_id);
         info.friendly_name = device_friendly_name(dev);
-        // 混音格式（共享模式的格式）——仅作参考信息显示；本仓库不播共享模式
+        // 混音格式（共享模式的格式）——仅作参考信息显示；本仓库不做共享模式
         IAudioClient* ac = nullptr;
         if (SUCCEEDED(dev->Activate(IID_IAudioClient, CLSCTX_ALL, nullptr,
                                     reinterpret_cast<void**>(&ac))) &&
@@ -325,8 +329,17 @@ std::vector<AudioEndpointInfo> enumerate_endpoints(std::string* error) {
     if (error != nullptr) {
         *error = "本平台不支持 WASAPI";
     }
+    (void)flow;
 #endif
     return out;
+}
+
+std::vector<AudioEndpointInfo> enumerate_endpoints(std::string* error) {
+    return enumerate_by_flow<AudioEndpointInfo>(eRender, error);
+}
+
+std::vector<AudioInputEndpointInfo> enumerate_input_endpoints(std::string* error) {
+    return enumerate_by_flow<AudioInputEndpointInfo>(eCapture, error);
 }
 
 bool exclusive_format_supported(const std::string& device_id, unsigned rate, unsigned channels,
@@ -379,7 +392,9 @@ bool exclusive_format_supported(const std::string& device_id, unsigned rate, uns
 #endif
 }
 
-EndpointCapabilities probe_endpoint_capabilities(const std::string& device_id) {
+// ★ 渲染/采集共用（2026-10-27）★ 两个方向的 IsFormatSupported 语义一致；写两份会让
+//   候选表与判断口径分叉（旧仓库踩过：同一端点两个工具报的项数不同）。
+static EndpointCapabilities probe_capabilities_by_flow(const std::string& device_id, EDataFlow flow) {
     EndpointCapabilities out;
     out.device_id = device_id;
 #ifdef _WIN32
@@ -432,11 +447,20 @@ EndpointCapabilities probe_endpoint_capabilities(const std::string& device_id) {
     dev->Release();
     en->Release();
     out.probed = true;
+    (void)flow;
     return out;
 #else
     out.error = "非 Windows 平台：WASAPI 能力探测不可用";
     return out;
 #endif
+}
+
+EndpointCapabilities probe_endpoint_capabilities(const std::string& device_id) {
+    return probe_capabilities_by_flow(device_id, eRender);
+}
+
+EndpointCapabilities probe_input_capabilities(const std::string& device_id) {
+    return probe_capabilities_by_flow(device_id, eCapture);
 }
 
 // ★ 端点音量（只读）★ 见头文件里的说明：我们从不设置音量，但要能**量出来**，
@@ -1316,3 +1340,5 @@ bool AudioRenderer::run(WasapiOutput& out, const FillFn& fill, std::size_t max_f
 }
 
 }  // namespace hrp::io
+
+

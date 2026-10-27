@@ -31,6 +31,7 @@
 #include <vector>
 
 #include <hrp/asio_info.hpp>
+#include <hrp/asio_pcm.hpp>
 
 namespace hrp::io::asio {
 namespace {
@@ -171,7 +172,6 @@ void query_one(HKEY root, const wchar_t* root_name, const std::wstring& subkey,
     char name[32] = {};
     (void)asio->getDriverName(name);
     report.driver_name = name;
-    report.driver_version = asio->getDriverVersion();
 
     const ASIOBool initialized = asio->init(nullptr);
     if (initialized == ASIOFalse) {
@@ -189,6 +189,12 @@ void query_one(HKEY root, const wchar_t* root_name, const std::wstring& subkey,
     (void)asio->getBufferSize(&report.min_buffer, &report.max_buffer, &report.preferred_buffer,
                               &report.granularity);
     (void)asio->getSampleRate(&report.current_rate);
+    // ★ ASIO/驱动版本（2026-10-27 补）★ `getDriverVersion()` 是**打包值**：
+    //   高 16 位 = ASIO 版本（如 2 = ASIO 2.3），低 16 位 = 驱动自己的版本号。
+    //   以前这两个字段没人填，sp-list 就打成 "ASIO 版本 0"—— 看起来像驱动不报版本。
+    const long packed = asio->getDriverVersion();
+    report.asio_version = (packed >> 16) & 0xFFFF;
+    report.driver_version = packed & 0xFFFF;
 
     // ★ 候选率表跟着 auto 的口径走 ★ 2026-10-25：去掉 384k 天花板，覆盖 705.6k / 768k，
     //   否则 `--list` 里看不到这些率，auto 也就无从选择。
@@ -206,8 +212,11 @@ void query_one(HKEY root, const wchar_t* root_name, const std::wstring& subkey,
         info.isInput = ASIOFalse;
         if (asio->getChannelInfo(&info) == ASE_OK) {
             char type[96];
-            std::snprintf(type, sizeof(type), "out%ld: type=%ld name=%s", channel,
-                          static_cast<long>(info.type), info.name);
+            // 带上人类可读的类型名（2026-10-27）：type=33 这类数字对用户没意义，
+            // 而 DSD 的 32/33/40 恰好是排障关键（见 docs/计划.md §8.7）。
+            const SampleTypeInfo ti = describe_sample_type(static_cast<long>(info.type));
+            std::snprintf(type, sizeof(type), "out%ld: type=%ld(%s) name=%s", channel,
+                          static_cast<long>(info.type), ti.name, info.name);
             report.output_channel_types.emplace_back(type);
         }
     }

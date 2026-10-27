@@ -121,6 +121,11 @@ target_link_libraries(simpleplayer PRIVATE sp_core)
 # -----------------------------------------------------------------------------
 enable_testing()
 add_executable(sp-engine-play tools/engine-play/main.cpp)
+# 设备清单与属性（只读）：输入端点 + 输出端点 + ASIO 在线属性。
+# ★ 只放在 build/bin，**不进发布包**（用户口径 2026-10-27）★
+add_executable(sp-list tools/list/main.cpp)
+target_link_libraries(sp-list PRIVATE sp_core)
+
 # Engine 接真设备的诊断工具（控制台）：打印每步结果与统计
 target_link_libraries(sp-engine-play PRIVATE sp_core)
 

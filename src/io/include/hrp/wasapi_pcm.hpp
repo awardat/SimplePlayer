@@ -62,6 +62,22 @@ struct ExclusiveFormat {
 // 枚举渲染端点（活动）。**没有端点时返回空表而不是报错**（开发机/虚拟机就是这种情况）。
 [[nodiscard]] std::vector<AudioEndpointInfo> enumerate_endpoints(std::string* error = nullptr);
 
+// ---- 采集（输入）端点（2026-10-27 新增，给 sp-list 用）----
+//   与渲染端点同构：只做**只读**枚举与能力探测，不打开流、不改设备状态。
+//   `mix_*` 是共享模式的混音格式（仅供参考）；独占能力由 probe_input_capabilities() 给。
+struct AudioInputEndpointInfo {
+    std::string id;
+    std::string friendly_name;
+    unsigned mix_channels = 0;
+    unsigned mix_rate = 0;
+    unsigned mix_bits = 0;
+    bool mix_is_float = false;
+    bool is_default = false;
+};
+
+[[nodiscard]] std::vector<AudioInputEndpointInfo> enumerate_input_endpoints(std::string* error = nullptr);
+
+
 // 查询某端点在独占模式下是否接受该格式（valid_bits = 0 表示与容器位宽相同）。
 [[nodiscard]] bool exclusive_format_supported(const std::string& device_id, unsigned rate,
                                               unsigned channels, unsigned bits, bool is_float,
@@ -85,6 +101,9 @@ struct EndpointCapabilities {
 //     **只有这一份实现**：旧仓库曾让两个工具各自维护一张表，结果同一端点一个报 4 项、
 //     另一个报 16 项，用户看到的就是"两个程序说法不同"。
 [[nodiscard]] EndpointCapabilities probe_endpoint_capabilities(const std::string& device_id);
+
+// 采集端点在**独占**模式下接受哪些候选格式（结构复用渲染侧的 EndpointCapabilities）。
+[[nodiscard]] EndpointCapabilities probe_input_capabilities(const std::string& device_id);
 
 // ---- 端点音量（**只读**，诊断用；2026-10-25 用户实测 Topping + DSD 无声后加）----
 //
