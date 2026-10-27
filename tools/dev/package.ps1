@@ -86,14 +86,14 @@ $rel = Join-Path $repo ("release\" + $Tag)
 # 教训（2026-10-19）：把 sp-resample.exe / check-resample.ps1 直接塞进 $required 之后，
 # **所有旧包**都变成 INCOMPLETE —— 旧包当然没有后来才有的东西。
 # 现在的规矩：
-#   · $required = 每个包都必须有的**核心件**（3 份文档 + SHA256SUMS + 判据脚本）；
+    #   · $required = 每个包都必须有的**核心件**（发布说明 + 更新内容 + README + SHA256SUMS）；
 #     ★ 那 3 份文档是**每次发布现写**进包里的（描述"本次"），脚本只**校验存在**、不复制、也没有模板 ——
 #       所以别指望"补个模板"就能让旧包通过；缺了就是这次发布没写。
 #   · 每个**二进制**由 SHA256SUMS.txt 定义（那份清单是随包生成的）⇒ 逐条校验存在与哈希；
 #   · **条件件**：包里若有 sp-resample.exe（见 sums），就必须同时有 判据\check-resample.ps1。
 $required = @(
     'SHA256SUMS.txt',
-    '发布说明.md', '更新内容.md', '人力测试用例.md'
+    '发布说明.md', '更新内容.md', 'README.md'   # ★ 2026-10-27 用户口径：测试用例不再随版本发布（放 docs/）
 )
 # ★ 2026-10-21：release 不再包含判据脚本（用户口径：只含程序本身 + 文档）★
 #   判据仍在仓库里、仍由 CI/本地 check-*.ps1 跑；它不属于**用户**的发布物。
@@ -304,7 +304,14 @@ if ($NoStrip) {
 # ---- 4. judgement scripts: NOT shipped (2026-10-21 用户口径) ----
 #   release 只含"程序本身 + 文档"。判据脚本留在仓库（tools/dev/check-*.ps1），
 #   开发与本地验证照旧跑；它们不属于用户发布物。
-Say "[4/6] judgement scripts: skipped (programs + docs only)"
+Say "[4/6] docs: product README (from docs\使用说明.md)"
+# ★ 2026-10-27 用户口径 ★ 包内文档 = 发布说明 + 更新内容 + README；
+#   **测试用例不再随版本发布**（需要时看仓库 docs\测试用例.md）。
+#   README 的**唯一来源**是 docs\使用说明.md —— 不另存一份，避免两处内容漂移。
+$readmeSrc = Join-Path $repo "docs\使用说明.md"
+if (-not (Test-Path -LiteralPath $readmeSrc)) { Die "missing docs\使用说明.md (package README source)" }
+Copy-Item -LiteralPath $readmeSrc -Destination (Join-Path $rel "README.md") -Force
+Say "      README.md <= docs\使用说明.md"
 
 # ---- 5. checksums over the packaged binaries ----
 Say "[5/6] SHA256SUMS.txt (over the packaged binaries)"

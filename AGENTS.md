@@ -105,14 +105,17 @@ ctest --test-dir build --output-on-failure
 - 工具命名 `sp-*`；**库命名空间沿用 `hrp::`**（与旧仓库对照方便，改名是机械操作，非欠债）。
 - 判据夹具写到**构建树内**（`./sp_test_fixtures/`），不要写 `%TEMP%`（受限环境下会被拒，看起来像解码器坏了）。
 - 出包：包内**只有程序本身 + 文档**（`simpleplayer.exe`、`sp-gui.exe`、`发布说明.md`、`更新内容.md`、
-  `人力测试用例.md`、`SHA256SUMS.txt`），且**不删旧包**。
+  `README.md`、`SHA256SUMS.txt`），且**不删旧包**。
+  ★ **2026-10-27 用户口径：测试用例不再随版本发布** ★ 它只留在仓库 [`docs/测试用例.md`](docs/测试用例.md)，
+  需要时按需更新；包内取而代之的是 **`README.md`（功能说明 + 规格）**，其**唯一来源**是
+  [`docs/使用说明.md`](docs/使用说明.md)（`package.ps1` 复制过去，不另存第二份，避免内容漂移）。
   ★ **2026-10-21 用户口径：release 不再包含判据/诊断脚本**（原"包内带判据"的老口径作废）★
   判据脚本留在 `tools/dev/check-*.ps1`，由开发与本地验证跑，不属于用户发布物；
   `sp-tests.exe`、`sp-null`、`sp-resample`、`sp-engine-play` 同理，只留在 `build/bin`。
   ★ **包里不许有清单外文件**（2026-10-22 实测事故）：`sp-gui.exe` 会把状态文件 `sp-gui.cfg` 写在**自己旁边**，
   我便地冒烟时把 4,428 字节的 `.cfg` 留进了 `v0.5-20261022-1535`，用户解包首启会看到别人的播放列表/音量/声卡。
   ⇒ **不要在包目录里就地运行 sp-gui.exe / 判据脚本**（要跑就复制到临时目录）；
-  `package.ps1 -VerifyOnly` 的允许集合 = 三份文档 + `SHA256SUMS.txt` + **包自己的清单**，
+  `package.ps1 -VerifyOnly` 的允许集合 = 三份文档（发布说明 / 更新内容 / README）+ `SHA256SUMS.txt` + **包自己的清单**，
   其余一律 STRAY：**当前待发布包一票否决**，`release\old\` 归档只报告（归档是不可变记录，不是发布契约）。
   全量实测 2026-10-22：38 个包里 35 个 `VERIFY OK`；3 个早于 `SHA256SUMS` 制度（v0.1/v0.2-1011）无法校验；
   归档里另有 10 个残留就地测试产物（7 个 `sp_test_fixtures\`、3 个 `sp-gui-state.txt`）—— 只作记录，不再改历史。
