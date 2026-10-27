@@ -1,5 +1,6 @@
 // Engine 的实现 —— 把顺序写死在这里（见 engine.hpp 文件头的四条理由）
 
+#include <cstdlib>
 #include <hrp/engine.hpp>
 
 namespace hrp::player {

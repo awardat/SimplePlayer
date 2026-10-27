@@ -8,6 +8,8 @@ param(
     [string]$Out = 'build\gui-shot\shot.png',
     [string]$Play = '',      # 给一个媒体路径：写进 cfg 并双击第一行，截"播放中"的样子
     [string]$Click = '',     # 点一个按钮（按文字包含匹配）后再截图，例如 -Click 清空
+    [string]$Click2 = '',    # 可选：同一进程内**第二次**点击（例如先 ▶ 再 ▶▶）
+    [int]$WaitMs2 = 3000,      # 第二次点击后等多久
     [int]$WaitMs = 1200,     # 点完按钮后再等多久才截图（默认 1200 ms）
     [string]$Open = '',      # 用**命令行参数**打开一个媒体文件（不写 cfg，避免上一次实例退出时把 cfg 覆盖掉）
     # print  = PrintWindow(hdc, 0)：让窗口自己画到内存 DC（子控件不一定响应 WM_PRINTCLIENT）
@@ -97,6 +99,16 @@ try {
         Write-Output ("click   : '" + [Shot]::T($target) + "'")
         $null = [Shot]::PostMessageW($target, 0x00F5, [IntPtr]0, [IntPtr]0)   # BM_CLICK
         Start-Sleep -Milliseconds $WaitMs
+    }
+    if ($Click2) {
+        $t2 = [IntPtr]::Zero
+        foreach ($h in [Shot]::Kids($hwnd)) {
+            if ([Shot]::C($h) -eq 'Button' -and [Shot]::T($h).Contains($Click2)) { $t2 = $h; break }
+        }
+        if ($t2 -eq [IntPtr]::Zero) { throw "no button containing '$Click2'" }
+        Write-Output ("click2  : '" + [Shot]::T($t2) + "'")
+        $null = [Shot]::PostMessageW($t2, 0x00F5, [IntPtr]0, [IntPtr]0)
+        Start-Sleep -Milliseconds $WaitMs2
     }
 
     $r = New-Object Shot+RECT

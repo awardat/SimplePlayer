@@ -110,6 +110,11 @@ struct Playback {
     std::atomic<bool> pause{false};
     std::atomic<bool> done{false};
     std::atomic<std::uint64_t> written{0};
+    // ★ 切曲后的"零帧"看门狗（2026-10-27）★ 复用/重开之后若一直是 0 帧，
+    //   说明这条路没把数据送出去（用户实测到过：状态"播放中 | 已送出 0 帧"）。
+    //   这里只做**兜底**：超时就退回"重开设备"，并把情况说出来，而不是永远卡住。
+    std::atomic<unsigned long long> switch_ms{0};   // 本次起播的时刻（steady_clock ms）
+    // （重试计数放 App 里，因为 pb 会在重开时被销毁）
     std::atomic<std::uint64_t> idle{0};
     std::atomic<std::uint64_t> pos{0};
     std::atomic<unsigned> rate{0};
@@ -192,6 +197,9 @@ struct App {
     //   界面立刻可用；释放期间播放键锁定并显示倒计时。
     std::unique_ptr<Playback> pb;
     std::shared_ptr<std::atomic<bool>> released = std::make_shared<std::atomic<bool>>(true);
+    // 零帧看门狗的重试记账：同一曲目最多自动重开一次（pb 会重建，所以放这里）
+    int zero_retry_index = -1;
+    int zero_retry_count = 0;
     bool releasing = false;
     int pending_index = -1;          // 释放完成后要起播的曲目（切曲排队）
     std::wstring now_playing; // 当前曲目的标题（播放信息行用）
@@ -244,6 +252,13 @@ void worker_asio(Playback* p);
 void worker_dsd_native(Playback* p);
 
 // ---------- 小工具 ----------
+// 单调毫秒（看门狗用；不受系统时间调整影响）
+unsigned long long now_ms_steady() {
+    return static_cast<unsigned long long>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
 std::wstring num_w(double v, int decimals) {
     wchar_t buf[64] = {};
     std::swprintf(buf, 64, L"%.*f", decimals, v);
@@ -1005,6 +1020,7 @@ bool switch_track_inplace(int index, std::wstring* why) {
                               ? 0.0
                               : static_cast<double>(g.pb->src->frame_count()) /
                                     static_cast<double>(g.pb->src->rate());
+    g.pb->switch_ms.store(now_ms_steady());
     g.pb->worker = std::thread(worker_loop, g.pb.get());
     g.transport = g.pb->eng->transport();
     return true;
@@ -1054,6 +1070,7 @@ bool start_track(int index, std::wstring* why) {
             // ★ native DSD 的无缝记账（2026-10-27）★ 少了这三行，预读会去开"第 0 首"
             pb->current_index = g.sel;
             g.transport.set_total_frames(pb->dsf->format().sample_count);
+    pb->switch_ms.store(now_ms_steady());
             pb->worker = std::thread(worker_dsd_native, pb.get());
             g.pb = std::move(pb);
             return true;
@@ -1107,6 +1124,7 @@ bool start_track(int index, std::wstring* why) {
         pb->src = std::move(src);
         pb->current_index = g.sel;
         g.transport.set_total_frames(pb->src->frame_count());
+    pb->switch_ms.store(now_ms_steady());
         pb->worker = std::thread(worker_asio, pb.get());
         g.pb = std::move(pb);
         return true;
@@ -1164,6 +1182,7 @@ bool start_track(int index, std::wstring* why) {
     pb->src = std::move(src);
     pb->current_index = g.sel;
     pb->sink->set_cancel(&pb->stop);          // 取消标志指向**这个对象**的成员
+    pb->switch_ms.store(now_ms_steady());
     pb->worker = std::thread(worker_loop, pb.get());
     g.transport = pb->eng->transport();
     g.pb = std::move(pb);
@@ -2044,6 +2063,46 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                 : (last.empty() ? std::wstring(L"曲终：已停止")
                                         : (L"曲终：" + last + L"｜已停止")));
                 return 0;
+            }
+            // ★ 零帧看门狗（2026-10-27）★ 起播后 **6 秒**还一帧没送出去 ⇒ 这条切曲路没通，
+            //   退回"释放 + 重开"（最多重试一次，避免死循环），并明确说出来。
+            //   背景：用户实测过 WASAPI + FLAC 切下一曲后停在"播放中 | 已送出 0 帧"。`r`n            //   6 秒是"比最慢的正常起播（ASIO/native DSD 初始化）还长"的余量；native DSD 直接豁免。
+            if (!g.releasing && g.pb && g.pb->written.load() == 0 && !g.pb->pause.load()) {
+                const unsigned long long t0 = g.pb->switch_ms.load();
+                const unsigned long long now2 = now_ms_steady();
+                if (t0 != 0 && now2 > t0 + 6000 && !g.pb->native_dsd) {
+                    const int cur = g.pb->current_index;
+                    const bool retried = (g.zero_retry_index == cur && g.zero_retry_count >= 1);
+                    if (!retried && cur >= 0) {
+                        {   // 留证据：万一在你的机器上触发，这个文件能说明当时的状态
+                            static std::FILE* f = std::fopen("sp-gui-zeroframes.txt", "a");
+                            if (f != nullptr) {
+                                std::fprintf(f, "zero frames: idx=%d rate=%u use_asio=%d native_dsd=%d "
+                                                "written=%llu dir=%s\\n",
+                                             cur, g.pb->rate.load(), g.pb->use_asio ? 1 : 0,
+                                             g.pb->native_dsd ? 1 : 0,
+                                             static_cast<unsigned long long>(g.pb->written.load()),
+                                             hrp::core::wide_to_utf8(g.tracks[static_cast<std::size_t>(cur)].path.c_str()).c_str());
+                                std::fflush(f);
+                            }
+                        }
+                        set_status(L"切曲后没有数据（0 帧）⇒ 改为重开设备重试");
+                        g.zero_retry_index = cur;
+                        g.zero_retry_count = 1;
+                        g.pending_index = cur;   // 记住要播哪一首
+                        stop_playback();
+                        timer_waiting();
+                        return 0;
+                    }
+                    if (retried) {
+                        // 已经重开过一次还是 0 帧 ⇒ 别再自动折腾，明确报错
+                        KillTimer(hwnd, 1);
+                        set_status(L"播放没有数据（已重开设备仍为 0 帧）⇒ 停止");
+                        stop_playback();
+                        timer_waiting();
+                        return 0;
+                    }
+                }
             }
             // ★ 位置（秒）必须**先**算 ★（2026-10-23 用户实测：ASIO 下"时间"永远 0:00）
             //   以前这段写在 native DSD / ASIO 两个 early-return **之后** ⇒ 那两条路永远走不到这里，
