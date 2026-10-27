@@ -95,6 +95,13 @@ class Reader {
     [[nodiscard]] std::uint64_t dop_dropped_bits() const noexcept {
         return kind_ == "DSF/DoP" ? dop_.dropped_bits() : 0;
     }
+    // ★ DoP 标记相位（无缝拼接用；非 DoP 恒 0）★
+    [[nodiscard]] std::uint64_t dop_marker_phase() const noexcept {
+        return kind_ == "DSF/DoP" ? dop_.marker_phase() : 0;
+    }
+    void set_dop_marker_phase(std::uint64_t phase) noexcept {
+        if (kind_ == "DSF/DoP") { dop_.set_marker_phase(phase); }
+    }
 
     std::size_t read_frames(hrp::dsp::ChannelBuffer& out, std::size_t max_frames) {
         if (kind_ == "DSF/DoP") { return dop_.read_frames(out, max_frames); }
@@ -165,6 +172,10 @@ class Source {
             return false;
         }
         next->set_block_frames(block_frames_);
+        // ★ DoP 拼接：标记相位必须**接着上一首**（2026-10-26）★
+        //   DoP 规范要求 0x05/0xFA 严格交替；若下一首从相位 0 重来，
+        //   边界两侧可能连着两个相同标记 ⇒ 接收端掉出 DoP 锁（出噪声）。
+        if (is_dsd()) { next->set_dop_phase(reader_->dop_marker_phase()); }
         next->prefetch();
         next_ = std::move(next);
         return true;
@@ -182,6 +193,8 @@ class Source {
     // ★ 曲末"少读了帧" ⇒ 可能损坏（FLAC 特有；其它格式暂无对应判据，明确说 false）★
     [[nodiscard]] bool ended_short() const noexcept { return reader_->ended_short(); }
     [[nodiscard]] std::uint64_t dop_dropped_bits() const noexcept { return reader_->dop_dropped_bits(); }
+    void set_dop_phase(std::uint64_t phase) noexcept { reader_->set_dop_marker_phase(phase); }
+    [[nodiscard]] std::uint64_t dop_phase() const noexcept { return reader_->dop_marker_phase(); }
 
     // 分配预读块（帧数须不小于实时路径单次取用的量）
     void set_block_frames(std::size_t n) {

@@ -83,6 +83,12 @@ class DsfDopStream {
     [[nodiscard]] bool ended_short() const noexcept { return short_; }
 
     [[nodiscard]] std::uint64_t total_frames() const noexcept { return total_frames_; }
+    // ★ 无缝拼接用的**标记相位**（2026-10-26）★
+    //   DoP 规范要求标记逐帧严格交替（0x05/0xFA）。拼下一首时如果相位从 0 重来，
+    //   边界两侧可能连着两个 0x05 ⇒ 接收端掉出 DoP 锁（出噪声）。
+    //   所以"下一首"必须**接着上一首的相位**开始（相位只需奇偶，取模 2）。
+    [[nodiscard]] std::uint64_t marker_phase() const noexcept { return phase_ % 2u; }
+    void set_marker_phase(std::uint64_t phase) noexcept { phase_ = phase % 2u; }
     [[nodiscard]] std::uint64_t frames_read() const noexcept { return frames_read_; }
     [[nodiscard]] bool at_end() const noexcept { return frames_read_ >= total_frames_; }
 

@@ -139,6 +139,15 @@ struct Playback {
     hrp::dsp::LevelMeter meter;
     // native DSD（ASIO 类型 33）：字节流，不是 double 样值
     std::unique_ptr<hrp::io::DsfReader> dsf;
+    // ★ native DSD 的无缝拼接（2026-10-27）★
+    //   ASIO 的 DSD 流是"字节流"，拼接就是在 pull 里接着读下一个文件 —— 设备不重开、
+    //   流不断。前提是两首的 DSD 率与声道数一致（否则必须重开设备）。
+    std::unique_ptr<hrp::io::DsfReader> next_dsf;
+    std::mutex dsf_mu;                 // dsf / next_dsf 的指针交换（pull 线程 vs 界面线程）
+    std::atomic<int> dsd_pending{-1};  // 已预读好的下一首（索引）
+    std::atomic<unsigned> dsd_boundary{0};   // 已越过的曲边界次数（界面据此切曲目）
+    std::atomic<unsigned> dsd_rate_khz{0};   // 当前 DSD 率（Hz），预读时用于比格式
+    char dsd_kind[8] = {0};            // 只是为了区分位序无意义；保留占位
     bool native_dsd = false;
     std::mutex info_mu;
     std::wstring info;                 // 最近一次自报/错误（供状态栏显示）
@@ -244,6 +253,7 @@ void stop_playback();
 void worker_loop(Playback* p);
 void worker_asio(Playback* p);
 void worker_dsd_native(Playback* p);
+bool gapless_active();   // 见下方定义（WASAPI/ASIO 都支持，2026-10-27）
 
 // ---------- 小工具 ----------
 std::wstring num_w(double v, int decimals) {
@@ -846,7 +856,49 @@ void worker_dsd_native(Playback* p) {
         if (raw.size() < static_cast<std::size_t>(ch) * frames) {
             raw.assign(static_cast<std::size_t>(ch) * frames, 0);
         }
-        const std::size_t got = p->dsf->read(raw.data(), frames);
+        // ★ native DSD 无缝：pull 是**生产者线程**（可做文件 I/O），所以拼接就放在这里 ★
+        //   ① 当前曲快读完时预读下一首（只比 DSD 率 + 声道数，不同就明确不接）；
+        //   ② 读尽时**在同一次 pull 里**换到下一首继续读 —— 设备不重开、流不断。
+        std::size_t got = 0;
+        {
+            std::lock_guard<std::mutex> lk(p->dsf_mu);
+            if (p->dsf) {
+                // 预读：剩余 < 约 2 秒（DSD64 载体率 176400×2 字节/秒）时准备下一首
+                if (gapless_active() && p->next_dsf == nullptr && p->dsd_pending.load() < 0) {
+                    const std::uint64_t total_b = p->dsf->format().data_samples / 8u;
+                    const std::uint64_t done_b = p->dsf->bytes_read_per_channel();
+                    const std::uint64_t left_b = (total_b > done_b) ? (total_b - done_b) : 0;
+                    if (left_b < 2u * 176400u * 2u) {
+                        const int nxt = p->current_index + 1;
+                        if (nxt >= 0 && nxt < static_cast<int>(g.tracks.size())) {
+                            auto cand = std::make_unique<hrp::io::DsfReader>();
+                            std::string ne;
+                            if (cand->open(hrp::core::wide_to_utf8(
+                                    g.tracks[static_cast<std::size_t>(nxt)].path.c_str()),
+                                &ne)) {
+                                // 格式必须一致：DSD 率 + 声道数（否则只能重开设备）
+                                const hrp::io::DsfFormat& a = p->dsf->format();
+                                const hrp::io::DsfFormat& b2 = cand->format();
+                                if (a.dsd_rate == b2.dsd_rate && a.channels == b2.channels) {
+                                    p->next_dsf = std::move(cand);
+                                    p->dsd_pending.store(nxt);
+                                }
+                            }
+                        }
+                    }
+                }
+                got = p->dsf->read(raw.data(), frames);
+                // 读尽且有预读好的下一首 ⇒ 在同一块里接上（字节流连续）
+                while (got == 0 && p->next_dsf != nullptr) {
+                    p->dsf = std::move(p->next_dsf);
+                    p->current_index = p->dsd_pending.load();
+                    p->dsd_pending.store(-1);
+                    p->dsd_boundary.fetch_add(1);
+                    p->written.store(0);
+                    got = p->dsf->read(raw.data(), frames);
+                }
+            }
+        }
         if (got == 0) { return 0; }
         // ★ 步长 = 本次实读的 got（不是请求的 frames）★（2026-10-26 审核 C1）
         //   规则已抽成库函数 dsf_scatter_channels()，两个播放器都走它 ——
@@ -901,21 +953,96 @@ void worker_dsd_native(Playback* p) {
 //   这样避开 4 秒释放，古典多轨可以连着放。
 // ★ "无缝现在到底生效吗"的唯一判据 ★（2026-10-26 用户口径：WASAPI 下禁用）
 //   存的是**用户意愿**（按钮状态），实际生效还要看输出路径：
-//   WASAPI 的无缝依赖"复用设备"，而那条路不可靠（计划 §10.46）⇒ 只有 ASIO 才真无缝。
+//   ★ 2026-10-26 变更：设备复用已修好（位深守卫 + 曲末不关设备），
+//   所以 WASAPI 也能无缝 —— 无缝靠的是"源层拼接"（Source::attach_next），
+//   与"切曲是否复用设备"是两件事。
 bool gapless_active() {
     if (!g.gapless) { return false; }
-    return (g.pb != nullptr) && g.pb->use_asio;
+    return g.pb != nullptr;   // 两种输出都支持（DSD 走各自的拼接路径）
 }
 bool switch_track_inplace(int index, std::wstring* why) {
-    // ★ 暂时禁用"就地复用"（2026-10-26 用户实测后决定）★
-    //   现象：复用成功后第二首 `时间 0:00`、电平不跳、4 秒后卡顿、个别曲目满幅噪声。
-    //   复用路径（prepare_reuse 在已开设备上换源）在 WASAPI 上从来没稳定过；
-    //   宁可走"释放 + 重开"多花 ~4 秒，也不能**悄悄播错**（噪声比等待更糟）。
-    //   ⚠ 待办：见计划 §10.45 —— 复用要重新验证（判据：切曲后 written/pos 正常增长、
-    //   且与"释放重开"路径的字节一致）。
-    if (why != nullptr) { *why = L"就地复用已禁用（见计划 §10.45）"; }
-    (void)index;
-    return false;
+    // ★ 就地复用切曲（2026-10-26 重新启用；`SP_GAPLESS_REUSE=0` 可回退到"释放重开"）★
+    //   为什么非修不可：只有复用**不释放设备**，WASAPI 的无缝播放才可能（释放要 ~4 秒）。
+    //   历史缺陷在这里逐条处理：
+    //     ① 原来只比"声道+采样率" ⇒ 位深不同时 16 位样值写进 24 位容器 = 满幅噪声；
+    //     ② 曲终会关设备（已改成不关）⇒ 原来复用可能落在已关闭的设备上；
+    //     ③ 旧引擎的记账没清 ⇒ 新曲目的帧数/时间会接着旧值。
+    static const bool allow = [] {
+        const char* v = std::getenv("SP_GAPLESS_REUSE");
+        return !(v != nullptr && v[0] == '0');   // 默认开
+    }();
+    if (!allow) {
+        if (why != nullptr) { *why = L"就地复用被 SP_GAPLESS_REUSE=0 关闭"; }
+        return false;
+    }
+    if (!g.pb || g.pb->use_asio || g.releasing) { return false; }
+    if (index < 0 || index >= static_cast<int>(g.tracks.size())) { return false; }
+    const Track& tr = g.tracks[static_cast<std::size_t>(index)];
+    if (tr.is_dsd) { return false; }   // DSD 的载体率/位深都不同，不能在同一台 PCM 设备上复用
+
+    std::string err;
+    auto src = std::make_unique<hrp::player::Source>();
+    if (!src->open(hrp::core::wide_to_utf8(tr.path.c_str()), &err)) {
+        if (why != nullptr) { *why = utf8_to_wide(err); }
+        return false;
+    }
+    if (src->is_dsd()) { return false; }
+    // ★ 位深/有效位必须一起比（缺陷 ①：只比声道+采样率会满幅噪声）★
+    {
+        const hrp::io::OutputConfig& neg = g.pb->sink->output().negotiated();
+        const unsigned eff_valid = (neg.valid_bits == 0) ? neg.bits : neg.valid_bits;
+        const unsigned src_bits = src->bits();
+        if (neg.bits != src_bits || eff_valid != src_bits) {
+            if (why != nullptr) {
+                *why = L"设备 " + std::to_wstring(neg.bits) + L" 位/" +
+                       std::to_wstring(eff_valid) + L" 有效、源 " + std::to_wstring(src_bits) +
+                       L" 位 ⇒ 不能复用";
+            }
+            return false;
+        }
+    }
+    if (!g.pb->sink->is_reusable_for(src->channels(), src->rate())) {
+        if (why != nullptr) { *why = L"声道/采样率不同 ⇒ 不能复用"; }
+        return false;
+    }
+
+    // 停当前 worker（**不关设备**：设备仍 started，正是复用的前提）
+    g.pb->stop.store(true);
+    if (g.pb->worker.joinable()) { g.pb->worker.join(); }
+    g.pb->stop.store(false);
+    g.pb->pause.store(false);
+
+    auto eng = std::make_unique<hrp::player::Engine>(*src, *g.pb->sink);
+    eng->set_gain(g.gain_db);
+    if (!eng->prepare_reuse(&err)) {
+        if (why != nullptr) { *why = L"复用设备失败：" + utf8_to_wide(err); }
+        return false;
+    }
+    if (!eng->play(&err)) {
+        if (why != nullptr) { *why = L"无法播放：" + utf8_to_wide(err); }
+        return false;
+    }
+    g.pb->src = std::move(src);
+    g.pb->eng = std::move(eng);
+    g.pb->written.store(0);
+    g.pb->idle.store(0);
+    g.pb->pos.store(0);
+    g.pb->pos_seconds.store(0.0);
+    g.pb->done.store(false);
+    g.pb->damaged.store(false);
+    g.pb->src_bits = g.pb->src->bits();
+    g.pb->src_rate = g.pb->src->rate();
+    g.pb->current_index = index;
+    g.pb->pending_next_index = -1;
+    g.pb->seen_switches = 0;
+    g.pb->boundary_mark = 0;
+    g.pb->total_seconds = g.pb->src->rate() == 0
+                              ? 0.0
+                              : static_cast<double>(g.pb->src->frame_count()) /
+                                    static_cast<double>(g.pb->src->rate());
+    g.pb->worker = std::thread(worker_loop, g.pb.get());
+    g.transport = g.pb->eng->transport();
+    return true;
 }
 
 bool start_track(int index, std::wstring* why) {
@@ -1012,6 +1139,8 @@ bool start_track(int index, std::wstring* why) {
         pb->gain.configure(g.gain_db);
         pb->src = std::move(src);
         pb->current_index = g.sel;
+    pb->dsd_boundary.store(0);
+    pb->dsd_pending.store(-1);
         pb->pending_next_index = -1;
         pb->seen_switches = 0;
         pb->boundary_mark = 0;
@@ -1073,6 +1202,8 @@ bool start_track(int index, std::wstring* why) {
     pb->src = std::move(src);
     // ★ 无缝播放的起点记账 ★
     pb->current_index = g.sel;
+    pb->dsd_boundary.store(0);
+    pb->dsd_pending.store(-1);
     pb->pending_next_index = -1;
     pb->seen_switches = 0;
     pb->boundary_mark = 0;
@@ -1130,7 +1261,7 @@ void state_save() {
     s.gain_db = g.gain_db;
     s.src_tier = g.src_tier;
     s.bits_mode = g.bits_mode;
-    s.gapless = g.gapless ? 1 : 0;   // 存**用户意愿**；是否真生效由 gapless_active() 判（WASAPI 禁用）
+    s.gapless = g.gapless ? 1 : 0;   // 存**用户意愿**
     s.last_index = g.sel;
     if (g.sel >= 0 && g.sel < static_cast<int>(g.tracks.size())) {
         s.last_path = hrp::core::wide_to_utf8(g.tracks[static_cast<std::size_t>(g.sel)].path.c_str());
@@ -1888,7 +2019,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                std::to_wstring((now_ms - since) / 1000) + L" 秒");
                 }
             }
-                        // 释放中：显示倒计时，完成后解锁播放键
+                                    // 释放中：显示倒计时，完成后解锁播放键
             if (g.releasing) {
                 if (g.released->load()) {
                     g.releasing = false;
@@ -1923,6 +2054,20 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (!g.pb) { KillTimer(hwnd, 1); return 0; }
+            {   // TEMP 状态记录
+                static std::FILE* sf = std::fopen("sp-gui-state2.txt", "w");
+                if (sf != nullptr) {
+                    std::fprintf(sf, "done=%d end=%d hasnext=%d bnd=%u prod=%llu tot=%llu seq=%llu\\n",
+                                 g.pb->done.load() ? 1 : 0,
+                                 (g.pb->src && g.pb->src->at_end()) ? 1 : 0,
+                                 (g.pb->src && g.pb->src->has_next()) ? 1 : 0,
+                                 (g.pb->src ? g.pb->src->boundary_switches() : 0u),
+                                 (g.pb->src ? static_cast<unsigned long long>(g.pb->src->produced()) : 0ULL),
+                                 (g.pb->src ? static_cast<unsigned long long>(g.pb->src->frame_count()) : 0ULL),
+                                 static_cast<unsigned long long>(g.pb->written.load()));
+                    std::fflush(sf);
+                }
+            }
             if (g.pb->done.load()) {
                 // ★ 可能损坏（审核 C4）：dr_flac 对 CRC 坏帧是"跳过继续"，只会表现为变短。
                 //   这里把它显式说出来，别让用户以为"这首歌就这么长"。
@@ -2006,6 +2151,22 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // ★ 无缝播放（2026-10-26 用户口径）：预读下一曲 + 越界时只切界面 ★
             //   音频侧已经由 hrp::player::Source 在同一块内拼接（流没有中断）；
             //   这里只做两件事：**提前挂下一曲**、**越过边界时把界面跟上**。
+            // ★ native DSD 的曲边界（2026-10-27）★ 音频侧已在 pull 里接上，这里只把界面跟上
+            if (g.pb && g.pb->native_dsd) {
+                const unsigned b = g.pb->dsd_boundary.load();
+                if (b != g.pb->seen_switches) {
+                    g.pb->seen_switches = b;
+                    const int idx = g.pb->current_index;
+                    if (idx >= 0 && idx < static_cast<int>(g.tracks.size())) {
+                        g.sel = idx;
+                        ListView_SetItemState(g.list, idx, LVIS_SELECTED | LVIS_FOCUSED,
+                                              LVIS_SELECTED | LVIS_FOCUSED);
+                        update_info_panels();
+                        timer_playing();
+                        set_status(L"无缝：已切到第 " + std::to_wstring(idx + 1) + L" 首（流未中断）");
+                    }
+                }
+            }
             if (gapless_active() && g.pb->src) {
                 const unsigned sw = g.pb->src->boundary_switches();
                 if (sw != g.pb->seen_switches) {
@@ -2133,17 +2294,6 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (id == ID_BTN_GAPLESS) {
                 // ★ 自锁按钮：读回系统翻转后的真实状态，不要自己再翻一次 ★
                 const bool want = (SendMessageW(g.btn_gapless, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                // ★ WASAPI 下禁用无缝（2026-10-26 用户口径）★
-                //   无缝依赖"复用同一台设备"，而那条路在 WASAPI 上不可靠（见计划 §10.46）：
-                //   切曲后 written 不涨、时间停住、位深不一致时还是满幅噪声。
-                //   所以这里**直接弹回**并说明，而不是让它"看起来开了但没生效"。
-                if (want && g.pb && !g.pb->use_asio) {
-                    SendMessageW(g.btn_gapless, BM_SETCHECK, BST_UNCHECKED, 0);
-                    g.gapless = false;
-                    set_status(L"WASAPI 暂不支持无缝（需 ASIO）");
-                    state_save();
-                    return 0;
-                }
                 g.gapless = want;
                 set_status(g.gapless ? L"无缝播放：开" : L"无缝播放：关");
                 state_save();

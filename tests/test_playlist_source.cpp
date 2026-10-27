@@ -136,3 +136,99 @@ HRP_TEST(playlist_source_at_end_only_when_all_done) {
     HRP_CHECK_EQ(src.at_end(), true);
     HRP_CHECK_EQ(src.boundary_switches(), 0u);
 }
+
+// ★ 素材必须**奇数个 DoP 帧**才能测出来 ★
+//   两首都是偶数帧时，"相位重置"后恰好仍是交替（末帧 0xFA → 首帧 0x05），判据会假通过。
+//   这里自己造：每首 3 个 DoP 帧（48 位/通道），末帧标记 0x05 ⇒ 不接相位就会 0x05,0x05。
+std::string build_dop_fixture(const char* name, unsigned block, std::uint64_t frames,
+                              std::uint8_t fill) {
+    // frames = DoP 帧数（每帧 16 位 = 2 字节/通道）
+    const std::uint64_t bytes_per_ch = frames * 2u;
+    std::vector<std::uint8_t> data;
+    data.insert(data.end(), static_cast<std::size_t>(bytes_per_ch), fill);
+    data.insert(data.end(), static_cast<std::size_t>(bytes_per_ch), fill);
+    std::vector<std::uint8_t> f;
+    f.insert(f.end(), {'D', 'S', 'D', ' '});
+    auto put64 = [&f](std::uint64_t v) {
+        for (int i = 0; i < 8; ++i) { f.push_back(static_cast<std::uint8_t>((v >> (8 * i)) & 0xFF)); }
+    };
+    auto put32 = [&f](std::uint32_t v) {
+        for (int i = 0; i < 4; ++i) { f.push_back(static_cast<std::uint8_t>((v >> (8 * i)) & 0xFF)); }
+    };
+    put64(28);
+    put64(28 + 52 + 12 + data.size());
+    put64(0);
+    f.insert(f.end(), {'f', 'm', 't', ' '});
+    put64(52);
+    put32(1);
+    put32(0);
+    put32(2);
+    put32(2);
+    put32(2822400);
+    put32(1);
+    put64(bytes_per_ch * 8ull);   // data_samples（位/通道）
+    put32(block);
+    put32(0);
+    f.insert(f.end(), {'d', 'a', 't', 'a'});
+    put64(12 + data.size());
+    f.insert(f.end(), data.begin(), data.end());
+    const std::string p = std::string("sp_test_fixtures/") + name;
+    std::FILE* w = std::fopen(p.c_str(), "wb");
+    if (w == nullptr) { return {}; }
+    std::fwrite(f.data(), 1, f.size(), w);
+    std::fclose(w);
+    return p;
+}
+
+HRP_TEST(playlist_source_dop_marker_phase_continues) {
+    // 每首 3 个 DoP 帧 ⇒ 末帧 index=2（偶）⇒ 标记 0x05
+    const std::string pa = build_dop_fixture("hrp_dop_phase_a.dsf", 4096, 3, 0x96);
+    const std::string pb = build_dop_fixture("hrp_dop_phase_b.dsf", 4096, 3, 0x96);
+    HRP_CHECK_EQ(pa.empty(), false);
+    HRP_CHECK_EQ(pb.empty(), false);
+    if (pa.empty() || pb.empty()) { return; }
+
+    pl::Source src;
+    std::string err;
+    HRP_CHECK_EQ(src.open(pa, &err), true);
+    src.set_block_frames(4096);
+    src.prefetch();
+    pl::Source nxt;
+    HRP_CHECK_EQ(nxt.open(pb, &err), true);
+    HRP_CHECK_EQ(src.attach_next(std::make_unique<pl::Source>(std::move(nxt)), &err), true);
+
+    hrp::dsp::ChannelBuffer out(2, 4096);
+    std::vector<double> got;
+    std::size_t first_after = 0;
+    unsigned prev_sw = 0;
+    bool crossed = false;
+    for (int guard = 0; guard < 10000; ++guard) {
+        if (src.at_end()) { break; }
+        src.top_up();
+        const std::size_t n = src.take(out, 4096);
+        for (std::size_t i = 0; i < n; ++i) {
+            const unsigned sw = src.boundary_switches();
+            if (sw > prev_sw && !crossed) { first_after = got.size(); crossed = true; }
+            prev_sw = sw;
+            got.push_back(out.channel(0)[i]);
+        }
+        if (crossed && got.size() > first_after + 2) { break; }
+    }
+    HRP_CHECK_EQ(crossed, true);
+    if (!crossed || first_after == 0) { return; }
+
+    auto marker_at = [&got](std::size_t idx) {
+        const auto word = static_cast<std::uint32_t>(std::llround(got[idx] * 8388608.0));
+        return static_cast<unsigned>((word >> 16) & 0xFFu);
+    };
+    const unsigned m_last = marker_at(first_after - 1);
+    const unsigned m_first = marker_at(first_after);
+    HRP_CHECK((m_last == 0x05u || m_last == 0xFAu));
+    HRP_CHECK((m_first == 0x05u || m_first == 0xFAu));
+    // ★ 核心断言：跨边界必须仍交替 ★（不接相位 ⇒ 0x05,0x05 ⇒ 这里红）
+    HRP_CHECK(m_last != m_first);
+
+    std::error_code ec;
+    std::filesystem::remove(pa, ec);
+    std::filesystem::remove(pb, ec);
+}
