@@ -663,6 +663,14 @@ void update_info_panels() {
             if (g.pb) {
                 p += L"采样   " + fmt(g.pb->src_bits, g.pb->src_rate) + L" -> " +
                      fmt(g.pb->out_bits, g.pb->out_rate) +
+                     // ★ 容器 ≠ 有效位时必须说清楚（2026-10-27 用户反馈）★
+                     //   ASIO 驱动只给 32 位容器 ⇒ 16 位源显示 "16 -> 32" 会让人以为升位了；
+                     //   DoP 同理（32 容器 / 24 有效）。这里只在两者不等时补一句，
+                     //   相等时（WASAPI 16/16）不显示，保持原来的干净。
+                     //   只写"有效 N"三个字：够短、不换行，也不会被读成"做了处理"
+                     ((g.pb->out_valid_bits != 0 && g.pb->out_valid_bits != g.pb->out_bits)
+                          ? (L"（有效 " + std::to_wstring(g.pb->out_valid_bits) + L"）")
+                          : std::wstring()) +
                      (g.pb->src_note.empty() ? std::wstring() : (L"｜SRC " + g.pb->src_note)) +
                      L"\r\n";
             } else {
@@ -1829,7 +1837,8 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             vc.lpfnWndProc = vol_proc;
             vc.hInstance = GetModuleHandleW(nullptr);
             vc.lpszClassName = L"SpVolumeBox";
-            vc.hCursor = LoadCursorW(nullptr, IDC_HAND);
+            // ★ 音量区光标保持普通箭头（2026-10-27 用户口径：整块变手形没必要）★
+            vc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
             RegisterClassW(&vc);
             g.vol = CreateWindowW(L"SpVolumeBox", L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, hwnd,
                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_VOL)), nullptr, nullptr);
