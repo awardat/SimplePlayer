@@ -394,6 +394,9 @@ int run(const Options& opt) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // ★ 必须最先建：把控制台切成 UTF-8（2026-10-28 用户实测：不建就中文乱码）★
+    //   只在 stdout 真的是控制台时才改（重定向时不动），退出时自动恢复。
+    const hrp::core::ConsoleUtf8 console_utf8;
     Options opt;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
