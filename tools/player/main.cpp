@@ -1205,6 +1205,8 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
     rep.put_i("clock_sources", res.clock_sources);
     rep.put_i("clock_query_result", res.clock_query_result);
     rep.put_i("settle_ms_used", res.settle_ms_used);
+    rep.put_b("prewarm_used", res.prewarm_used);
+    rep.put_i("prewarm_rate", static_cast<long>(res.prewarm_rate));
     rep.put("dump_path", res.dump_path);
     rep.put_u("dump_bytes", res.dump_bytes);
     return pass ? 0 : 1;

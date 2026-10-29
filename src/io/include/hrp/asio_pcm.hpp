@@ -86,7 +86,11 @@ struct PcmPlaybackOptions {
     bool register_inputs = true;
     // ★ 切率后等待设备稳定（毫秒，2026-10-29）★ MOTU 实测切换后有约 3 秒锁定过渡；
     //   过渡期间流能跑、回调能来，但硬件不出声。0 = 不等（仅排障用）。
-    unsigned settle_ms = 4000;
+    unsigned settle_ms = 0;
+    // ★ 切率"滞后一次 init"的补偿（2026-10-29 宿主机实测）★
+    //   需要改采样率时，先起一个只做 init + setSampleRate 的临时会话，让"滞后的一次"由它承担，
+    //   真正的会话就是生效的那次。这是 MOTU 这类驱动的必需补偿；关掉只为 A/B。
+    bool prewarm_on_rate_change = true;
     // ★ `IASIO::init(sysRef)` 的"系统引用"（Windows 上是宿主窗口句柄）★
     //   参考探针传的是 `GetConsoleWindow()`，我们原来一律传 nullptr。
     //   有些驱动用这个句柄建自己的隐藏窗口/挂消息泵，nullptr 会让它走不同分支；
@@ -211,6 +215,8 @@ struct PcmPlaybackResult {
     long clock_query_result = 0;
     long settle_ms_used = 0;   // 切率后实际等了多久（0 = 没切率/没等）
     double settle_rate = 0.0;  // 等待结束时回读的采样率
+    bool prewarm_used = false; // 是否做了"预热会话"（切率滞后补偿）
+    double prewarm_rate = 0.0; // 预热会话切到的采样率
     std::string output_port_name;   // 探测到的端口名（按通道名分组时填）
     double requested_rate = 0.0;
     double actual_rate = 0.0;  // setSampleRate 之后立刻 ASIOGetSampleRate 读回
