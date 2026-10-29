@@ -221,19 +221,30 @@ void query_one(HKEY root, const wchar_t* root_name, const std::wstring& subkey,
         }
     }
 
-    for (long channel = 0; channel < report.output_channels && channel < 32; ++channel) {
+    // ★ 输入 + 输出通道信息（2026-10-29）★ 两个方向都要：用户要按端口对核对
+    //   "WASAPI 里每对 IO 一个设备 / ASIO 里只有一个设备"这件事，只看输出不够。
+    const long total = report.input_channels + report.output_channels;
+    for (long channel = 0; channel < total; ++channel) {
+        DriverReport::Channel ch;
+        ch.index = channel;
+        ch.is_input = (channel >= report.output_channels);
         ASIOChannelInfo info{};
+        // ASIO 的通道编号是全局的：0..N-1 是输出，N..N+M-1 是输入（SDK 约定）
         info.channel = channel;
-        info.isInput = ASIOFalse;
+        info.isInput = ch.is_input ? ASIOTrue : ASIOFalse;
         if (asio->getChannelInfo(&info) == ASE_OK) {
-            char type[96];
-            // 带上人类可读的类型名（2026-10-27）：type=33 这类数字对用户没意义，
-            // 而 DSD 的 32/33/40 恰好是排障关键（见 docs/计划.md §8.7）。
-            const SampleTypeInfo ti = describe_sample_type(static_cast<long>(info.type));
-            std::snprintf(type, sizeof(type), "out%ld: type=%ld(%s) name=%s", channel,
-                          static_cast<long>(info.type), ti.name, info.name);
-            report.output_channel_types.emplace_back(type);
+            ch.sample_type = static_cast<long>(info.type);
+            ch.name = info.name;
         }
+        report.channels.push_back(std::move(ch));
+    }
+    for (const DriverReport::Channel& ch : report.channels) {
+        if (ch.is_input) { continue; }
+        const SampleTypeInfo ti = describe_sample_type(ch.sample_type);
+        char type[128];
+        std::snprintf(type, sizeof(type), "out%ld: type=%ld(%s) name=%s", ch.index,
+                      ch.sample_type, ti.name, ch.name.c_str());
+        report.output_channel_types.emplace_back(type);
     }
 
     // IASIO::init 没有配对的公开 close：释放 COM 对象即结束驱动实例。
@@ -278,4 +289,5 @@ std::vector<DriverReport> enumerate_drivers(std::string* error, bool probe_capab
 }
 
 }  // namespace hrp::io::asio
+
 

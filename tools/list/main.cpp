@@ -24,9 +24,11 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <hrp/asio_info.hpp>
+#include <hrp/asio_pcm.hpp>
 #include <hrp/bounded_call.hpp>
 #include <hrp/console.hpp>
 #include <hrp/wasapi_pcm.hpp>
@@ -90,6 +92,178 @@ std::string jesc(const std::string& s) {
 std::string jstr(const std::string& s) { return "\"" + jesc(s) + "\""; }
 
 const char* flow_label(bool input) { return input ? "采集（输入）" : "渲染（输出）"; }
+
+// ---- ASIO 端口枚举（2026-10-29）----
+//
+// 背景（用户口径）：多路设备在 **ASIO 里是一个设备**，在 **WASAPI 里每对 IO 是一个端点**。
+// 所以要按驱动给的**通道名**把通道聚成"端口组"，用户才能把 ASIO 的端口和 WASAPI 的设备对上。
+// 为什么按名字而不是固定 2 路切：驱动给的名字就是 WASAPI 端点名的来源（MOTU：
+// `Main Out 1-2` ↔ `MOTU Main Out 1-2`）；固定切 2 路遇到单声道/非成对端口会切错。
+
+// 位深文字：32 容器 + 24 有效这类必须分开说，别只报一个数
+std::string depth_text(const hrp::io::asio::SampleTypeInfo& ti) {
+    if (ti.container_bits == 0) {
+        return std::string("未知类型");
+    }
+    if (ti.is_dsd) {
+        return std::string("DSD 1 位/样本（") + ti.name + "）";
+    }
+    std::string s;
+    if (ti.valid_bits != 0 && ti.valid_bits != ti.container_bits) {
+        s = std::to_string(ti.container_bits) + " 容器 / " + std::to_string(ti.valid_bits) +
+            " 有效";
+    } else {
+        s = std::to_string(ti.container_bits) + " 位" + (ti.is_float ? "浮点" : "");
+    }
+    s += std::string("（") + ti.name + "）";
+    return s;
+}
+
+// 按"名字相同"数端口组
+std::size_t group_count(const hrp::io::asio::DriverReport& d, bool want_input) {
+    std::size_t groups = 0;
+    std::string last;
+    bool have = false;
+    for (const auto& ch : d.channels) {
+        if (ch.is_input != want_input) {
+            continue;
+        }
+        if (!have || ch.name != last) {
+            ++groups;
+            last = ch.name;
+            have = true;
+        }
+    }
+    return groups;
+}
+
+// 忽略大小写的子串（设备名是英文，中文不做大小写）
+bool contains_ci(const std::string& haystack, const std::string& needle) {
+    if (needle.empty() || haystack.size() < needle.size()) {
+        return false;
+    }
+    auto lower = [](char c) {
+        return static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c);
+    };
+    for (std::size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        std::size_t k = 0;
+        while (k < needle.size() && lower(haystack[i + k]) == lower(needle[k])) {
+            ++k;
+        }
+        if (k == needle.size()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 打印一个 ASIO 驱动的 IO 端口：按方向分组、给位深、给设备级采样率、给与 WASAPI 的对应
+void print_ports(const hrp::io::asio::DriverReport& d,
+                 const std::vector<hrp::io::AudioEndpointInfo>& endpoints) {
+    if (d.channels.empty()) {
+        std::printf("      IO 端口    : （驱动未提供通道信息）\n");
+        return;
+    }
+    // 把合成的通道名收集起来（输出方向，给"与 WASAPI 对应"用）
+    std::vector<std::pair<std::string, std::string>> pairs;   // (组名, 未解析端点)
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool want_input = (pass == 1);
+        std::size_t total = 0;
+        for (const auto& ch : d.channels) {
+            if (ch.is_input == want_input) {
+                ++total;
+            }
+        }
+        if (total == 0) {
+            std::printf("      %s端口    : （无）\n", want_input ? "输入" : "输出");
+            continue;
+        }
+        std::printf("      %s端口    : %zu 路 → %zu 组（按驱动给的通道名分组；"
+                    "WASAPI 里每对是一台设备，ASIO 里只有这一台）\n",
+                    want_input ? "输入" : "输出", total, group_count(d, want_input));
+        std::size_t ordinal = 0;   // **方向内**的 1 基编号（ASIO 全局号输入从 15 起，容易误解）
+        std::size_t i = 0;
+        while (i < d.channels.size()) {
+            if (d.channels[i].is_input != want_input) {
+                ++i;
+                continue;
+            }
+            const std::string name = d.channels[i].name;
+            const std::size_t first = ordinal + 1;
+            std::size_t j = i;
+            std::string first_type;
+            bool mixed = false;
+            while (j < d.channels.size() && d.channels[j].is_input == want_input &&
+                   d.channels[j].name == name) {
+                const std::string dt =
+                    depth_text(hrp::io::asio::describe_sample_type(d.channels[j].sample_type));
+                if (first_type.empty()) {
+                    first_type = dt;
+                } else if (dt != first_type) {
+                    mixed = true;
+                }
+                ++j;
+                ++ordinal;
+            }
+            const std::size_t last = ordinal;
+            const bool disabled =
+                (name.empty() || name.find("Bank Disabled") != std::string::npos);
+            std::printf("        ch %2zu-%2zu  %-20s %s%s\n", first, last,
+                        name.empty() ? "(无名)" : name.c_str(),
+                        mixed ? "（各通道类型不同，见下）" : first_type.c_str(),
+                        disabled ? "  ← 驱动报告该方向未启用（Bank Disabled）" : "");
+            if (mixed) {
+                std::size_t k = i;
+                std::size_t n = first;
+                while (k < j) {
+                    std::printf("                      ch %2zu      %s\n", n,
+                                depth_text(hrp::io::asio::describe_sample_type(
+                                               d.channels[k].sample_type))
+                                    .c_str());
+                    ++k;
+                    ++n;
+                }
+            }
+            if (!want_input && !disabled) {
+                pairs.emplace_back(name, std::string());
+            }
+            i = j;
+        }
+        if (want_input) {
+            bool all_disabled = true;
+            for (const auto& ch : d.channels) {
+                if (ch.is_input && ch.name.find("Bank Disabled") == std::string::npos) {
+                    all_disabled = false;
+                }
+            }
+            if (all_disabled) {
+                std::printf("        ↳ 输入通道名全是 Bank Disabled：驱动侧输入 bank 未启用"
+                            "（MOTU 的输入要在其驱动面板里打开）。这不是我们没枚举到。\n");
+            }
+        }
+    }
+    // ★ 与 WASAPI 端点对照 ★ 名字同源 ⇒ 互为子串即配对；配不上就明说，不硬编序号。
+    if (!pairs.empty()) {
+        std::printf("      与 WASAPI 对应 :\n");
+        for (auto& pr : pairs) {
+            bool found = false;
+            for (std::size_t e = 0; e < endpoints.size(); ++e) {
+                if (contains_ci(endpoints[e].friendly_name, pr.first)) {
+                    std::printf("        %-20s → [%zu] %s\n", pr.first.c_str(), e,
+                                endpoints[e].friendly_name.c_str());
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                std::printf("        %-20s → （WASAPI 里没有同名端点）\n", pr.first.c_str());
+            }
+        }
+    }
+    // ASIO 的采样率是**设备级**，不是每对端口一个 —— 这点和 WASAPI（每端点各协商）不同
+    std::printf("      采样率     : 设备级 %.1f Hz（属于整个设备，不属于单个端口对）\n",
+                d.current_rate);
+}
 
 int run(const Options& opt) {
     std::string err;
@@ -301,7 +475,22 @@ int run(const Options& opt) {
                     std::printf("%s%s", k == 0 ? "" : ",", jstr(d.output_channel_types[k]).c_str());
                 }
                 std::printf("]");
-                std::printf(",\"native_dsd_probed\":false");
+                // 结构化通道（2026-10-29）：让脚本能自己分组，不必解析文本
+                std::printf(",\"channels\":[");
+                for (std::size_t k = 0; k < d.channels.size(); ++k) {
+                    const hrp::io::asio::DriverReport::Channel& c = d.channels[k];
+                    const hrp::io::asio::SampleTypeInfo ti =
+                        hrp::io::asio::describe_sample_type(c.sample_type);
+                    if (k != 0) { std::printf(","); }
+                    std::printf("{\"index\":%ld,\"input\":%s,\"sample_type\":%ld,"
+                                "\"type_name\":%s,\"container_bits\":%u,\"valid_bits\":%u,"
+                                "\"is_float\":%s,\"is_dsd\":%s,\"name\":%s}",
+                                c.index, c.is_input ? "true" : "false", c.sample_type,
+                                jstr(ti.name).c_str(), ti.container_bits, ti.valid_bits,
+                                ti.is_float ? "true" : "false", ti.is_dsd ? "true" : "false",
+                                jstr(c.name).c_str());
+                }
+                std::printf("],\"native_dsd_probed\":false");
                 if (!d.error.empty()) {
                     std::printf(",\"probe_error\":%s", jstr(d.error).c_str());
                 }
@@ -419,13 +608,9 @@ int run(const Options& opt) {
                                       }
                                       return s;
                                   }().c_str());
-                if (!d.output_channel_types.empty()) {
-                    std::printf("      通道采样类型 :");
-                    for (const std::string& t : d.output_channel_types) {
-                        std::printf(" %s", t.c_str());
-                    }
-                    std::printf("\n");
-                }
+                // ★ IO 端口 / 位深 / 采样率 / 与 WASAPI 的对应（2026-10-29 用户要求）★
+                //   原来的"通道采样类型"整行已删：14 个通道挤一行既读不了，也和下面重复。
+                print_ports(d, outs);
                 std::printf("      native DSD : 本工具不切换 IO 格式，未判定（播放时由 kAsioSetIoFormat 决定）\n");
             }
         }

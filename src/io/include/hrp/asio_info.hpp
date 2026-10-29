@@ -28,6 +28,17 @@ struct DriverReport {
     double current_rate = 0.0;
     std::vector<double> supported_rates;
     std::vector<std::string> output_channel_types;
+    // ★ 结构化通道信息（2026-10-29，用户要求枚举 IO 端口）★
+    //   为什么要结构化的：`output_channel_types` 是给人看的字符串，做不了分组/统计；
+    //   而这个设备（MOTU）在 ASIO 里是**一个 14 进 14 出**的设备，在 WASAPI 里却被拆成
+    //   多个"通道对"端点 ⇒ 必须能按名字把通道聚成端口对，才对得上用户在 WASAPI 看到的东西。
+    struct Channel {
+        long index = 0;          // 0 基通道号（ASIO 原生编号）
+        bool is_input = false;
+        long sample_type = 0;    // ASIOST*（32/33/40 为 DSD）
+        std::string name;        // 驱动给的通道名（立体声对的两个通道通常同名）
+    };
+    std::vector<Channel> channels;   // 输入在前、输出在后（各自按 index 升序）
     bool native_dsd_format = false;
     long dsd_format_result = 0;
     std::string error;

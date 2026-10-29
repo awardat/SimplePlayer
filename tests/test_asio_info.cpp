@@ -43,6 +43,10 @@ HRP_TEST(asio_enumeration_is_safe_and_self_consistent) {
         HRP_CHECK_EQ(d.current_rate, 0.0);
         HRP_CHECK_EQ(d.supported_rates.empty(), true);
         HRP_CHECK_EQ(d.output_channel_types.empty(), true);
+        // ★ 结构化通道在只读模式下也必须为空（2026-10-29 加）★
+        //   channels 要靠 getChannelInfo() 拿，那是 init() 之后才有效的东西 ⇒
+    //   只读模式下只要有内容，就说明有人在"只读"路径里偷偷 init 了驱动。
+        HRP_CHECK_EQ(d.channels.empty(), true);
         // ★ 模块来源必须在允许集合里（2026-10-29 加，用户实测 MOTU）★
         //   背景：以前只认 InprocServer32，且把字段当成"DLL"；实际还有两种形态：
         //   ① ASIO 键下直接写 dll 值；② 写 drv 值（MOTU 装的是 **.DRV** 包装模块）。
