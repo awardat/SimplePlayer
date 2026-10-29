@@ -198,6 +198,14 @@ struct PcmPlaybackResult {
     long output_channels_registered = 0;  // 实际注册了几个输出通道（all 模式 = 整条总线）
     long output_ready_ok = 0;             // outputReady() 成功次数（自报）
     long output_ready_err = 0;
+    // asioMessage 各选择器的调用次数（自报）：0 = 驱动没进流式通路；
+    // 有 7 却仍不回调 = 驱动/设备侧（不是我们答错了选择器）。
+    long asio_message_total = 0;
+    long asio_message_timeinfo = 0;   // selector 7
+    long asio_message_timecode = 0;   // selector 8
+    // 时钟源（自报）：有些驱动要宿主先查一次时钟源才进流式；我们只查不设
+    long clock_sources = 0;
+    long clock_query_result = 0;
     std::string output_port_name;   // 探测到的端口名（按通道名分组时填）
     double requested_rate = 0.0;
     double actual_rate = 0.0;  // setSampleRate 之后立刻 ASIOGetSampleRate 读回

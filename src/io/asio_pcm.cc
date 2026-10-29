@@ -827,6 +827,29 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
         infos[slot].buffers[1] = nullptr;
         ++slot;
     }
+    // ★ 先查一次时钟源（2026-10-29 对齐探针）★
+    //   参考探针在 init 之后、createBuffers 之前会调 getClockSources（只查询、不改设置）。
+    //   有些驱动用这次查询初始化内部的时钟/同步状态；缺失时可能走"没有时钟"的分支。
+    //   我们只**记录**，不 setClockSource（改用户的硬件设置不在本工具职责内）。
+    {
+        ASIOClockSource clocks[8] = {};
+        long n_clocks = 8;
+        const ASIOError clk = asio->getClockSources(clocks, &n_clocks);
+        r.clock_sources = (clk == ASE_OK) ? n_clocks : 0;
+        r.clock_query_result = static_cast<long>(clk);
+        if (clk == ASE_OK && n_clocks > 0) {
+            std::string desc;
+            for (long i = 0; i < n_clocks && i < 8; ++i) {
+                if (i != 0) { desc += " | "; }
+                desc += (clocks[i].name[0] != '\0') ? clocks[i].name : "(无名)";
+                if (clocks[i].isCurrentSource != 0) { desc += "（当前）"; }
+            }
+            step("时钟源：" + std::to_string(n_clocks) + " 个 — " + desc);
+        } else if (clk != ASE_OK) {
+            step("时钟源：驱动未提供（ASIOError " + std::to_string(static_cast<long>(clk)) + "）");
+        }
+    }
+
     // 注册多少个输出、从哪个硬件通道开始：
     //   · 默认（register_all_outputs = false）：只注册选中的那一组，
     //     base = first_output_channel、个数 = channels ⇒ 与旧行为完全一致；

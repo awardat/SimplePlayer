@@ -1165,6 +1165,17 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
     rep.put_d("driver_vs_written", res.driver_vs_written, 6);
     rep.put_b("interrupted", res.interrupted);
     rep.put_b("stalled", res.stalled);
+    // ★ 零回调的现场证据（2026-10-29）★ 用 ASCII 键：脚本不必依赖中文输出、不受控制台编码影响
+    rep.put_i("inputs_registered", res.input_channels_registered);
+    rep.put_i("outputs_registered", res.output_channels_registered);
+    rep.put_i("output_ready_ok", res.output_ready_ok);
+    rep.put_i("output_ready_err", res.output_ready_err);
+    rep.put_i("asio_message_total", res.asio_message_total);
+    rep.put_i("asio_message_timeinfo", res.asio_message_timeinfo);
+    rep.put_i("asio_message_timecode", res.asio_message_timecode);
+    rep.put_i("first_output_channel", res.first_output_channel);
+    rep.put_i("clock_sources", res.clock_sources);
+    rep.put_i("clock_query_result", res.clock_query_result);
     rep.put("dump_path", res.dump_path);
     rep.put_u("dump_bytes", res.dump_bytes);
     return pass ? 0 : 1;
