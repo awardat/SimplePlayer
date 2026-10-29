@@ -91,10 +91,6 @@ struct PcmPlaybackOptions {
     //   需要改采样率时，先起一个只做 init + setSampleRate 的临时会话，让"滞后的一次"由它承担，
     //   真正的会话就是生效的那次。这是 MOTU 这类驱动的必需补偿；关掉只为 A/B。
     bool prewarm_on_rate_change = true;
-    // ★ 预热会话里 setSampleRate 之后**等硬件锁时钟**的毫秒数（2026-10-29 用户实测：约 3 秒）★
-    //   不等的话主会话虽然拿到新档通道表，硬件仍在锁定 ⇒ 听感是"大量丢帧/断续"，之后甚至彻底无声。
-    //   只影响"真的切了率"的那一次启动（会多花这么多时间）；0 = 不等（排障用）。
-    unsigned prewarm_lock_ms = 3000;
     // ★ `IASIO::init(sysRef)` 的"系统引用"（Windows 上是宿主窗口句柄）★
     //   参考探针传的是 `GetConsoleWindow()`，我们原来一律传 nullptr。
     //   有些驱动用这个句柄建自己的隐藏窗口/挂消息泵，nullptr 会让它走不同分支；
@@ -221,7 +217,6 @@ struct PcmPlaybackResult {
     double settle_rate = 0.0;  // 等待结束时回读的采样率
     bool prewarm_used = false; // 是否做了"预热会话"（切率滞后补偿）
     double prewarm_rate = 0.0; // 预热会话切到的采样率
-    long prewarm_lock_ms_used = 0;  // 预热里实际等硬件锁时钟多久
     std::string output_port_name;   // 探测到的端口名（按通道名分组时填）
     double requested_rate = 0.0;
     double actual_rate = 0.0;  // setSampleRate 之后立刻 ASIOGetSampleRate 读回
