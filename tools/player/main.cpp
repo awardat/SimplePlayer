@@ -92,6 +92,11 @@ struct Options {
     std::string path;
     std::string device_id;    // WASAPI 端点
     std::string asio_driver;  // ASIO 注册表名/CLSID（空 = 第一个）
+    // ★ 输出端口（2026-10-29）★ 多路 ASIO 设备里选哪一对：空 = 原路线（通道 0/1）。
+    //   可写端口组序号（1 基）或端口名（如 "Analog 3-4"）。
+    std::string asio_port;
+    long first_output_channel = 0;   // 解析后的起始通道（0 = 原路线）
+    std::string asio_port_name;      // 解析后的端口名（自报用）
     std::string report_path;  // ASCII 机器可读报告（判据脚本用它，避免控制台编码问题）
     bool list = false;
     // M4：DSF 干跑与 DoP 数字域转储（不需要设备）
@@ -154,6 +159,8 @@ void usage() {
         "  --dop                对 .dsf 用 DoP（WASAPI）。**默认是 native（ASIO）**；\n"
         "                       DoP 已真机验通（面板显示 176k DoP）\n"
         "  --driver <名>        ASIO 驱动（注册表键名或 CLSID；默认第一个）\n"
+        "  --asio-port <n|名字>  多路 ASIO 设备选输出端口：序号（1 基，见 sp-list）或端口名\n"
+        "                     （如 \"Analog 3-4\"）；不给 = 原路线（通道 1-2）\n"
         "  --device <id>        WASAPI 端点（默认系统默认）\n"
         "  --buffer-ms <n>      WASAPI 独占缓冲时长（默认 40 ms）\n"
         "  --seconds <n>        只播放 n 秒（按**源侧**帧数判定；长文件建议用它）\n"
@@ -568,6 +575,107 @@ int do_list(const Options& opt) {
 // ---------------------------------------------------------------------------
 // ASIO 播放
 // ---------------------------------------------------------------------------
+// ---- ASIO 输出端口解析（2026-10-29）----
+//
+// 适用范围：多路 ASIO 设备（MOTU 14 出）。ASIO 里是一台设备，WASAPI 里每对 IO 一个端点 ;
+// 用户选"哪一对"在这里就是"从第几个硬件通道开始"。
+// 口径：
+//   · 空 = **不指定** ⇒ first_output_channel = 0，行为与以前完全一致（原路线）；
+//   · 纯数字 ⇒ 按**端口组序号**（1 基，与 sp-list / GUI 下拉里显示的序号一致）；
+//   · 其它 ⇒ 按端口名匹配（忽略大小写，允许唯一子串）。
+// 失败一定**明确**说清楚（宁可退出，也不要悄悄回退到通道 0 —— 那等于替用户换了输出）。
+bool resolve_asio_port(const std::string& spec, Options& opt, std::string* error) {
+    if (spec.empty()) {
+        opt.first_output_channel = 0;
+        return true;
+    }
+    std::vector<hrp::io::asio::DriverReport> drivers;
+    std::string derr;
+    drivers = hrp::io::asio::enumerate_drivers(&derr, true);   // 端口名要 init 后才有
+    const hrp::io::asio::DriverReport* target = nullptr;
+    for (const auto& d : drivers) {
+        if (opt.asio_driver.empty() || d.registry_name == opt.asio_driver ||
+            d.clsid == opt.asio_driver) {
+            target = &d;
+            break;
+        }
+    }
+    if (target == nullptr) {
+        *error = "找不到 ASIO 驱动：" + opt.asio_driver;
+        return false;
+    }
+    if (!target->error.empty()) {
+        *error = "该 ASIO 驱动探测失败（" + target->error + "），无法枚举输出端口";
+        return false;
+    }
+    const std::vector<hrp::io::asio::AsioPortGroup> groups =
+        hrp::io::asio::output_port_groups(*target);
+    if (groups.empty()) {
+        *error = "驱动没有报出任何输出端口";
+        return false;
+    }
+    // 纯数字 ⇒ 1 基序号
+    bool all_digits = !spec.empty();
+    for (const char c : spec) {
+        if (c < '0' || c > '9') {
+            all_digits = false;
+            break;
+        }
+    }
+    if (all_digits) {
+        const long index = std::atol(spec.c_str());
+        if (index < 1 || index > static_cast<long>(groups.size())) {
+            std::string list;
+            for (std::size_t g = 0; g < groups.size(); ++g) {
+                list += "\n    " + std::to_string(g + 1) + ") " + groups[g].name + "（ch " +
+                        std::to_string(groups[g].first_channel + 1) + "-" +
+                        std::to_string(groups[g].first_channel + groups[g].channels) + "）";
+            }
+            *error = "端口序号越界：" + spec + "（共 " + std::to_string(groups.size()) +
+                     " 个）" + list;
+            return false;
+        }
+        const hrp::io::asio::AsioPortGroup& g = groups[static_cast<std::size_t>(index - 1)];
+        opt.first_output_channel = g.first_channel;
+        opt.asio_port_name = g.name;
+        return true;
+    }
+    // 名字（忽略大小写，唯一子串）
+    std::vector<const hrp::io::asio::AsioPortGroup*> hits;
+    std::string lower_spec = spec;
+    for (char& c : lower_spec) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    for (const auto& g : groups) {
+        std::string lower_name = g.name;
+        for (char& c : lower_name) {
+            if (c >= 'A' && c <= 'Z') {
+                c = static_cast<char>(c - 'A' + 'a');
+            }
+        }
+        if (lower_name.find(lower_spec) != std::string::npos) {
+            hits.push_back(&g);
+        }
+    }
+    if (hits.size() == 1) {
+        opt.first_output_channel = hits[0]->first_channel;
+        opt.asio_port_name = hits[0]->name;
+        return true;
+    }
+    std::string list;
+    for (std::size_t g = 0; g < groups.size(); ++g) {
+        list += "\n    " + std::to_string(g + 1) + ") " + groups[g].name;
+    }
+    if (hits.empty()) {
+        *error = "没有匹配的端口名：" + spec + list;
+    } else {
+        *error = "端口名有歧义（匹配到 " + std::to_string(hits.size()) + " 个）：" + spec + list;
+    }
+    return false;
+}
+
 int run_asio(StagedSource& src, const Options& opt, Report& rep) {
     const unsigned channels = src.channels();
     const unsigned rate = src.rate();
@@ -723,6 +831,7 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
     popt.driver = opt.asio_driver;
     popt.rate = static_cast<double>(out_rate);   // 开了 SRC ⇒ 请求**目标**率
     popt.channels = static_cast<long>(channels);
+    popt.first_output_channel = opt.first_output_channel;   // 0 = 原路线
     popt.max_frames = out_limit;
     popt.stall_ms = opt.stall_ms;
     // ★ 2026-10-23：这里原来设 `popt.dsd_probe`（"只探测不送流"）—— 那是**死设置**：
@@ -753,6 +862,7 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
         dopts.driver = opt.asio_driver;
         dopts.rate = 176400.0;                       // 载体率（真机答案）
         dopts.channels = static_cast<long>(ch);
+        dopts.first_output_channel = opt.first_output_channel;
         // ★ 单位换算（2026-10-21 修）：`rate` 是**载体率** 176,400，而 pull 的 `frames` 是**每通道字节数**。
         //   1 个载体样本 = 16 个 DSD 位 = **2 字节** ⇒ 每秒每通道 = rate × 2 = 352,800 字节（DSD64）。
         //   原来写成 `seconds × rate` ⇒ 只放了**请求时长的一半**（实测：--seconds 1 只写了 176,400 字节/通道）。
@@ -1116,6 +1226,8 @@ int main(int argc, char** argv) {
             opt.gain_db = std::atof(next(i, "--gain").c_str());
         } else if (a == "--dop") {
             opt.dop = true;
+        } else if (a == "--asio-port" || a == "--port") {
+            opt.asio_port = next(i, "--asio-port");
         } else if (a == "--driver") {
             opt.asio_driver = next(i, "--driver");
         } else if (a == "--report") {
@@ -1296,6 +1408,20 @@ int main(int argc, char** argv) {
             if (c == 'n' || c == 'N') {
                 std::printf("已取消。\n");
                 return 1;
+            }
+        }
+        // ★ 输出端口解析（2026-10-29）★ 必须在播放之前：解析失败要**明确退出**，
+        //   不能悄悄回退到通道 0（那等于替用户换了输出）。
+        {
+            std::string perr;
+            if (!resolve_asio_port(opt.asio_port, opt, &perr)) {
+                std::fprintf(stderr, "  端口解析失败：%s\n", perr.c_str());
+                return 2;
+            }
+            if (!opt.asio_port_name.empty()) {
+                std::printf("  输出端口  : %s（ch %ld 起）\n", opt.asio_port_name.c_str(),
+                            opt.first_output_channel + 1);
+                std::fflush(stdout);
             }
         }
         std::printf("\n=== 播放（ASIO）===\n");

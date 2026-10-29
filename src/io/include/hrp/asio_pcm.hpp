@@ -32,6 +32,8 @@
 // 设 `SP_DUMP_PCM` 就把**交给驱动的字节**写下来（宽字符路径），并自报路径/字节数/失败原因。
 // 转储在主线程进行（回调里不能做 I/O），因此它记录的是"写入环形的内容"。
 
+#include <hrp/asio_info.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -51,10 +53,32 @@ namespace hrp::io::asio {
 [[nodiscard]] bool probe_driver_rates(const std::string& driver, std::vector<double>* rates,
                                       std::string* error);
 
+// ---- 端口组（2026-10-29）----
+// 把"驱动给的通道名"聚成组：多路设备在 ASIO 里是一台设备，在 WASAPI 里每对 IO 是一个端点，
+// 用户要的就是"选哪一对"。分组按名字（驱动给的名字就是 WASAPI 端点名的来源），
+// 不固定切 2 路 —— 单声道/非成对端口按 2 切会切错。
+// **唯一一份实现**：sp-list 与 GUI 都调这里，避免两处各写一遍分组逻辑。
+struct AsioPortGroup {
+    std::string name;         // 驱动给的通道名（同组内相同）
+    long first_channel = 0;   // **方向内** 0 基起始通道
+    long channels = 0;        // 组内通道数
+    long sample_type = 0;     // 组内一致时的采样类型；不一致取第一个
+    bool type_uniform = true; // 组内各通道采样类型是否一致
+    bool bank_disabled = false;  // 驱动报告该方向未启用（名字是 Bank Disabled）
+};
+
+[[nodiscard]] std::vector<AsioPortGroup> output_port_groups(const DriverReport& report);
+[[nodiscard]] std::vector<AsioPortGroup> input_port_groups(const DriverReport& report);
+
 struct PcmPlaybackOptions {
     std::string driver;  // 注册表键名或 CLSID 字符串；空 = 第一个可用驱动
     double rate = 0.0;   // 0 = 用驱动当前率
-    long channels = 2;   // 要用的输出通道数（从硬件通道 0 开始）
+    long channels = 2;   // 要用的输出通道数
+    // ★ 输出端口：从哪个硬件输出通道开始（2026-10-29 用户要求）★
+    //   多路设备（MOTU 14 出）在 ASIO 里是**一台**设备，WASAPI 里每对 IO 一个端点。
+    //   要在 ASIO 上指定"用哪一对"，就是给起始通道（0 / 2 / 4 …）。
+    //   **0 = 原路线**（从通道 0 开始），所以不指定端口时行为与以前完全一致。
+    long first_output_channel = 0;
     std::uint64_t max_frames = 0;  // 0 = 直到源结束
     unsigned ring_ms = 500;        // 环形缓冲时长（毫秒）
     unsigned timeout_ms = 5000;    // 启动/收尾的等待上限
@@ -94,6 +118,8 @@ struct DsdNativeOptions {
     std::string driver;              // 注册表名或 CLSID；空 = 第一个
     double rate = 176400.0;          // ★ 载体率（不是 DSD 率）★
     long channels = 2;
+    // 输出端口（同 PcmPlaybackOptions::first_output_channel）：0 = 从通道 0 开始（原路线）
+    long first_output_channel = 0;
     std::uint64_t max_frames = 0;    // 每通道的字节数上限；0 = 由 pull 决定
     unsigned timeout_ms = 5000;
     unsigned ring_ms = 500;          // 每通道字节环形缓冲的时长
@@ -114,6 +140,10 @@ struct DsdNativeResult {
     std::string note;
     std::string driver_name;
     std::string registry_name;
+    // 实际使用的输出端口（自报：不指定时是 0，指定了就说明用哪一对）
+    long first_output_channel = 0;
+    long output_channels_used = 0;
+    std::string output_port_name;   // 探测到的端口名（按通道名分组时填）
     double actual_rate = 0.0;
     long sample_type = 0;
     std::string sample_type_name;
@@ -145,6 +175,10 @@ struct PcmPlaybackResult {
     // ---- 自报清单（判据要逐项检查）----
     std::string driver_name;
     std::string registry_name;
+    // 实际使用的输出端口（自报：不指定时是 0，指定了就说明用哪一对）
+    long first_output_channel = 0;
+    long output_channels_used = 0;
+    std::string output_port_name;   // 探测到的端口名（按通道名分组时填）
     double requested_rate = 0.0;
     double actual_rate = 0.0;  // setSampleRate 之后立刻 ASIOGetSampleRate 读回
     // ★ 流真正跑起来之后再回读一次 ★

@@ -65,6 +65,8 @@ namespace {
 using hrp::core::utf8_to_wide;
 
 constexpr int ID_COMBO_DEV = 1001;
+// ★ 端口下拉（2026-10-29）★ 用独立 ID：万一与设备下拉撞号，WM_COMMAND 会认错控件
+constexpr int ID_COMBO_PORT = 1099;
 constexpr int ID_BTN_PREV = 1002;
 constexpr int ID_BTN_PLAY = 1003;
 constexpr int ID_BTN_STOP = 1004;
@@ -128,6 +130,9 @@ struct Playback {
     std::atomic<double> pos_seconds{0.0};   // 已播秒数
     // ASIO 模式（设备自己驱动，与 WASAPI 的 tick 驱动并存）
     bool use_asio = false;
+    // ★ 输出端口（2026-10-29）★ 多路 ASIO 设备里选哪一对；0 = 原路线（通道 1-2）
+    long first_output_channel = 0;
+    std::wstring port_name;   // 自报用（界面/状态栏显示）
     std::string driver;
     hrp::dsp::GainStage gain;
     std::wstring src_note;    // SRC 自报（如 8× / uto：8×）
@@ -157,6 +162,15 @@ struct Playback {
 struct App {
     HWND hwnd = nullptr;
     HWND combo = nullptr;
+    // ★ 端口下拉（2026-10-29 用户要求）★ 只在设备是 ASIO 时有效；
+    //   选了 ASIO 设备后异步探测它的输出端口，默认选第一个。
+    HWND combo_port = nullptr;
+    HWND label_port = nullptr;
+    std::vector<std::wstring> port_labels;   // 下拉里的文字
+    std::vector<long> port_first_channel;    // 与上一行一一对应（起始硬件通道）
+    std::string port_driver;                 // 这批端口属于哪个 ASIO 驱动（空 = 尚未探测）
+    std::atomic<bool> port_probing{false};
+    std::atomic<bool> port_ready{false};
     HWND btn_prev = nullptr;
     HWND btn_play = nullptr;
     HWND btn_stop = nullptr;
@@ -274,14 +288,32 @@ std::wstring mmss(double secs) {
     return buf;
 }
 
+// 当前选中的输出端口文字（没探测到/没选 = 空）。信息面板与状态栏共用。
+std::wstring current_port_text() {
+    if (!g.port_ready.load()) { return {}; }
+    const int sel = static_cast<int>(SendMessageW(g.combo_port, CB_GETCURSEL, 0, 0));
+    if (sel < 0 || sel >= static_cast<int>(g.port_labels.size())) { return {}; }
+    return g.port_labels[static_cast<std::size_t>(sel)];
+}
+
 // 当前输出方式（用户口径：**界面上不提供 native/DoP 选择** —— 由设备类型决定）
 std::wstring output_mode_text(bool is_dsd) {
     const int di = static_cast<int>(SendMessageW(g.combo, CB_GETCURSEL, 0, 0));
     const bool asio = (di >= 0 && di < static_cast<int>(g.devices.size()) &&
                        g.devices[static_cast<std::size_t>(di)].asio);
-    if (!is_dsd) { return asio ? L"ASIO" : L"WASAPI 独占"; }
+    if (!is_dsd) {
+        if (!asio) { return L"WASAPI 独占"; }
+        // 带上选中的输出端口（2026-10-29）：多路设备里"用哪一对"必须看得见，
+        // 否则用户只能靠听感猜自己选的是哪一组。
+        const std::wstring port = current_port_text();
+        return port.empty() ? L"ASIO" : (L"ASIO · " + port);
+    }
     // DSD：**不提供选择**，按设备类型自动决定
-    return asio ? L"ASIO / DSD native" : L"WASAPI 独占 / DoP";
+    if (!asio) { return L"WASAPI 独占 / DoP"; }
+    {
+        const std::wstring port = current_port_text();
+        return port.empty() ? L"ASIO / DSD native" : (L"ASIO / DSD native · " + port);
+    }
 }
 
 // ★ SRC 目标率（用户口径 2026-10-23：GUI 里 8×/auto 必须真的生效）★
@@ -500,6 +532,104 @@ void rescan_devices() {
     }
     if (!g.devices.empty()) { SendMessageW(g.combo, CB_SETCURSEL, 0, 0); }
     set_status(L"设备 " + std::to_wstring(g.devices.size()) + L" 个 | 就绪");
+}
+
+// ---------- 输出端口（仅 ASIO，2026-10-29）----------
+//
+// 后台探测选中的 ASIO 驱动有哪些输出端口。**必须异步**：init() 一个 ASIO 驱动
+// 实测要几百毫秒到几秒（MOTU 217–235 ms、有的驱动更久），放在 UI 线程里会卡窗口。
+// 探测结果按 **驱动名** 记账（port_driver）：切换设备时旧结果立刻作废，不会张冠李戴。
+void start_port_probe(const std::string& driver) {
+    if (g.port_probing.load()) { return; }   // 已有一轮在跑，别叠
+    g.port_probing.store(true);
+    g.port_ready.store(false);
+    g.port_driver = driver;
+    std::thread([driver]() {
+        // 临时诊断：延迟 3 秒再 init 驱动 —— 试探"是不是启动时端点刚被激活、设备还没放"
+        std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+        std::vector<hrp::io::asio::AsioPortGroup> groups;
+        std::string err;
+        // 临时诊断：先只读注册表（很快），再 init 驱动 —— 分段看卡在哪
+        {
+            std::string rerr;
+            const auto quick = hrp::io::asio::enumerate_drivers(&rerr, false);
+        }
+        const auto reports = hrp::io::asio::enumerate_drivers(&err, true);
+        for (const auto& r : reports) {
+            if (r.registry_name == driver) {
+                if (!r.error.empty()) { err = r.error; }
+                groups = hrp::io::asio::output_port_groups(r);
+                break;
+            }
+        }
+        // 回到 UI 线程再碰控件：跨线程直接 SendMessage 会等对端，卡住的是自己
+        auto* payload = new std::vector<hrp::io::asio::AsioPortGroup>(std::move(groups));
+        ::PostMessageW(g.hwnd, WM_APP + 41, reinterpret_cast<WPARAM>(payload), 0);
+    }).detach();
+}
+
+// UI 线程：把探测结果填进下拉，默认选第一个
+void apply_port_probe(std::vector<hrp::io::asio::AsioPortGroup>* groups) {
+    std::vector<hrp::io::asio::AsioPortGroup> list;
+    if (groups != nullptr) { list = std::move(*groups); delete groups; }
+    g.port_labels.clear();
+    g.port_first_channel.clear();
+    SendMessageW(g.combo_port, CB_RESETCONTENT, 0, 0);
+    for (const auto& gr : list) {
+        std::wstring text = utf8_to_wide(gr.name.empty() ? "(无名)" : gr.name);
+        text += L"  (ch " + std::to_wstring(gr.first_channel + 1) + L"-" +
+                std::to_wstring(gr.first_channel + gr.channels) + L")";
+        g.port_labels.push_back(text);
+        g.port_first_channel.push_back(gr.first_channel);
+        SendMessageW(g.combo_port, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
+    }
+    g.port_probing.store(false);
+    g.port_ready.store(true);
+    if (!g.port_labels.empty()) {
+        SendMessageW(g.combo_port, CB_SETCURSEL, 0, 0);   // 默认：探测到的第一个输出端口
+        EnableWindow(g.combo_port, TRUE);
+        set_status(L"端口 " + std::to_wstring(g.port_labels.size()) + L" 个（已选第一个）");
+    } else {
+        EnableWindow(g.combo_port, FALSE);
+        set_status(L"该 ASIO 驱动没有报出输出端口");
+    }
+    refresh_transport_ui();
+    // ★ 端口名要立刻反映到信息面板的"输出"那一行（2026-10-29）★
+    //   不加这一句就是"下拉里有端口、面板还写 ASIO"—— 用户在两个地方看到不同的说法。
+    update_info_panels();
+}
+
+// 当前选中的端口（下拉里那一项）→ 起始硬件通道
+long selected_first_output_channel() {
+    if (!g.port_ready.load()) { return 0; }
+    const int sel = static_cast<int>(SendMessageW(g.combo_port, CB_GETCURSEL, 0, 0));
+    if (sel < 0 || sel >= static_cast<int>(g.port_first_channel.size())) { return 0; }
+    return g.port_first_channel[static_cast<std::size_t>(sel)];
+}
+
+// 设备下拉变了：ASIO ⇒ 触发探测并启用下拉；非 ASIO ⇒ 清空并禁用
+void on_device_changed() {
+    const int di = static_cast<int>(SendMessageW(g.combo, CB_GETCURSEL, 0, 0));
+    if (di < 0 || di >= static_cast<int>(g.devices.size())) { return; }
+    const DeviceEntry& d = g.devices[static_cast<std::size_t>(di)];
+    if (!d.asio) {
+        g.port_labels.clear();
+        g.port_first_channel.clear();
+        g.port_driver.clear();
+        g.port_ready.store(false);
+        SendMessageW(g.combo_port, CB_RESETCONTENT, 0, 0);
+        SendMessageW(g.combo_port, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"（仅 ASIO）"));
+        SendMessageW(g.combo_port, CB_SETCURSEL, 0, 0);
+        EnableWindow(g.combo_port, FALSE);
+        return;
+    }
+    const std::string driver = hrp::core::wide_to_utf8(d.id.c_str());
+    if (g.port_driver == driver && g.port_ready.load()) { return; }   // 已经是这个驱动，不重复探测
+    SendMessageW(g.combo_port, CB_RESETCONTENT, 0, 0);
+    SendMessageW(g.combo_port, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"探测中…"));
+    SendMessageW(g.combo_port, CB_SETCURSEL, 0, 0);
+    EnableWindow(g.combo_port, FALSE);
+    start_port_probe(driver);
 }
 
 // ---------- 播放列表 ----------
@@ -800,6 +930,7 @@ void worker_asio(Playback* p) {
     opt.driver = p->driver;
     opt.rate = static_cast<double>(p->rate.load());
     opt.channels = 2;
+    opt.first_output_channel = p->first_output_channel;   // 0 = 原路线
     // 分步自报：卡在哪一步要能看见（这是这类"0 帧且不报错"的唯一线索）
     opt.on_step = [p](const std::string& s) {
         std::lock_guard<std::mutex> lk(p->info_mu);
@@ -856,6 +987,7 @@ void worker_dsd_native(Playback* p) {
     opt.driver = p->driver;
     opt.rate = 176400.0;
     opt.channels = static_cast<long>(ch);
+    opt.first_output_channel = p->first_output_channel;
     opt.max_frames = p->dsf->format().sample_count / 8;   // 每通道字节数上限（1 字节 = 8 位）
     opt.pull = [p, ch, &raw](std::uint8_t* const* dst, std::size_t frames) -> std::size_t {
         if (p->stop.load()) { return 0; }
@@ -1058,6 +1190,7 @@ bool start_track(int index, std::wstring* why) {
             }
             auto pb = std::make_unique<Playback>();
             pb->use_asio = true;
+            pb->first_output_channel = selected_first_output_channel();
             pb->native_dsd = true;
             pb->driver = dev;
             pb->rate.store(dsf->format().dsd_rate);
@@ -1077,6 +1210,7 @@ bool start_track(int index, std::wstring* why) {
         }
         auto pb = std::make_unique<Playback>();
         pb->use_asio = true;
+        pb->first_output_channel = selected_first_output_channel();   // 0 = 原路线
         pb->driver = dev;
         // ★ ASIO 的 SRC（2026-10-23 接通）★ 与 WASAPI 同一套 SrcStream、同一个目标率选择。
         //   以前这条路只把档位存进 cfg（界面写"未接通"）；现在真的按目标率驱动设备。
@@ -1265,6 +1399,10 @@ void state_load() {
         for (std::size_t i = 0; i < g.devices.size(); ++i) {
             if (hrp::core::wide_to_utf8(g.devices[i].label.c_str()) == s.device_label) {
                 SendMessageW(g.combo, CB_SETCURSEL, static_cast<WPARAM>(i), 0);
+                // ★ 恢复配置选中的是 ASIO ⇒ 触发端口探测（2026-10-29）★
+                //   程序设 CB_SETCURSEL **不会**发 CBN_SELCHANGE，所以必须显式调一次；
+                //   否则恢复出来的 ASIO 设备会一直显示"（仅 ASIO）"、端口下拉不可用。
+                on_device_changed();
                 break;
             }
         }
@@ -1672,13 +1810,21 @@ void layout(HWND hwnd) {
     // 刷新按钮（在 SRC 左边）
     const int rescan_x = bits_x - bits_label_w - 2 - 8 - 58;
     MoveWindow(g.btn_rescan, rescan_x, tb.top, 58, row1_inner, TRUE);
-    // "Output:" 标签 + 设备下拉（吃掉中间的全部宽度）
+    // ★ 设备下拉**缩短**，右半边留给端口下拉（2026-10-29 用户要求）★
+    //   以前设备下拉吃掉中间全部宽度；现在按"设备 + 端口"两栏分，
+    //   端口下拉只在 ASIO 时可用，非 ASIO 时显示"（仅 ASIO）"并禁用。
     const int label_w = 52;
     MoveWindow(g.label_out, x + 4, tb.top, label_w, row1_inner, TRUE);
     x += label_w + 6;
     const int combo_right = rescan_x - 8;
-    const int combo_w = combo_right - x;
+    // 两栏：设备 58%、空隙 8 px、端口 42%（端口名比设备名短，够用）
+    const int port_w = ((combo_right - x) * 42) / 100;
+    const int port_x = combo_right - port_w;
+    const int combo_w = port_x - x - 8;
     MoveWindow(g.combo, x, combo_y, combo_w > 120 ? combo_w : 120,
+               static_cast<int>(chan_h + 10 * 18), TRUE);
+    // 端口下拉（同一行的右半边）
+    MoveWindow(g.combo_port, port_x, combo_y, port_w > 90 ? port_w : 90,
                static_cast<int>(chan_h + 10 * 18), TRUE);
 
     // ---- 第 2 行：**曲目信息最大**、播放信息固定宽、音量窄（用户口径 2026-10-21）----
@@ -1831,6 +1977,15 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.combo = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 0,
                                     0, 10, 200, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_COMBO_DEV)),
                                     nullptr, nullptr);
+            // ★ 端口下拉（2026-10-29）★ 与设备下拉同一行、右半边；非 ASIO 时禁用
+            //   为什么用 COMBOBOX 而不是只显示文字：用户要"在下拉中可选"。
+            g.combo_port = CreateWindowW(L"COMBOBOX", L"",
+                                        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                        0, 0, 10, 200, hwnd,
+                                        reinterpret_cast<HMENU>(
+                                            static_cast<INT_PTR>(ID_COMBO_PORT)),
+                                        nullptr, nullptr);
+            EnableWindow(g.combo_port, FALSE);
             g.btn_rescan = CreateWindowW(L"BUTTON", L"刷新", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 10, 10,
                                          hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_BTN_RESCAN)), nullptr,
                                          nullptr);
@@ -1943,6 +2098,8 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }, 1, 0);
             DragAcceptFiles(hwnd, TRUE);
             rescan_devices();
+            // 启动时若默认设备就是 ASIO，先把端口探测起来（异步，不卡首帧）
+            on_device_changed();
             refresh_list();
             update_info_panels();
             layout(hwnd);
@@ -2383,8 +2540,21 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (k >= 0 && k < static_cast<int>(g.devices.size())) {
                     set_status(L"已选输出：" + g.devices[static_cast<std::size_t>(k)].label);
                 }
+                on_device_changed();   // ASIO ⇒ 异步探测端口；非 ASIO ⇒ 禁用端口下拉
                 return 0;
             }
+            if (id == ID_COMBO_PORT && HIWORD(wp) == CBN_SELCHANGE) {
+                const int k = static_cast<int>(SendMessageW(g.combo_port, CB_GETCURSEL, 0, 0));
+                if (k >= 0 && k < static_cast<int>(g.port_labels.size())) {
+                    set_status(L"输出端口：" + g.port_labels[static_cast<std::size_t>(k)]);
+                    update_info_panels();
+                }
+                return 0;
+            }
+            return 0;   // 其余 WM_COMMAND（按钮等）走下面的分支
+        }
+        case (WM_APP + 41): {   // 端口探测完成（payload 由探测线程 new 出来，这里接管）
+            apply_port_probe(reinterpret_cast<std::vector<hrp::io::asio::AsioPortGroup>*>(wp));
             return 0;
         }
         case WM_NOTIFY: {
@@ -2575,3 +2745,5 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
     if (SUCCEEDED(hr_com)) { ::CoUninitialize(); }
     return static_cast<int>(msg.wParam);
 }
+
+

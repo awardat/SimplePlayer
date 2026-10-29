@@ -458,6 +458,53 @@ const char* describe_io_format(long asio_io_format_type) {
     return "invalid/unspecified";
 }
 
+// ---- 端口组（2026-10-29）----
+// 分组规则：**相邻且同名**的通道算一组。驱动给的通道名就是 WASAPI 端点名的来源
+// （MOTU：`Main Out 1-2` ↔ `MOTU Main Out 1-2`），所以按名字聚比按固定 2 路切可靠。
+namespace {
+
+std::vector<AsioPortGroup> port_groups(const DriverReport& report, bool want_input) {
+    std::vector<AsioPortGroup> groups;
+    std::size_t ordinal = 0;   // 方向内的 0 基序号（ASIO 全局号输入从 15 起，容易误解）
+    std::size_t i = 0;
+    while (i < report.channels.size()) {
+        if (report.channels[i].is_input != want_input) {
+            ++i;
+            continue;
+        }
+        AsioPortGroup g;
+        g.name = report.channels[i].name;
+        g.first_channel = static_cast<long>(ordinal);
+        g.type_uniform = true;
+        g.bank_disabled =
+            (g.name.empty() || g.name.find("Bank Disabled") != std::string::npos);
+        std::size_t j = i;
+        while (j < report.channels.size() && report.channels[j].is_input == want_input &&
+               report.channels[j].name == g.name) {
+            if (g.channels == 0) {
+                g.sample_type = report.channels[j].sample_type;
+            } else if (report.channels[j].sample_type != g.sample_type) {
+                g.type_uniform = false;
+            }
+            ++g.channels;
+            ++j;
+            ++ordinal;
+        }
+        groups.push_back(std::move(g));
+        i = j;
+    }
+    return groups;
+}
+
+}  // namespace
+
+std::vector<AsioPortGroup> output_port_groups(const DriverReport& report) {
+    return port_groups(report, false);
+}
+
+std::vector<AsioPortGroup> input_port_groups(const DriverReport& report) {
+    return port_groups(report, true);
+}
 PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
                            const PcmPlaybackOptions& options) {
     PcmPlaybackResult r;
@@ -559,11 +606,25 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     if (asio->getChannels(&in_ch, &out_ch) != ASE_OK) {
         return fail("ASIOGetChannels 失败");
     }
+    // ★ 指定输出端口（2026-10-29）：起始通道 + 通道数不能越过驱动的输出通道数 ★
+    //   不指定时 first_output_channel = 0 ⇒ 与以前行为完全一致。
+    if (options.first_output_channel < 0) {
+        return fail("起始输出通道非法（不能为负）：" +
+                    std::to_string(options.first_output_channel));
+    }
+    if (options.first_output_channel + options.channels > out_ch) {
+        return fail("请求的输出端口越界：起始通道 " +
+                    std::to_string(options.first_output_channel) + " + " +
+                    std::to_string(options.channels) + " 路 > 驱动只有 " +
+                    std::to_string(out_ch) + " 个输出通道");
+    }
     if (out_ch < options.channels) {
         return fail("驱动的输出通道只有 " + std::to_string(out_ch) + " 个，而请求了 " +
                     std::to_string(options.channels) + " 个");
     }
     r.channels = options.channels;
+    r.first_output_channel = options.first_output_channel;
+    r.output_channels_used = options.channels;
 
     // ---- 驱动当前的 IO / 总线格式：**只回读，绝不设置** ----
     // 设置（kAsioSetIoFormat + kASIODSDFormat）是"切到 DSD"，不在本项目范围内；
@@ -638,7 +699,7 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     long sample_type = 0;
     for (long c = 0; c < options.channels; ++c) {
         ASIOChannelInfo info{};
-        info.channel = c;
+        info.channel = options.first_output_channel + c;   // 绝对通道号
         info.isInput = ASIOFalse;
         if (asio->getChannelInfo(&info) != ASE_OK) {
             return fail("ASIOGetChannelInfo 失败（通道 " + std::to_string(c) + "）");
@@ -692,7 +753,7 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     ASIOBufferInfo infos[kMaxChannels] = {};
     for (long c = 0; c < options.channels; ++c) {
         infos[c].isInput = ASIOFalse;
-        infos[c].channelNum = c;
+        infos[c].channelNum = options.first_output_channel + c;
         infos[c].buffers[0] = nullptr;
         infos[c].buffers[1] = nullptr;
     }
@@ -1133,7 +1194,7 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
         // ★ 切换之后再读类型（切换之前读到的是 PCM 的类型）★
         {
             ASIOChannelInfo info{};
-            info.channel = 0;
+            info.channel = options.first_output_channel;
             info.isInput = ASIOFalse;
             if (asio->getChannelInfo(&info) != ASE_OK) { return fail_dsd("ASIOGetChannelInfo 失败"); }
             r.sample_type = static_cast<long>(info.type);
@@ -1180,7 +1241,7 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
     static ASIOBufferInfo infos[kMaxCh];
     for (long c = 0; c < options.channels; ++c) {
         infos[c].isInput = ASIOFalse;
-        infos[c].channelNum = static_cast<long>(c);
+        infos[c].channelNum = options.first_output_channel + static_cast<long>(c);
         infos[c].buffers[0] = nullptr;
         infos[c].buffers[1] = nullptr;
     }
