@@ -930,7 +930,9 @@ void worker_asio(Playback* p) {
     opt.driver = p->driver;
     opt.rate = static_cast<double>(p->rate.load());
     opt.channels = 2;
-    opt.first_output_channel = p->first_output_channel;   // 0 = 原路线
+    opt.first_output_channel = p->first_output_channel;
+    // sysRef：GUI 宿主传主窗口句柄（参考探针传的是控制台窗口）
+    opt.host_window = g.hwnd;
     // 分步自报：卡在哪一步要能看见（这是这类"0 帧且不报错"的唯一线索）
     opt.on_step = [p](const std::string& s) {
         std::lock_guard<std::mutex> lk(p->info_mu);
@@ -988,6 +990,8 @@ void worker_dsd_native(Playback* p) {
     opt.rate = 176400.0;
     opt.channels = static_cast<long>(ch);
     opt.first_output_channel = p->first_output_channel;
+    // sysRef：GUI 宿主传主窗口句柄（参考探针传的是控制台窗口）
+    opt.host_window = g.hwnd;
     opt.max_frames = p->dsf->format().sample_count / 8;   // 每通道字节数上限（1 字节 = 8 位）
     opt.pull = [p, ch, &raw](std::uint8_t* const* dst, std::size_t frames) -> std::size_t {
         if (p->stop.load()) { return 0; }

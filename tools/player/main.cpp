@@ -95,6 +95,7 @@ struct Options {
     // ★ 输出端口（2026-10-29）★ 多路 ASIO 设备里选哪一对：空 = 原路线（通道 0/1）。
     //   可写端口组序号（1 基）或端口名（如 "Analog 3-4"）。
     std::string asio_port;
+    void* host_window = nullptr;      // ASIO init 的 sysRef（控制台窗口；GUI 传主窗口）
     bool asio_register_all = false;   // 排障：注册整条输出总线
     bool asio_no_inputs = false;      // 排障：不注册输入通道
     long first_output_channel = 0;   // 解析后的起始通道（0 = 原路线）
@@ -838,6 +839,8 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
     popt.first_output_channel = opt.first_output_channel;   // 0 = 原路线
     popt.register_all_outputs = opt.asio_register_all;
     popt.register_inputs = !opt.asio_no_inputs;
+    // sysRef：控制台宿主传自己的控制台窗口（参考探针就是这么传的）
+    popt.host_window = opt.host_window;
     popt.max_frames = out_limit;
     popt.stall_ms = opt.stall_ms;
     // ★ 2026-10-23：这里原来设 `popt.dsd_probe`（"只探测不送流"）—— 那是**死设置**：
@@ -869,6 +872,7 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
         dopts.rate = 176400.0;                       // 载体率（真机答案）
         dopts.channels = static_cast<long>(ch);
         dopts.first_output_channel = opt.first_output_channel;
+        dopts.host_window = opt.host_window;
         // ★ 单位换算（2026-10-21 修）：`rate` 是**载体率** 176,400，而 pull 的 `frames` 是**每通道字节数**。
         //   1 个载体样本 = 16 个 DSD 位 = **2 字节** ⇒ 每秒每通道 = rate × 2 = 352,800 字节（DSD64）。
         //   原来写成 `seconds × rate` ⇒ 只放了**请求时长的一半**（实测：--seconds 1 只写了 176,400 字节/通道）。
@@ -1203,6 +1207,9 @@ int main(int argc, char** argv) {
     }
 #endif
     Options opt;
+    // ★ ASIO 的 sysRef 用控制台窗口（2026-10-29）★ 参考探针传的就是 GetConsoleWindow()。
+    //   重定向到管道时仍返回控制台句柄；无控制台（服务/计划任务）时是 0 = nullptr，与以前一致。
+    opt.host_window = ::GetConsoleWindow();
     std::vector<std::string> positional;
     auto next = [&](int& i, const char* what) -> std::string {
         if (i + 1 >= argc) {

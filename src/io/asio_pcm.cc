@@ -637,7 +637,9 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     // 就是"同一 COM 对象跨 apartment 使用"——WASAPI 侧这么做过，**4/4 崩溃**，
     // gdb 现场：main → AudioRenderer::run → WasapiOutput::prefill → AudioSes.dll → SIGSEGV。
     // 真要给驱动调用设上限，正确做法是**整段会话放在同一个工作线程上**（见 README 第六节的记录）。
-    if (asio->init(nullptr) == ASIOFalse) {
+    // ★ sysRef 传宿主窗口（2026-10-29）★ 参考探针传 GetConsoleWindow()，我们原来传 nullptr。
+    //   有些驱动用这个句柄建自己的隐藏窗口/挂消息泵；nullptr 会让它走不同分支。
+    if (asio->init(options.host_window) == ASIOFalse) {
         char message[124] = {};
         asio->getErrorMessage(message);
         return fail(std::string("ASIO init 失败") +
@@ -698,7 +700,17 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     }
     const double want_rate = (options.rate > 0.0) ? options.rate : current;
     r.requested_rate = want_rate;
-    if (want_rate != current) {
+    // ★ 排障开关：SP_ASIO_NO_SETRATE=1 ⇒ **不切采样率**，用驱动当前率 ★
+    //   依据：参考探针只在命令行给 `--rate` 时才 setSampleRate，而 `run_stream_matrix`
+    //   跑探针时**没给** `--rate` ⇒ 探针全程用驱动当前率，却拿到 85 次回调。
+    //   我们总是切到源率 —— 如果该驱动在"被切率后"不给回调，这就是差别所在。
+    bool skip_set_rate = false;
+    if (const char* nsr = std::getenv("SP_ASIO_NO_SETRATE"); nsr != nullptr && nsr[0] == '1') {
+        skip_set_rate = true;
+        step("实验：SP_ASIO_NO_SETRATE=1 ⇒ 不切采样率（用驱动当前 " +
+             std::to_string(static_cast<int>(current)) + " Hz）");
+    }
+    if (!skip_set_rate && want_rate != current) {
         const ASIOError can_err = asio->canSampleRate(want_rate);
         r.can_sample_rate_result = static_cast<long>(can_err);
         if (can_err != ASE_OK) {
@@ -1031,6 +1043,18 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
         if (options.stall_ms != 0) {
             const std::uint64_t cb_now = callbacks.load(std::memory_order_relaxed);
             if (cb_now != last_callbacks) {
+                // ★ 每收到一次回调就调一次 outputReady（2026-10-29）★
+                //   参考探针在主循环里就是这么做的（检测到新 buffer 后立刻调）；
+                //   ASIO 里它是"告诉驱动这块数据已经写好"的可选优化，MOTU 需要它才持续给回调。
+                if (output_ready_ok > 0 || !output_ready_done) {
+                    const ASIOError ore2 = asio->outputReady();
+                    if (ore2 == ASE_OK || ore2 == ASE_SUCCESS) {
+                        ++output_ready_ok;
+                    } else {
+                        ++output_ready_err;
+                        output_ready_done = true;
+                    }
+                }
                 last_callbacks = cb_now;
                 last_callback_time = std::chrono::steady_clock::now();
             } else {
@@ -1205,7 +1229,7 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
     r.driver_name = name;
 
     step("[DSD 2/6] ASIOInit");
-    if (asio->init(nullptr) == ASIOFalse) { return fail("ASIO init 失败"); }
+    if (asio->init(options.host_window) == ASIOFalse) { return fail("ASIO init 失败"); }
 
     // ★ 收尾守卫（2026-10-20 补）★ 切过 DSD 之后，**任何**离开路径（正常结束 / 失败 / 中断）都必须：
     //   stop → disposeBuffers → 切回 **PCM 格式** → 恢复切之前的**采样率**，并回读作为见证。

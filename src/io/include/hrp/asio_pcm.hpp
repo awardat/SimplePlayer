@@ -84,6 +84,11 @@ struct PcmPlaybackOptions {
     //   我们只写输出、从不读输入，注册它们纯粹是为了满足驱动的传输前提。
     //   `false` 只留给"纯输出驱动"与 A/B 排障。
     bool register_inputs = true;
+    // ★ `IASIO::init(sysRef)` 的"系统引用"（Windows 上是宿主窗口句柄）★
+    //   参考探针传的是 `GetConsoleWindow()`，我们原来一律传 nullptr。
+    //   有些驱动用这个句柄建自己的隐藏窗口/挂消息泵，nullptr 会让它走不同分支；
+    //   控制台宿主传 GetConsoleWindow()，GUI 传主窗口 HWND。nullptr 仍允许（兼容）。
+    void* host_window = nullptr;
     // ★ 是否把**该设备全部输出通道**都注册（2026-10-29 排障用）★
     //   参考探针成功时注册的是 14 进 + **14 出**；我们平时只注册选中的那一对。
     //   打开后未选中的输出通道会写**静音**（0 字节对所有 PCM 类型都是静音）。
@@ -126,6 +131,8 @@ struct PcmPlaybackOptions {
 // 缓冲 32,768 样本/通道（= 185.7 ms）；`bufferInfos[i].buffers[idx]` 是**字节指针**，每回调拷 bufferSize 字节。
 struct DsdNativeOptions {
     std::string driver;              // 注册表名或 CLSID；空 = 第一个
+    // sysRef（同 PcmPlaybackOptions::host_window）：Windows 上是宿主窗口句柄
+    void* host_window = nullptr;
     double rate = 176400.0;          // ★ 载体率（不是 DSD 率）★
     long channels = 2;
     // 输出端口（同 PcmPlaybackOptions::first_output_channel）：0 = 从通道 0 开始（原路线）
