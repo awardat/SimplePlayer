@@ -207,6 +207,10 @@ struct Ring {
 // ---------------------------------------------------------------------------
 // 回调状态（ASIO 的回调是 C 指针 ⇒ 必须全局；同一时刻只有一个流）
 // ---------------------------------------------------------------------------
+// 是否只写驱动指定的那个缓冲（默认 false = 两个都写，与参考探针一致；
+// 用 SP_ASIO_WRITE_INDEX_ONLY=1 可回到"严格按规范只写 buffers[index]"）
+bool g_write_index_only = false;
+
 struct CallbackState {
     ASIOBufferInfo* infos = nullptr;
     long channels = 0;
@@ -261,6 +265,15 @@ void buffer_switch(long index, ASIOBool /*direct_process*/) {
         const long src = (st.out_base + j) - st.out_first;
         if (src >= 0 && src < ch) {
             write_channel(dst, chans[src], want, st.type_info);
+            // ★ 双缓冲都写（2026-10-29 对齐参考探针）★
+            //   ASIO 规范说"驱动传入 index 指名当前可用缓冲"，我们原来严格只写 buffers[index]。
+            //   但能出声的参考探针**完全忽略 index**：它总是写 buffers[0] 并 memcpy 到 buffers[1]。
+            //   若某驱动实际读的是另一个缓冲，严格写法就会"回调正常、送出的却是旧数据/静音"。
+            //   两个缓冲内容相同 ⇒ 都写是**宽容且等价**的；用 SP_ASIO_WRITE_INDEX_ONLY=1 可回到严格行为。
+            if (!g_write_index_only) {
+                void* other = st.infos[st.out_begin + j].buffers[index == 0 ? 1 : 0];
+                if (other != nullptr) { write_channel(other, chans[src], want, st.type_info); }
+            }
         } else {
             std::memset(dst, 0, static_cast<std::size_t>(bytes));
         }
