@@ -43,6 +43,22 @@ HRP_TEST(asio_enumeration_is_safe_and_self_consistent) {
         HRP_CHECK_EQ(d.current_rate, 0.0);
         HRP_CHECK_EQ(d.supported_rates.empty(), true);
         HRP_CHECK_EQ(d.output_channel_types.empty(), true);
+        // ★ 模块来源必须在允许集合里（2026-10-29 加，用户实测 MOTU）★
+        //   背景：以前只认 InprocServer32，且把字段当成"DLL"；实际还有两种形态：
+        //   ① ASIO 键下直接写 dll 值；② 写 drv 值（MOTU 装的是 **.DRV** 包装模块）。
+        //   这条判据允许"没有模块路径"（有些驱动注册确实只给 CLSID），但**不许**出现
+        //   集合外的来源串 —— 那说明有人又加了识别路径却没登记，sp-list 就可能又漏驱动。
+        const std::string& src = d.module_source;
+        const bool legal_src = src.empty() || src == "asio-key:dll" ||
+                               src == "asio-key:drv" || src == "inprocserver32";
+        HRP_CHECK_EQ(legal_src, true);
+        // 有路径就必须是绝对路径（相对路径是"读错了值"的经典症状）
+        if (!d.dll_path.empty()) {
+            const char c1 = d.dll_path.size() > 2 ? d.dll_path[1] : 0;
+            const char c2 = d.dll_path.size() > 2 ? d.dll_path[2] : 0;
+            const bool absolute = (c1 == ':' && (c2 == '\\' || c2 == '/'));
+            HRP_CHECK_EQ(absolute, true);
+        }
     }
     // 有错误时必须有内容（空指针语义）
     (void)err;
@@ -54,3 +70,4 @@ HRP_TEST(asio_enumeration_is_safe_and_self_consistent) {
 // ② 在没有消息泵的环境下会直接访问违规（实测退出码 0xC0000005）。
 // 探测能力（驱动名/通道数/缓冲/采样类型）由**过程级**判据覆盖：
 //   tools/dev/check-m2.ps1（它真的播放，并且在自报里逐项检查这些字段）。
+

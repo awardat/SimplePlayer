@@ -130,23 +130,38 @@ void query_one(HKEY root, const wchar_t* root_name, const std::wstring& subkey,
         ::RegCloseKey(key);
         return;
     }
+    // ---- 实现模块路径：**三种注册形态都要认**（2026-10-29 用户实测 MOTU）----
+    //   ① ASIO 键下的 `dll` 值      —— 有的驱动直接写在这里
+    //   ② ASIO 键下的 `drv` 值      —— 用户实测存在的形态；以前只读 InprocServer32，这类驱动会显示成"没有模块"
+    //   ③ InprocServer32 的默认值   —— 本机 MOTU 就是这样，而且它指向 **MFWAASIO.DRV**（不是 .dll）
+    //   ⇒ 字段名沿用 dll_path（不动既有调用方），语义是"实现模块"；来源记在 module_source 里。
     std::wstring dll_path;
-    HKEY server = nullptr;
-    const std::wstring server_path =
-        L"SOFTWARE\\Classes\\CLSID\\" + clsid_text + L"\\InprocServer32";
-    if (::RegOpenKeyExW(root, server_path.c_str(), 0, KEY_READ, &server) == ERROR_SUCCESS) {
-        (void)read_reg_string(server, nullptr, dll_path);
-        ::RegCloseKey(server);
-    }
-    if (dll_path.empty()) {
-        HKEY classes = nullptr;
-        if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE,
-                            (std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + clsid_text +
-                             L"\\InprocServer32")
-                                .c_str(),
-                            0, KEY_READ, &classes) == ERROR_SUCCESS) {
-            (void)read_reg_string(classes, nullptr, dll_path);
-            ::RegCloseKey(classes);
+    if (read_reg_string(key, L"dll", dll_path)) {
+        report.module_source = "asio-key:dll";
+    } else if (read_reg_string(key, L"drv", dll_path)) {
+        report.module_source = "asio-key:drv";
+    } else {
+        dll_path.clear();
+        HKEY server = nullptr;
+        const std::wstring server_path =
+            L"SOFTWARE\\Classes\\CLSID\\" + clsid_text + L"\\InprocServer32";
+        if (::RegOpenKeyExW(root, server_path.c_str(), 0, KEY_READ, &server) == ERROR_SUCCESS) {
+            (void)read_reg_string(server, nullptr, dll_path);
+            ::RegCloseKey(server);
+        }
+        if (dll_path.empty()) {
+            HKEY classes = nullptr;
+            if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                                (std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + clsid_text +
+                                 L"\\InprocServer32")
+                                    .c_str(),
+                                0, KEY_READ, &classes) == ERROR_SUCCESS) {
+                (void)read_reg_string(classes, nullptr, dll_path);
+                ::RegCloseKey(classes);
+            }
+        }
+        if (!dll_path.empty()) {
+            report.module_source = "inprocserver32";
         }
     }
     report.dll_path = utf8(dll_path);
@@ -263,3 +278,4 @@ std::vector<DriverReport> enumerate_drivers(std::string* error, bool probe_capab
 }
 
 }  // namespace hrp::io::asio
+

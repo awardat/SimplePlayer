@@ -8,7 +8,12 @@ namespace hrp::io::asio {
 struct DriverReport {
     std::string registry_name;
     std::string clsid;
+    // 模块路径：可能是 .dll，也可能是 **.drv**（MOTU 就是 `MFWAASIO.DRV`）。
+    // 名字沿用 dll_path 是为了不动既有调用方；语义是"实现模块"。
     std::string dll_path;
+    // 这个路径**从哪读到的**（诊断用）：`asio-key:dll` / `asio-key:drv` /
+    // `inprocserver32` / 空 = 没找到。有些驱动的注册只写 `drv`，不写 InprocServer32。
+    std::string module_source;
     std::string driver_name;
     long asio_version = 0;
     long driver_version = 0;

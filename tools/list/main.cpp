@@ -37,7 +37,10 @@ struct Options {
     bool json = false;
     bool input = true;
     bool caps = true;
-    bool asio_probe = true;
+    // ★ 默认**只读注册表**（2026-10-29 用户实测）★ 探测要对每个驱动 init()，
+    //   本机 MOTU 的 .DRV 一慢，整批 probe 会被 5 秒超时放弃 ⇒ 整张表都列不出来。
+    //   所以默认只读（保证"一定列全"），在线属性要显式 --asio-probe。
+    bool asio_probe = false;
     bool volume = false;
     unsigned timeout_ms = 5000;
 };
@@ -51,7 +54,7 @@ void usage() {
         "  --json            机器可读输出\n"
         "  --no-input        跳过采集（输入）端点\n"
         "  --no-caps         跳过独占能力探测（最快；不激活 IAudioClient）\n"
-        "  --no-asio-probe   只读注册表枚举 ASIO 驱动（**不改设备采样率**）\n"
+        "  --asio-probe      附带 ASIO 在线属性（会 init() 驱动，**会改设备采样率**）\n"
         "  --volume          附带端点音量（只读）\n"
         "  --timeout-ms N    单个设备调用上限（默认 5000；0 = 不设）\n"
         "\n"
@@ -150,12 +153,46 @@ int run(const Options& opt) {
     }
 
     // ---- ASIO 驱动（在线属性可选）----
+    // ★ ASIO：**先只读拿全表**，再（可选）补在线属性 ★
+    //   为什么分两步：probe 要对每个驱动 init()，某个驱动慢/卡会拖垮整批调用
+    //   （实测 2026-10-29：MOTU 的 .DRV + 5 秒上限 ⇒ 整张表变空 —— 用户看到的就是"驱动没列出"）。
+    //   现在即使 probe 失败，清单也一定在；在线属性缺失会**明说**。
     std::vector<hrp::io::asio::DriverReport> asio;
     {
         std::string aerr;
-        (void)hrp::core::bounded_call(opt.timeout_ms, [&]() {
-            asio = hrp::io::asio::enumerate_drivers(&aerr, opt.asio_probe);
+        if (!hrp::core::bounded_call(opt.timeout_ms, [&]() {
+                asio = hrp::io::asio::enumerate_drivers(&aerr, false);
+            })) {
+            std::fprintf(stderr, "  枚举 ASIO 注册表超时（%u ms）\n", opt.timeout_ms);
+        }
+    }
+    std::string asio_probe_note;   // 在线属性为什么缺失（有值就打印）
+    if (opt.asio_probe && !asio.empty()) {
+        std::vector<hrp::io::asio::DriverReport> probed;
+        const bool ok = hrp::core::bounded_call(opt.timeout_ms * 4u, [&]() {
+            probed = hrp::io::asio::enumerate_drivers(nullptr, true);
         });
+        if (!ok) {
+            asio_probe_note = "在线属性未取到（探测超时）";
+        } else {
+            std::size_t merged = 0;
+            for (const auto& pd : probed) {
+                for (auto& d : asio) {
+                    if (d.registry_name == pd.registry_name) {
+                        const std::string keep_src = d.module_source;
+                        const std::string keep_path = d.dll_path;
+                        d = pd;
+                        if (d.module_source.empty()) { d.module_source = keep_src; }
+                        if (d.dll_path.empty()) { d.dll_path = keep_path; }
+                        ++merged;
+                        break;
+                    }
+                }
+            }
+            if (merged == 0) {
+                asio_probe_note = "在线属性未取到（探测未返回任何驱动）";
+            }
+        }
     }
 
     if (opt.json) {
@@ -240,9 +277,10 @@ int run(const Options& opt) {
                 std::printf(",");
             }
             std::printf("{\"index\":%zu,\"registry_name\":%s,\"driver_name\":%s,\"clsid\":%s,"
-                        "\"dll_path\":%s,\"probed\":%s",
+                        "\"module\":%s,\"module_source\":%s,\"probed\":%s",
                         i, jstr(d.registry_name).c_str(), jstr(d.driver_name).c_str(),
                         jstr(d.clsid).c_str(), jstr(d.dll_path).c_str(),
+                        jstr(d.module_source).c_str(),
                         opt.asio_probe ? "true" : "false");
             if (opt.asio_probe) {
                 std::printf(",\"asio_version\":%ld,\"driver_version\":%ld,"
@@ -339,7 +377,18 @@ int run(const Options& opt) {
             std::printf("      驱动声明名 : %s\n", d.driver_name.c_str());
         }
         if (!d.dll_path.empty()) {
-            std::printf("      DLL        : %s\n", d.dll_path.c_str());
+        if (!d.dll_path.empty()) {
+            // 标签用"模块"而不是"DLL"：MOTU 注册的是 **.DRV**（2026-10-29 用户指出）。
+            const bool is_drv =
+                d.dll_path.size() > 4 &&
+                (d.dll_path.compare(d.dll_path.size() - 4, 4, ".drv") == 0 ||
+                 d.dll_path.compare(d.dll_path.size() - 4, 4, ".DRV") == 0);
+            std::printf("      模块       : %s%s（来源 %s）\n", d.dll_path.c_str(),
+                        is_drv ? "  ← .drv：驱动包装模块，不是普通 DLL" : "",
+                        d.module_source.empty() ? "未知" : d.module_source.c_str());
+        } else {
+            std::printf("      模块       : （注册表里没有模块路径）\n");
+        }
         }
         if (opt.asio_probe) {
             if (!d.error.empty()) {
@@ -413,6 +462,8 @@ int main(int argc, char** argv) {
             opt.input = false;
         } else if (a == "--no-caps") {
             opt.caps = false;
+        } else if (a == "--asio-probe") {
+            opt.asio_probe = true;
         } else if (a == "--no-asio-probe") {
             opt.asio_probe = false;
         } else if (a == "--volume") {
@@ -430,3 +481,7 @@ int main(int argc, char** argv) {
     }
     return run(opt);
 }
+
+
+
+

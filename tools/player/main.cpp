@@ -537,7 +537,13 @@ int do_list(const Options& opt) {
                 std::printf("      驱动声明名 : %s\n", d.driver_name.c_str());
             }
             if (!d.dll_path.empty()) {
-                std::printf("      DLL        : %s\n", d.dll_path.c_str());
+            // 标签用"模块"：MOTU 注册的是 **.DRV**（2026-10-29 用户指出），叫 DLL 会误导
+            const bool is_drv =
+                d.dll_path.size() > 4 &&
+                (d.dll_path.compare(d.dll_path.size() - 4, 4, ".drv") == 0 ||
+                 d.dll_path.compare(d.dll_path.size() - 4, 4, ".DRV") == 0);
+            std::printf("      模块       : %s%s\n", d.dll_path.c_str(),
+                        is_drv ? "  ← .drv 包装模块" : "");
             }
         }
         std::printf("  注：`--driver` 接的是上面**方括号里的注册表键名**（或 CLSID）。\n");
@@ -1774,3 +1780,4 @@ int main(int argc, char** argv) {
     rep.put_u("dump_bytes", st.dump_bytes);
     return finish(pass ? 0 : 1, pass ? "" : err);
 }
+
