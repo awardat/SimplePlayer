@@ -95,6 +95,8 @@ struct Options {
     // ★ 输出端口（2026-10-29）★ 多路 ASIO 设备里选哪一对：空 = 原路线（通道 0/1）。
     //   可写端口组序号（1 基）或端口名（如 "Analog 3-4"）。
     std::string asio_port;
+    bool asio_register_all = false;   // 排障：注册整条输出总线
+    bool asio_no_inputs = false;      // 排障：不注册输入通道
     long first_output_channel = 0;   // 解析后的起始通道（0 = 原路线）
     std::string asio_port_name;      // 解析后的端口名（自报用）
     std::string report_path;  // ASCII 机器可读报告（判据脚本用它，避免控制台编码问题）
@@ -161,6 +163,8 @@ void usage() {
         "  --driver <名>        ASIO 驱动（注册表键名或 CLSID；默认第一个）\n"
         "  --asio-port <n|名字>  多路 ASIO 设备选输出端口：序号（1 基，见 sp-list）或端口名\n"
         "                     （如 \"Analog 3-4\"）；不给 = 原路线（通道 1-2）\n"
+        "  --asio-register-all 把整条输出总线都注册给驱动（未选中的通道写静音；排障用）\n"
+        "  --asio-no-inputs    不注册输入通道（排障用：对比\"注册输入是不是前提\"）\n"
         "  --device <id>        WASAPI 端点（默认系统默认）\n"
         "  --buffer-ms <n>      WASAPI 独占缓冲时长（默认 40 ms）\n"
         "  --seconds <n>        只播放 n 秒（按**源侧**帧数判定；长文件建议用它）\n"
@@ -832,6 +836,8 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
     popt.rate = static_cast<double>(out_rate);   // 开了 SRC ⇒ 请求**目标**率
     popt.channels = static_cast<long>(channels);
     popt.first_output_channel = opt.first_output_channel;   // 0 = 原路线
+    popt.register_all_outputs = opt.asio_register_all;
+    popt.register_inputs = !opt.asio_no_inputs;
     popt.max_frames = out_limit;
     popt.stall_ms = opt.stall_ms;
     // ★ 2026-10-23：这里原来设 `popt.dsd_probe`（"只探测不送流"）—— 那是**死设置**：
@@ -1069,6 +1075,14 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
                 static_cast<unsigned long long>(res.frames_written),
                 static_cast<unsigned long long>(res.frames_from_source));
     std::printf("欠载       : %llu 次\n", static_cast<unsigned long long>(res.underruns));
+    // ★ 传输"点着"过程与通道注册数（2026-10-29）★ 0 回调时这两项是唯一线索：
+    //   注册输入 0 个 / outputReady 一次没成功 ⇒ 驱动侧传输前提没满足（MOTU 就是这样）。
+    std::printf("注册输入   : %ld 个（只注册不使用）\n", res.input_channels_registered);
+    std::printf("outputReady : 成功 %ld 次，失败 %ld 次%s\n", res.output_ready_ok,
+                res.output_ready_err,
+                (res.output_ready_ok == 0 && res.output_ready_err == 0)
+                    ? "（start 后没轮到调用 —— 一上来就收到回调，正常）"
+                    : "");
     if (res.driver_vs_written > 0.0) {
         std::printf("样本时钟   : 驱动/写入 = %.6f（≈1 说明单位一致；8 说明少写 8 倍）\n",
                     res.driver_vs_written);
@@ -1226,6 +1240,12 @@ int main(int argc, char** argv) {
             opt.gain_db = std::atof(next(i, "--gain").c_str());
         } else if (a == "--dop") {
             opt.dop = true;
+        } else if (a == "--asio-register-all") {
+            // 排障用：把整条输出总线都注册给驱动（未选中的通道写静音）
+            opt.asio_register_all = true;
+        } else if (a == "--asio-no-inputs") {
+            // 排障用：不注册输入通道（A/B 对比）
+            opt.asio_no_inputs = true;
         } else if (a == "--asio-port" || a == "--port") {
             opt.asio_port = next(i, "--asio-port");
         } else if (a == "--driver") {

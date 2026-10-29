@@ -181,6 +181,11 @@ g++ -std=c++20 -O1 -I src/core/include -I src/dsp/include -I src/io/include -I s
 
 ---
 
+> ★ **2026-10-29 后续**：现象 B 已定位到两处宿主侧缺口（`asioMessage(kAsioSupportsTimeInfo)`
+> 应答 + `start()` 后轮询 `outputReady()` + 注册输入通道），见
+> [`研究报告-ASIO零回调-timeInfo门控.md`](研究报告-ASIO零回调-timeInfo门控.md) 及其 §9 订正。
+> 本报告的 §5 假设 1（收尾把驱动留坏）仍未被证实，§7 实验 A/B 仍值得在**设备正常**的机器上跑。
+
 ## 9. 一句话结论
 
 **现象 A（`init()` 返回 0）与现象 B（流零回调）都不是我们代码的选择造成的**：

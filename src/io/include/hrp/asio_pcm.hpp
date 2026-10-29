@@ -79,6 +79,16 @@ struct PcmPlaybackOptions {
     //   要在 ASIO 上指定"用哪一对"，就是给起始通道（0 / 2 / 4 …）。
     //   **0 = 原路线**（从通道 0 开始），所以不指定端口时行为与以前完全一致。
     long first_output_channel = 0;
+    // ★ 是否把驱动**输入通道也注册**（2026-10-29 实测必要）★
+    //   MOTU：同一份探针，注册 14 进 + 14 出 ⇒ 回调 85 次；`--out-only 2`（不注册输入）⇒ 回调 0 次。
+    //   我们只写输出、从不读输入，注册它们纯粹是为了满足驱动的传输前提。
+    //   `false` 只留给"纯输出驱动"与 A/B 排障。
+    bool register_inputs = true;
+    // ★ 是否把**该设备全部输出通道**都注册（2026-10-29 排障用）★
+    //   参考探针成功时注册的是 14 进 + **14 出**；我们平时只注册选中的那一对。
+    //   打开后未选中的输出通道会写**静音**（0 字节对所有 PCM 类型都是静音）。
+    //   有些驱动可能要"整条输出总线都交给它"才肯产生回调 —— 需要实测确认，默认关。
+    bool register_all_outputs = false;
     std::uint64_t max_frames = 0;  // 0 = 直到源结束
     unsigned ring_ms = 500;        // 环形缓冲时长（毫秒）
     unsigned timeout_ms = 5000;    // 启动/收尾的等待上限
@@ -142,7 +152,6 @@ struct DsdNativeResult {
     std::string registry_name;
     // 实际使用的输出端口（自报：不指定时是 0，指定了就说明用哪一对）
     long first_output_channel = 0;
-    long output_channels_used = 0;
     std::string output_port_name;   // 探测到的端口名（按通道名分组时填）
     double actual_rate = 0.0;
     long sample_type = 0;
@@ -178,6 +187,10 @@ struct PcmPlaybackResult {
     // 实际使用的输出端口（自报：不指定时是 0，指定了就说明用哪一对）
     long first_output_channel = 0;
     long output_channels_used = 0;
+    long input_channels_registered = 0;   // 实际注册了几个输入通道（自报）
+    long output_channels_registered = 0;  // 实际注册了几个输出通道（all 模式 = 整条总线）
+    long output_ready_ok = 0;             // outputReady() 成功次数（自报）
+    long output_ready_err = 0;
     std::string output_port_name;   // 探测到的端口名（按通道名分组时填）
     double requested_rate = 0.0;
     double actual_rate = 0.0;  // setSampleRate 之后立刻 ASIOGetSampleRate 读回

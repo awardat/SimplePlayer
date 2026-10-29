@@ -210,6 +210,12 @@ struct Ring {
 struct CallbackState {
     ASIOBufferInfo* infos = nullptr;
     long channels = 0;
+    // 输出通道在 infos[] 里的起始下标（2026-10-29）：输入通道排在前，
+    // 所以**不能**再用 infos[c] 直接当第 c 个输出（那会写到输入缓冲里）。
+    long out_begin = 0;
+    long out_base = 0;     // 注册的第一个输出对应的**硬件通道号**（all 模式为 0）
+    long out_first = 0;    // 用户选中的起始通道（数据写到这里）
+    long reg_out = 0;      // 注册了几个输出通道
     long buffer_frames = 0;
     SampleTypeInfo type_info{};
     Ring* ring = nullptr;
@@ -246,8 +252,18 @@ void buffer_switch(long index, ASIOBool /*direct_process*/) {
             st.underruns->fetch_add(1, std::memory_order_relaxed);
         }
     }
-    for (long c = 0; c < ch; ++c) {
-        write_channel(st.infos[c].buffers[index], chans[c], want, st.type_info);
+    // 只写"选中的那几路"，其它已注册输出写静音（2026-10-29）：
+    // register_all_outputs 时我们注册了整条总线，未用的通道必须给静音而不是保持驱动里的旧内容。
+    const long bytes = static_cast<long>(want) * static_cast<long>(st.type_info.container_bits / 8u);
+    for (long j = 0; j < st.reg_out; ++j) {
+        void* dst = st.infos[st.out_begin + j].buffers[index];
+        if (dst == nullptr) { continue; }
+        const long src = (st.out_base + j) - st.out_first;
+        if (src >= 0 && src < ch) {
+            write_channel(dst, chans[src], want, st.type_info);
+        } else {
+            std::memset(dst, 0, static_cast<std::size_t>(bytes));
+        }
     }
     st.callbacks->fetch_add(1, std::memory_order_relaxed);
     st.frames_written->fetch_add(want, std::memory_order_relaxed);
@@ -255,12 +271,39 @@ void buffer_switch(long index, ASIOBool /*direct_process*/) {
 
 void sample_rate_did_change(ASIOSampleRate /*rate*/) {}
 
+// ★ asioMessage 调用统计（2026-10-29 正式保留，进自报）★
+//   为什么要它：MOTU 的零回调有两种成因，必须当场区分 ——
+//     ① 驱动**根本没问** kAsioSupportsTimeInfo(7) ⇒ 它没走流式通路；
+//     ② 问了、我们答了 1，流仍不回调 ⇒ 问题在驱动/设备侧（我们这个宿主没做错）。
+//   没有这个计数就只能猜（"是不是我们答错了选择器"）。
+//   详见 docs/研究报告-ASIO零回调-timeInfo门控.md 与 研究报告-ASIO-init失败与零回调.md。
+std::atomic<long> g_msg_total{0};
+std::atomic<long> g_msg_sel[16];
+// ★ 对 kAsioSupportsTimeInfo(7) 的回答（2026-10-29 可调）★
+//   1 = "支持"（ASIO 规范的正常回答）；
+//   0x4D4F5455 = 'MOTU' —— 反汇编里驱动会拿这个值做私有判据（this+0x152），
+//   这可能是它真正用来启用流式的握手。用环境变量 SP_ASIO_TIMEINFO_REPLY 可切换，
+//   便于在真机上一次性做完 A/B（不改代码再测一轮）。
+std::atomic<long> g_timeinfo_reply{1};
+
 long asio_message(long selector, long /*value*/, void* /*message*/, double* /*opt*/) {
+    g_msg_total.fetch_add(1);
+    if (selector >= 0 && selector < 16) { g_msg_sel[selector].fetch_add(1); }
     switch (selector) {
         case kAsioSelectorSupported:
         case kAsioEngineVersion:
             return 1;
+        // ★ kAsioSupportsTimeInfo 必须**答支持**（2026-10-29 定位到的零回调根因）★
+        //   MOTU（MFWAASIO.DRV 4.0.9.2178）在 `createBuffers` 末尾会问选择器 7：
+        //     答非 0 ⇒ 驱动把内部标志 +0x151 置 1，**启用流式通路**（bufferSwitch 才会来）；
+        //     答 0   ⇒ 该标志保持 0，会话回调走非流式分支后直接返回 ⇒ **一次 bufferSwitch 都没有**。
+        //   实测对照：同一台设备、相隔数秒，答 0 的宿主 0 回调，答 1 的探针 85 回调。
+        //   依据：`docs/研究报告-ASIO零回调-timeInfo门控.md`（含反汇编与运行期抓到的 selector 7/8）。
+        //   ★ 前提已满足 ★ 本文件的 `callbacks_s.bufferSwitchTimeInfo` 是非空的
+        //   （转发到 buffer_switch），所以声明支持 timeInfo 不会让驱动调到空指针。
         case kAsioSupportsTimeInfo:
+            return g_timeinfo_reply.load();
+        // timecode 仍**不支持**：我们不用 SMPTE，Keep 让驱动走时间戳之外的最简路径。
         case kAsioSupportsTimeCode:
             return 0;
         default:
@@ -622,6 +665,7 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
         return fail("驱动的输出通道只有 " + std::to_string(out_ch) + " 个，而请求了 " +
                     std::to_string(options.channels) + " 个");
     }
+
     r.channels = options.channels;
     r.first_output_channel = options.first_output_channel;
     r.output_channels_used = options.channels;
@@ -750,27 +794,74 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     g_state.source_done = &source_done_flag;
 
     // ---- createBuffers ----
+    // ★ 必须把**输入通道也注册上**（2026-10-29 实测）★
+    //   证据：MOTU 的探针注册 14 进 + 14 出时回调 85 次；加 `--out-only 2`
+    //   （不注册输入、只注册 2 个输出）后**回调 0 次** —— 同一台设备、同一份探针代码。
+    //   所以对这类"多路双向"设备，只注册输出通道时驱动不产生回调。
+    //   本播放器只写输出，输入缓冲**只注册不使用**（不读、不提交），代价是
+    //   `in_reg × 缓冲帧 × 4 字节 × 2` 的驱动侧内存（14 进 × 512 帧 ≈ 57 KB）。
+    //   `register_inputs = false` 可关掉（给"只支持输出的驱动"或排障用）。
     ASIOBufferInfo infos[kMaxChannels] = {};
-    for (long c = 0; c < options.channels; ++c) {
-        infos[c].isInput = ASIOFalse;
-        infos[c].channelNum = options.first_output_channel + c;
-        infos[c].buffers[0] = nullptr;
-        infos[c].buffers[1] = nullptr;
+    long in_reg = 0;
+    if (options.register_inputs) {
+        const long room = kMaxChannels - options.channels;
+        in_reg = std::min(in_ch, room > 0 ? room : 0);
+    }
+    long slot = 0;
+    for (long c = 0; c < in_reg; ++c) {
+        infos[slot].isInput = ASIOTrue;
+        infos[slot].channelNum = c;
+        infos[slot].buffers[0] = nullptr;
+        infos[slot].buffers[1] = nullptr;
+        ++slot;
+    }
+    // 注册多少个输出、从哪个硬件通道开始：
+    //   · 默认（register_all_outputs = false）：只注册选中的那一组，
+    //     base = first_output_channel、个数 = channels ⇒ 与旧行为完全一致；
+    //   · register_all_outputs = true：注册**整条输出总线**（base = 0、个数 = 驱动输出数），
+    //     数据只写进选中的那几路，其余写静音。
+    //   为什么要这个开关：参考探针成功时注册的是 14 进 + **14 出**，
+    //   而我们平时只注册 2 出 —— 需要实测确认"整条总线都交给驱动"是不是它的前提。
+    long out_base = options.first_output_channel;
+    long reg_out = options.channels;
+    if (options.register_all_outputs) {
+        const long room_out = kMaxChannels - slot;
+        out_base = 0;
+        reg_out = std::min(out_ch, room_out > 0 ? room_out : options.channels);
+    }
+    if (out_base + reg_out > out_ch) {
+        reg_out = out_ch - out_base;   // 夹到合法范围（调用方已校验过，这里兜底）
+    }
+
+    const long out_begin = slot;
+    for (long c = 0; c < reg_out; ++c) {
+        infos[slot].isInput = ASIOFalse;
+        infos[slot].channelNum = out_base + c;
+        infos[slot].buffers[0] = nullptr;
+        infos[slot].buffers[1] = nullptr;
+        ++slot;
     }
     g_state.infos = infos;
+    g_state.out_begin = out_begin;
+    g_state.out_base = out_base;
+    g_state.out_first = options.first_output_channel;
+    g_state.reg_out = reg_out;
     ASIOCallbacks callbacks_s{};
     callbacks_s.bufferSwitch = &buffer_switch;
     callbacks_s.sampleRateDidChange = &sample_rate_did_change;
     callbacks_s.asioMessage = &asio_message;
     callbacks_s.bufferSwitchTimeInfo = &buffer_switch_time_info;
-    if (asio->createBuffers(infos, options.channels, buffer_frames, &callbacks_s) != ASE_OK) {
+    if (asio->createBuffers(infos, slot, buffer_frames, &callbacks_s) != ASE_OK) {
         g_state.infos = nullptr;
-        return fail("ASIOCreateBuffers 失败（" + std::to_string(options.channels) + " 通道 × " +
+        return fail("ASIOCreateBuffers 失败（" + std::to_string(in_reg) + " 进 + " +
+                    std::to_string(reg_out) + " 出 × " +
                     std::to_string(buffer_frames) + " 帧）");
     }
+    r.input_channels_registered = in_reg;
+    r.output_channels_registered = reg_out;
     r.buffer_frames = buffer_frames;
-    step("[5/6] ASIOCreateBuffers 成功（" + std::to_string(options.channels) + " 通道 × " +
-         std::to_string(buffer_frames) + " 帧）");
+    step("[5/6] ASIOCreateBuffers 成功（" + std::to_string(in_reg) + " 进 + " +
+         std::to_string(reg_out) + " 出 × " + std::to_string(buffer_frames) + " 帧）");
 
     // ---- 转储 ----
     DumpSink dump;
@@ -850,11 +941,41 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     auto last_progress = t0;
     std::uint64_t last_callbacks = callbacks.load(std::memory_order_relaxed);
     auto last_callback_time = t0;
+    // ★ 传输"点着"阶段（2026-10-29 实测必要）★
+    //   证据：参考探针（asio_probe.exe）在 `start()` 之后的主循环里，等不到缓冲就调
+    //   `outputReady()`，其注释写明 "Some drivers need the host to poll outputReady() to
+    //   prime the transport (chicken-and-egg)"。本播放器原来**从不调用**它 ⇒
+    //   MOTU 上 `ASIOStart` 返回 ASE_OK，但一次回调也没有（探针 85 次）。
+    //   只在**首次回调之前**轮询（≤ 每 20 ms 一次）；驱动若答"不支持"就立刻停，不反复打搅。
+    bool output_ready_done = false;   // true = 已收到回调，或驱动明确不支持
+    std::uint64_t output_ready_ok = 0;
+    std::uint64_t output_ready_err = 0;
+    auto last_output_ready = t0;
     for (;;) {
         if (options.should_stop && options.should_stop()) {
             interrupted = true;
             step("收到中断请求 —— 优雅收尾（排空后停止，仍会给出完整自报）");
             break;
+        }
+        // 首次回调之前：把传输点着（收到回调即停；驱动不支持也停）
+        if (!output_ready_done) {
+            if (callbacks.load(std::memory_order_relaxed) != 0) {
+                output_ready_done = true;
+            } else {
+                const auto now_ready = std::chrono::steady_clock::now();
+                const auto gap = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     now_ready - last_output_ready).count();
+                if (gap >= 20) {
+                    last_output_ready = now_ready;
+                    const ASIOError ore = asio->outputReady();
+                    if (ore == ASE_OK || ore == ASE_SUCCESS) {
+                        ++output_ready_ok;
+                    } else {
+                        ++output_ready_err;
+                        output_ready_done = true;   // 该驱动不支持：不要再问
+                    }
+                }
+            }
         }
         const std::size_t space = ring.space();
         std::size_t want = std::min<std::size_t>(space, kProduceFrames);
@@ -933,6 +1054,9 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     }
     const auto t1 = std::chrono::steady_clock::now();
 
+    r.output_ready_ok = static_cast<long>(output_ready_ok);
+    r.output_ready_err = static_cast<long>(output_ready_err);
+
     // ---- 收尾：先停再释放 ----
     asio->stop();
     // 自证：驱动样本时钟 / 我们写入的帧数
@@ -961,11 +1085,21 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     r.interrupted = interrupted;
     r.stalled = stalled;
     if (r.stalled) {
+        // ★ 附上 asioMessage 的调用统计（2026-10-29）★ 这是区分"谁的责任"的唯一现场证据：
+        //   0 次      ⇒ 驱动根本没进流式通路（连 selector 7 都没问）；
+        //   问过 7    ⇒ 我们答了"支持"（返回 1），流仍不回调 ⇒ 驱动/设备侧。
+        //   没有这行，只能猜"是不是我们答错了选择器"。
+        char msg_stat[200];
+        std::snprintf(msg_stat, sizeof(msg_stat),
+                      " [asioMessage 共 %ld 次：selector 1(能力查询)=%ld 2(引擎版本)=%ld "
+                      "7(timeInfo)=%ld 8(timeCode)=%ld]",
+                      g_msg_total.load(), g_msg_sel[1].load(), g_msg_sel[2].load(),
+                      g_msg_sel[7].load(), g_msg_sel[8].load());
         r.error = "看门狗：驱动在 " + std::to_string(options.stall_ms) +
                   " ms 内没有任何回调 ⇒ ASIO 流没有真正跑起来（回调 " +
                   std::to_string(r.callbacks) + " 次，写入 " + std::to_string(r.frames_written) +
                   " 帧）。常见原因：设备被其它程序独占、驱动面板占着设备、"
-                  "或该驱动不接受当前采样率/缓冲长度。";
+                  "或该驱动不接受当前采样率/缓冲长度。" + msg_stat;
     } else {
         // ★ 用户中断**不是**错误 ★（实测踩过：把 interrupted 计入 ok 会让 ASIO 路径
         // 在 Ctrl+C 时报 FAIL/退出 1，而 WASAPI 路径报 PASS/退出 0 —— 两条路径语义不一致）。
@@ -1306,6 +1440,17 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
                 std::chrono::milliseconds(options.timeout_ms)) {
                 r.note = "★ 回调在 " + std::to_string(options.timeout_ms) +
                          " ms 内没有消费任何数据（start 后驱动未回调）⇒ 主动退出";
+                // 把 asioMessage 统计一并说出来：0 次 = 驱动没进流式通路；
+                // 有 7 却仍不回调 = 驱动/设备侧问题（预置判据，别靠猜）
+                {
+                    char msg_stat[160];
+                    std::snprintf(msg_stat, sizeof(msg_stat),
+                                  "；asioMessage 共 %ld 次（selector 1=%ld 2=%ld 7=%ld 8=%ld）",
+                                  g_msg_total.load(), g_msg_sel[1].load(),
+                                  g_msg_sel[2].load(), g_msg_sel[7].load(),
+                                  g_msg_sel[8].load());
+                    r.note += msg_stat;
+                }
                 stalled = true;
                 break;
             }
