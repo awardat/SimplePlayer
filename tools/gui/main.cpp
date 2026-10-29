@@ -118,6 +118,9 @@ struct Playback {
     std::atomic<unsigned long long> switch_ms{0};   // 本次起播的时刻（steady_clock ms）
     // （重试计数放 App 里，因为 pb 会在重开时被销毁）
     std::atomic<std::uint64_t> idle{0};
+    // ASIO 流健康度（由 play_pcm 的 on_progress 写入，信息面板读）
+    std::atomic<unsigned long long> asio_callbacks{0};
+    std::atomic<unsigned long long> asio_underruns{0};
     std::atomic<std::uint64_t> pos{0};
     std::atomic<unsigned> rate{0};
     // 源格式 → 实际输出格式（行 2 要显示 "16 / 44.1k -> 16 / 176.4k" 这类）
@@ -832,6 +835,14 @@ void update_info_panels() {
             std::wstring st = L"未播放";
             if (g.releasing) { st = L"设备释放中…"; }
             else if (g.pb) { st = g.pb->pause.load() ? L"已暂停" : L"播放中"; }
+            // ★ ASIO 流健康度（2026-10-29）★ 只在 ASIO 播放时显示：
+            //   用户报"听起来像大量丢帧"而 CLI 自报 0 欠载 ⇒ 界面必须能直接看到这两个数，
+            //   否则"丢帧"只能靠听，没法判。
+            if (g.pb->use_asio && g.pb->asio_callbacks.load() > 0) {
+                p += L"ASIO   " + std::to_wstring(g.pb->asio_callbacks.load()) +
+                     L" 次回调｜欠载 " +
+                     std::to_wstring(g.pb->asio_underruns.load()) + L" 次\r\n";
+            }
             p += L"状态   " + st + L"\r\n";
         }
         p += L"音量   " + (t.is_dsd ? std::wstring(L"—")
@@ -939,6 +950,15 @@ void worker_asio(Playback* p) {
         p->info = L"ASIO [步骤] " + utf8_to_wide(s);
     };
     opt.should_stop = [p]() { return p->stop.load(); };
+    // ★ 让界面能"看见"ASIO 的流健康度（2026-10-29）★
+    //   用户报"听起来像大量丢帧"，但 CLI 自报是 0 欠载；GUI 里此前没有任何计数可对照。
+    //   这里每 500 ms 把回调数/欠载数写进 Playback，由信息面板显示 —— 丢帧与否不用靠听。
+    opt.progress_ms = 500;
+    opt.on_progress = [p](double /*secs*/, unsigned long long cbs,
+                          unsigned long long ur) {
+        p->asio_callbacks.store(cbs);
+        p->asio_underruns.store(ur);
+    };
     // ★ max_frames 不能留 0 ★ CLI 一直传的是"秒数 × 率 × 2"；留 0 时 `play_pcm`
     //   在建立流之后一个回调也不触发（实测：played 恒为 0 帧、也不报错）。
     //   这里给一个够大的上限（源帧数），表示"直到源结束"。
