@@ -633,33 +633,14 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     // ★ 切率"滞后一次 init"的补偿 —— 预热会话（2026-10-29 宿主机实测）★
     //   实测（docs/宿主机实测-2026-10-29.md §3.1）：`setSampleRate(X)` 返回 ASE_OK、
     //   `getSampleRate` 也回读 X，但**通道表与硬件时钟仍停在上一档** ⇒ 本趟会话 0 回调；
-    //   **下一次 ASIOInit 才真正按 X 跑**（首回调 0–16 ms 就到）。
-    //   证据：同进程连跑两趟，请求 96k 第一趟报通道 10/12（= 192k 的表）且 0 回调；
-    //   第二趟报 12/14、187 回调。
-    //   ⇒ 需要切率时，先起一个**只做 init + setSampleRate 的临时会话**并释放：
-    //     把"滞后的那一次"喂给它，下面真正的会话就是生效的那次。
-    //   注意：想靠轮询 getSampleRate 等它稳定是**没有用的** —— 回读值本来就是新值。
-    if (options.rate > 0.0 && options.prewarm_on_rate_change) {
-        AsioHandle warm;
-        if (SUCCEEDED(::CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, clsid,
-                                         reinterpret_cast<void**>(&warm.asio))) &&
-            warm.asio != nullptr) {
-            if (warm.asio->init(options.host_window) != ASIOFalse) {
-                ASIOSampleRate cur = 0.0;
-                (void)warm.asio->getSampleRate(&cur);
-                if (cur > 0.0 && std::fabs(cur - options.rate) > 0.5) {
-                    const ASIOError we = warm.asio->setSampleRate(options.rate);
-                    r.prewarm_used = true;
-                    r.prewarm_rate = options.rate;
-                    step("[预热] 切率 " + std::to_string(static_cast<int>(cur)) + " → " +
-                         std::to_string(static_cast<int>(options.rate)) + " Hz（ASIOError " +
-                         std::to_string(static_cast<long>(we)) +
-                         "）；这一趟不建缓冲，只让切换生效");
-                }
-            }
-            // warm 在此块尾析构 ⇒ Release；下面重新 init 看到的就是新档
-        }
-    }
+    // ★ 只 init 一次：切率同实例 + 等硬件锁时钟（2026-10-29 用户实测 + 宿主机报告附录 A.3）★
+    //   之前的做法是"预热实例 init+setSampleRate+Release"再"新实例 init 开流" ——
+    //   一次播放**两次 init/Release**。宿主机报告的蓝屏分析（0xD1 落在 MFWAWAVE64 的 DMA 拷贝循环）
+    //   明确指出诱因是**驱动被反复加载/卸载**，并给出约束："不要连续快速创建/销毁音频流"。
+    //   实测症状也吻合：那样做能出声，但**破碎**；不那样做（不切率时）则**无声**。
+    //   ⇒ 现在改成单实例：init →（需要时）setSampleRate → **等硬件锁时钟** → 继续建缓冲。
+    //     等待放在 setSampleRate 之后、getBufferSize/getChannelInfo 之前，
+    //     所以后面读到的缓冲与通道表都是新档的。
     AsioHandle handle;
     // ★ 驱动的 CLSID 同时就是请求的 IID（见 asio_info.cc 的说明）★
     const HRESULT create_hr = ::CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, clsid,
@@ -764,6 +745,16 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
         r.set_sample_rate_called = true;
         const ASIOError set_err = asio->setSampleRate(want_rate);
         r.set_sample_rate_result = static_cast<long>(set_err);
+        // ★ 切率之后等硬件锁时钟（2026-10-29 用户实测：约 3 秒；等的是硬件，不是回读值）★
+        //   报告 §3.1 说"下一次 init 才生效"，但那样每次播放要 init 两次；
+        //   报告附录 A.3 又明确"不要连续快速创建/销毁音频流"。
+        //   折中：同一实例上等硬件锁完再继续（后续 getBufferSize/getChannelInfo 读到的就是新档）。
+        if (set_err == ASE_OK && options.settle_ms > 0) {
+            step("切率后等待硬件锁时钟 " + std::to_string(options.settle_ms) + " ms");
+            std::this_thread::sleep_for(std::chrono::milliseconds(options.settle_ms));
+            r.settle_ms_used = static_cast<long>(options.settle_ms);
+            r.prewarm_used = true;   // 沿用这个字段表示"做了切率补偿"
+        }
         if (set_err != ASE_OK) {
             r.note = "setSampleRate 被拒绝（ASIOError " + std::to_string(static_cast<long>(set_err)) +
                      "）";
