@@ -97,6 +97,7 @@ struct Options {
     std::string asio_port;
     void* host_window = nullptr;      // ASIO init 的 sysRef（控制台窗口；GUI 传主窗口）
     int asio_settle_ms = -1;          // 切率后的稳定等待（-1 = 用库默认）
+    int asio_lock_ms = -1;            // 预热里等硬件锁时钟（-1 = 用库默认 3000）
     bool asio_register_all = false;   // 排障：注册整条输出总线
     bool asio_no_inputs = false;      // 排障：不注册输入通道
     long first_output_channel = 0;   // 解析后的起始通道（0 = 原路线）
@@ -167,7 +168,7 @@ void usage() {
         "                     （如 \"Analog 3-4\"）；不给 = 原路线（通道 1-2）\n"
         "  --asio-register-all 把整条输出总线都注册给驱动（未选中的通道写静音；排障用）\n"
         "  --asio-no-inputs    不注册输入通道（排障用：对比\"注册输入是不是前提\"）\n"
-        "  --asio-settle-ms N  切率后等设备稳定的毫秒数（默认 4000；0 = 不等。MOTU 实测约 3 秒）\n"
+        "  --asio-lock-ms N    预热里等硬件锁时钟的毫秒数（默认 3000；0 = 不等）\n"
         "  --device <id>        WASAPI 端点（默认系统默认）\n"
         "  --buffer-ms <n>      WASAPI 独占缓冲时长（默认 40 ms）\n"
         "  --seconds <n>        只播放 n 秒（按**源侧**帧数判定；长文件建议用它）\n"
@@ -869,6 +870,7 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
     // sysRef：控制台宿主传自己的控制台窗口（参考探针就是这么传的）
     popt.host_window = opt.host_window;
     if (opt.asio_settle_ms >= 0) { popt.settle_ms = static_cast<unsigned>(opt.asio_settle_ms); }
+    if (opt.asio_lock_ms >= 0) { popt.prewarm_lock_ms = static_cast<unsigned>(opt.asio_lock_ms); }
     popt.max_frames = out_limit;
     popt.stall_ms = opt.stall_ms;
     // ★ 2026-10-23：这里原来设 `popt.dsd_probe`（"只探测不送流"）—— 那是**死设置**：
@@ -1207,6 +1209,8 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
     rep.put_i("settle_ms_used", res.settle_ms_used);
     rep.put_b("prewarm_used", res.prewarm_used);
     rep.put_i("prewarm_rate", static_cast<long>(res.prewarm_rate));
+    rep.put_i("prewarm_lock_ms_used", res.prewarm_lock_ms_used);
+    rep.put_u("underruns", res.underruns);
     rep.put("dump_path", res.dump_path);
     rep.put_u("dump_bytes", res.dump_bytes);
     return pass ? 0 : 1;
@@ -1289,6 +1293,9 @@ int main(int argc, char** argv) {
             opt.gain_db = std::atof(next(i, "--gain").c_str());
         } else if (a == "--dop") {
             opt.dop = true;
+        } else if (a == "--asio-lock-ms") {
+            // 预热里等硬件锁时钟的毫秒数（MOTU 实测约 3 秒；0 = 不等）
+            opt.asio_lock_ms = std::atoi(next(i, "--asio-lock-ms").c_str());
         } else if (a == "--asio-settle-ms") {
             // 切率后等设备稳定的毫秒数（MOTU 实测约 3 秒；0 = 不等，排障用）
             opt.asio_settle_ms = std::atoi(next(i, "--asio-settle-ms").c_str());

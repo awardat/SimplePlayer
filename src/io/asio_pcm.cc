@@ -639,26 +639,40 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     //   ⇒ 需要切率时，先起一个**只做 init + setSampleRate 的临时会话**并释放：
     //     把"滞后的那一次"喂给它，下面真正的会话就是生效的那次。
     //   注意：想靠轮询 getSampleRate 等它稳定是**没有用的** —— 回读值本来就是新值。
-    if (options.rate > 0.0 && options.prewarm_on_rate_change) {
+    // ★ 前置会话（"预热"）：2026-10-29 宿主机 + 用户实测 ★
+    //   ① 切率是**滞后一次 init** 的（宿主机报告 §3.1）：setSampleRate 返回 OK、回读也是新值，
+    //      但通道表与硬件仍停在上一档 ⇒ 本趟 0 回调，下一次 init 才生效。
+    //   ② 用户实测：首播（正好切了率、有前置会话）能出声；**切曲后 / 停止再播却无声**
+    //      —— 那两次 want == current，原来跳过了前置会话。
+    //   ⇒ 前置会话**无条件**做：只 init +（必要时）setSampleRate + Release，不建缓冲。
+    //      代价是多一次 init（MOTU 实测约 200 ms）；只有 A/B 才关。
+    //   ③ 真的切了率时，还要**等硬件锁时钟**（用户实测约 3 秒）：只切不等的后果是
+    //      "大量丢帧/断续"，之后甚至彻底无声。等的是硬件，不是回读值。
+    if (options.prewarm_on_rate_change) {
         AsioHandle warm;
         if (SUCCEEDED(::CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, clsid,
                                          reinterpret_cast<void**>(&warm.asio))) &&
-            warm.asio != nullptr) {
-            if (warm.asio->init(options.host_window) != ASIOFalse) {
-                ASIOSampleRate cur = 0.0;
-                (void)warm.asio->getSampleRate(&cur);
-                if (cur > 0.0 && std::fabs(cur - options.rate) > 0.5) {
-                    const ASIOError we = warm.asio->setSampleRate(options.rate);
-                    r.prewarm_used = true;
-                    r.prewarm_rate = options.rate;
-                    step("[预热] 切率 " + std::to_string(static_cast<int>(cur)) + " → " +
-                         std::to_string(static_cast<int>(options.rate)) + " Hz（ASIOError " +
-                         std::to_string(static_cast<long>(we)) +
-                         "）；这一趟不建缓冲，只让切换生效");
+            warm.asio != nullptr &&
+            warm.asio->init(options.host_window) != ASIOFalse) {
+            r.prewarm_used = true;
+            ASIOSampleRate cur = 0.0;
+            (void)warm.asio->getSampleRate(&cur);
+            if (options.rate > 0.0 && cur > 0.0 && std::fabs(cur - options.rate) > 0.5) {
+                const ASIOError we = warm.asio->setSampleRate(options.rate);
+                r.prewarm_rate = options.rate;
+                step("[预热] 切率 " + std::to_string(static_cast<int>(cur)) + " → " +
+                     std::to_string(static_cast<int>(options.rate)) + " Hz（ASIOError " +
+                     std::to_string(static_cast<long>(we)) + "）；本趟不建缓冲，只让切换生效");
+                if (options.prewarm_lock_ms > 0) {
+                    step("[预热] 等待硬件锁定时钟 " +
+                         std::to_string(options.prewarm_lock_ms) + " ms");
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds(options.prewarm_lock_ms));
+                    r.prewarm_lock_ms_used = static_cast<long>(options.prewarm_lock_ms);
                 }
             }
-            // warm 在此块尾析构 ⇒ Release；下面重新 init 看到的就是新档
         }
+        // warm 在块尾析构 ⇒ Release；下面重新 init 看到的就是"已生效"的状态
     }
     AsioHandle handle;
     // ★ 驱动的 CLSID 同时就是请求的 IID（见 asio_info.cc 的说明）★
