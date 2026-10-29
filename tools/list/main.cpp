@@ -39,10 +39,10 @@ struct Options {
     bool json = false;
     bool input = true;
     bool caps = true;
-    // ★ 默认**只读注册表**（2026-10-29 用户实测）★ 探测要对每个驱动 init()，
-    //   本机 MOTU 的 .DRV 一慢，整批 probe 会被 5 秒超时放弃 ⇒ 整张表都列不出来。
-    //   所以默认只读（保证"一定列全"），在线属性要显式 --asio-probe。
-    bool asio_probe = false;
+    // ★ 默认**开探测**（2026-10-29 用户要求）★ 端口/位深/采样率这些详细信息只有 probe 才有；
+    //   而"探测超时会丢整张表"已经用"先只读拿全表 + 再单独 probe 合并"解决了 ⇒ 默认开不再有那个风险。
+    //   只想看驱动清单、不想让驱动被 init（会改设备采样率）时用 --no-asio-probe。
+    bool asio_probe = true;
     bool volume = false;
     unsigned timeout_ms = 5000;
 };
@@ -56,8 +56,9 @@ void usage() {
         "  --json            机器可读输出\n"
         "  --no-input        跳过采集（输入）端点\n"
         "  --no-caps         跳过独占能力探测（最快；不激活 IAudioClient）\n"
-        "  --asio-probe      附带 ASIO 在线属性（会 init() 驱动，**会改设备采样率**）\n"
+        "  --no-asio-probe   只枚举 ASIO 驱动清单，不 init 驱动（**不改设备采样率**），但没有端口细节\n"
         "  --volume          附带端点音量（只读）\n"
+        "  --fast            只要设备/驱动名，跳过所有格式探测（最快；无端口细节）\n"
         "  --timeout-ms N    单个设备调用上限（默认 5000；0 = 不设）\n"
         "\n"
         "注意：ASIO 探测会 init() 驱动并读采样率 —— 实测会改变设备当前采样率。\n"
@@ -342,6 +343,13 @@ int run(const Options& opt) {
     }
     std::string asio_probe_note;   // 在线属性为什么缺失（有值就打印）
     if (opt.asio_probe && !asio.empty()) {
+        // 探测要对每个驱动 init()，本机实测 5 秒左右 —— 先把话说在前面，别让人以为卡死。
+        // --json 时不打这条：脚本里常见 `2>&1`，进度提示会污染 JSON 流
+        if (!opt.json) {
+        std::fprintf(stderr, "  正在探测 %zu 个 ASIO 驱动的在线属性（可能要几秒）…\n",
+                         asio.size());
+            std::fflush(stderr);
+        }
         std::vector<hrp::io::asio::DriverReport> probed;
         const bool ok = hrp::core::bounded_call(opt.timeout_ms * 4u, [&]() {
             probed = hrp::io::asio::enumerate_drivers(nullptr, true);
@@ -451,10 +459,10 @@ int run(const Options& opt) {
                 std::printf(",");
             }
             std::printf("{\"index\":%zu,\"registry_name\":%s,\"driver_name\":%s,\"clsid\":%s,"
-                        "\"module\":%s,\"module_source\":%s,\"probed\":%s",
+                        "\"module\":%s,\"module_source\":%s,\"probe_ms\":%ld,\"probed\":%s",
                         i, jstr(d.registry_name).c_str(), jstr(d.driver_name).c_str(),
                         jstr(d.clsid).c_str(), jstr(d.dll_path).c_str(),
-                        jstr(d.module_source).c_str(),
+                        jstr(d.module_source).c_str(), d.probe_ms,
                         opt.asio_probe ? "true" : "false");
             if (opt.asio_probe) {
                 std::printf(",\"asio_version\":%ld,\"driver_version\":%ld,"
@@ -582,12 +590,19 @@ int run(const Options& opt) {
         if (opt.asio_probe) {
             if (!d.error.empty()) {
                 std::printf("      探测       : 失败：%s\n", d.error.c_str());
+                if (d.probe_ms > 0) {
+                    std::printf("      探测耗时   : %ld ms\n", d.probe_ms);
+                }
             } else {
                 // 驱动上报的是**打包值**：高 16 位 ASIO 版本、低 16 位驱动版本。
                 // 有的驱动（本机 MUSILAND）只回 1 ⇒ ASIO 版本读出来是 0，不是我们没读到。
                 std::printf("      ASIO 版本  : %ld（驱动版本 %ld；驱动上报的打包值 = %ld）\n",
                             d.asio_version, d.driver_version,
                             (d.asio_version << 16) | (d.driver_version & 0xFFFF));
+                if (d.probe_ms > 0) {
+                    // 每个驱动单独计时：有的驱动 init 就要几秒，能指出是哪个
+                    std::printf("      探测耗时   : %ld ms\n", d.probe_ms);
+                }
                 std::printf("      通道       : 输入 %ld / 输出 %ld\n", d.input_channels,
                             d.output_channels);
                 std::printf("      延迟(样本) : 输入 %ld / 输出 %ld\n", d.input_latency,
@@ -645,6 +660,10 @@ int main(int argc, char** argv) {
             opt.json = true;
         } else if (a == "--no-input") {
             opt.input = false;
+        } else if (a == "--fast") {
+            // 只要"有哪些设备/驱动"，不要逐个格式探测（实测能从 10 秒降到 1 秒内）
+            opt.caps = false;
+            opt.asio_probe = false;
         } else if (a == "--no-caps") {
             opt.caps = false;
         } else if (a == "--asio-probe") {
@@ -666,6 +685,10 @@ int main(int argc, char** argv) {
     }
     return run(opt);
 }
+
+
+
+
 
 
 

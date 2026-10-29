@@ -41,7 +41,10 @@ struct DriverReport {
     std::vector<Channel> channels;   // 输入在前、输出在后（各自按 index 升序）
     bool native_dsd_format = false;
     long dsd_format_result = 0;
-    std::string error;
+    // 探测这一步自己花了多少毫秒（0 = 没探测）。用户实测"部分驱动返回时间比较长"，
+    // 有这个数就能指出是**哪个**驱动慢，而不是笼统地说"sp-list 慢"。
+    long probe_ms = 0;
+    std::string error;   // 探测/注册表读取失败的原因（空 = 没问题）
 };
 
 // Enumerate registered Windows ASIO drivers and query their static capabilities.
@@ -54,3 +57,4 @@ struct DriverReport {
                                                           bool probe_capabilities = true);
 
 }  // namespace hrp::io::asio
+

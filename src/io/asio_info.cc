@@ -25,6 +25,7 @@
 #include <iasiodrv.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -173,11 +174,17 @@ void query_one(HKEY root, const wchar_t* root_name, const std::wstring& subkey,
         return;
     }
 
+    // 逐个驱动计时（2026-10-29）：有的驱动 init 要好几秒，得能指出来是哪个
+    const auto probe_t0 = std::chrono::steady_clock::now();
     AsioGuard asio_guard;
     const HRESULT create_hr = ::CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, clsid,
                                                  reinterpret_cast<void**>(&asio_guard.value));
     if (FAILED(create_hr) || asio_guard.value == nullptr) {
         report.error = "CoCreateInstance 失败：" + hresult_text(create_hr);
+        report.probe_ms = static_cast<long>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - probe_t0)
+                .count());
         reports.push_back(std::move(report));
         ::RegCloseKey(key);
         return;
@@ -194,6 +201,10 @@ void query_one(HKEY root, const wchar_t* root_name, const std::wstring& subkey,
         asio->getErrorMessage(message);
         report.error = std::string("ASIO init 失败") +
                        (message[0] != '\0' ? ": " + std::string(message) : "");
+        report.probe_ms = static_cast<long>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - probe_t0)
+                .count());
         reports.push_back(std::move(report));
         ::RegCloseKey(key);
         return;
@@ -249,6 +260,10 @@ void query_one(HKEY root, const wchar_t* root_name, const std::wstring& subkey,
 
     // IASIO::init 没有配对的公开 close：释放 COM 对象即结束驱动实例。
     // 这个探测**不**调用 start/createBuffers。
+        report.probe_ms = static_cast<long>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - probe_t0)
+                .count());
     reports.push_back(std::move(report));
     ::RegCloseKey(key);
 }
@@ -289,5 +304,4 @@ std::vector<DriverReport> enumerate_drivers(std::string* error, bool probe_capab
 }
 
 }  // namespace hrp::io::asio
-
 
