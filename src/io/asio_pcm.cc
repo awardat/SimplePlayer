@@ -729,6 +729,39 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     if (asio->getSampleRate(&current) == ASE_OK) {
         r.actual_rate = current;
     }
+    // ★ 切率之后必须等设备"锁上"（2026-10-29 用户实测）★
+    //   现象：MOTU 面板在切率后有约 **3 秒**的采样率闪烁过渡；过渡期间驱动接受缓冲、
+    //   `start` 也返回 ASE_OK、回调照常来、帧数照常涨，但**硬件没有真正输出**
+    //   （听感完全无声，而所有指标都是绿的）。
+    //   这里轮询 getSampleRate 直到读数稳定（连续 3 次相同）再继续，上限 `settle_ms`。
+    if (r.set_sample_rate_called && options.settle_ms > 0) {
+        const auto t_settle0 = std::chrono::steady_clock::now();
+        double last_read = -1.0;
+        int stable = 0;
+        long long elapsed = 0;
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            double now_rate = 0.0;
+            (void)asio->getSampleRate(&now_rate);
+            if (std::fabs(now_rate - last_read) < 0.5) {
+                ++stable;
+            } else {
+                stable = 1;   // 读数变了 ⇒ 重新计数
+                last_read = now_rate;
+            }
+            elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - t_settle0)
+                          .count();
+            if ((stable >= 3 && elapsed >= 500) ||
+                elapsed >= static_cast<long long>(options.settle_ms)) {
+                break;
+            }
+        }
+        r.settle_ms_used = static_cast<long>(elapsed);
+        r.settle_rate = last_read;
+        step("切率后等待设备稳定 " + std::to_string(r.settle_ms_used) + " ms（回读 " +
+             std::to_string(static_cast<int>(last_read)) + " Hz）");
+    }
     if (r.actual_rate != want_rate) {
         r.note = (r.note.empty() ? "" : r.note + "；") + "设置后立刻回读是 " +
                  std::to_string(static_cast<int>(r.actual_rate)) +

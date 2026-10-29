@@ -84,6 +84,9 @@ struct PcmPlaybackOptions {
     //   我们只写输出、从不读输入，注册它们纯粹是为了满足驱动的传输前提。
     //   `false` 只留给"纯输出驱动"与 A/B 排障。
     bool register_inputs = true;
+    // ★ 切率后等待设备稳定（毫秒，2026-10-29）★ MOTU 实测切换后有约 3 秒锁定过渡；
+    //   过渡期间流能跑、回调能来，但硬件不出声。0 = 不等（仅排障用）。
+    unsigned settle_ms = 4000;
     // ★ `IASIO::init(sysRef)` 的"系统引用"（Windows 上是宿主窗口句柄）★
     //   参考探针传的是 `GetConsoleWindow()`，我们原来一律传 nullptr。
     //   有些驱动用这个句柄建自己的隐藏窗口/挂消息泵，nullptr 会让它走不同分支；
@@ -206,6 +209,8 @@ struct PcmPlaybackResult {
     // 时钟源（自报）：有些驱动要宿主先查一次时钟源才进流式；我们只查不设
     long clock_sources = 0;
     long clock_query_result = 0;
+    long settle_ms_used = 0;   // 切率后实际等了多久（0 = 没切率/没等）
+    double settle_rate = 0.0;  // 等待结束时回读的采样率
     std::string output_port_name;   // 探测到的端口名（按通道名分组时填）
     double requested_rate = 0.0;
     double actual_rate = 0.0;  // setSampleRate 之后立刻 ASIOGetSampleRate 读回

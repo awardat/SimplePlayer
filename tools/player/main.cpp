@@ -96,6 +96,7 @@ struct Options {
     //   可写端口组序号（1 基）或端口名（如 "Analog 3-4"）。
     std::string asio_port;
     void* host_window = nullptr;      // ASIO init 的 sysRef（控制台窗口；GUI 传主窗口）
+    int asio_settle_ms = -1;          // 切率后的稳定等待（-1 = 用库默认）
     bool asio_register_all = false;   // 排障：注册整条输出总线
     bool asio_no_inputs = false;      // 排障：不注册输入通道
     long first_output_channel = 0;   // 解析后的起始通道（0 = 原路线）
@@ -166,6 +167,7 @@ void usage() {
         "                     （如 \"Analog 3-4\"）；不给 = 原路线（通道 1-2）\n"
         "  --asio-register-all 把整条输出总线都注册给驱动（未选中的通道写静音；排障用）\n"
         "  --asio-no-inputs    不注册输入通道（排障用：对比\"注册输入是不是前提\"）\n"
+        "  --asio-settle-ms N  切率后等设备稳定的毫秒数（默认 4000；0 = 不等。MOTU 实测约 3 秒）\n"
         "  --device <id>        WASAPI 端点（默认系统默认）\n"
         "  --buffer-ms <n>      WASAPI 独占缓冲时长（默认 40 ms）\n"
         "  --seconds <n>        只播放 n 秒（按**源侧**帧数判定；长文件建议用它）\n"
@@ -792,8 +794,33 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
     } else {
         std::printf("音量      : 0 dB（**旁通**：不进入增益级，样值逐位不变）\n");
     }
+    // ★ 自检正弦（2026-10-29）★ 环境变量 SP_ASIO_TONE_HZ=440 ⇒ **忽略文件内容**，
+    //   直接送 440 Hz 正弦。用来分清"我们写进设备的数据对不对"与"设备/路由"：
+    //   ① 探针（也写正弦）有声、我们正弦无声 ⇒ 我们的写入格式/时机有问题；
+    //   ② 我们正弦有声、播放素材无声 ⇒ 问题在解码/取数，不在 ASIO。
+    double tone_hz = 0.0;
+    if (const char* th = std::getenv("SP_ASIO_TONE_HZ"); th != nullptr && th[0] != 0) {
+        tone_hz = std::atof(th);
+        std::printf("自检音    : %.0f Hz 正弦（忽略文件内容，仅用于判定 ASIO 写入）\n", tone_hz);
+    }
+    double tone_phase = 0.0;
     const auto fill = [&src, &planar, &sstream, channels, src_on, &gain,
-                       source_limit](double* dst, std::size_t frames) -> std::size_t {
+                          source_limit, tone_hz, out_rate, &tone_phase](double* dst,
+                                                                     std::size_t frames)
+                          -> std::size_t {
+        if (tone_hz > 0.0) {
+            const double inc = 2.0 * 3.14159265358979323846 * tone_hz /
+                               ((out_rate > 0) ? static_cast<double>(out_rate) : 48000.0);
+            for (std::size_t i = 0; i < frames; ++i) {
+                const double v = 0.20 * std::sin(tone_phase);   // -14 dB 左右，安全
+                tone_phase += inc;
+                if (tone_phase > 2.0 * 3.14159265358979323846) {
+                    tone_phase -= 2.0 * 3.14159265358979323846;
+                }
+                for (unsigned c = 0; c < channels; ++c) { dst[i * channels + c] = v; }
+            }
+            return frames;
+        }
         src.top_up();  // I/O 在这里做（ASIO 的生产侧不是实时线程）
         // pull：只做内存拷贝；返回 0 只表示"暂时饿死"，不代表结束
         const auto pull = [&src, source_limit](hrp::dsp::ChannelBuffer& d,
@@ -841,6 +868,7 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
     popt.register_inputs = !opt.asio_no_inputs;
     // sysRef：控制台宿主传自己的控制台窗口（参考探针就是这么传的）
     popt.host_window = opt.host_window;
+    if (opt.asio_settle_ms >= 0) { popt.settle_ms = static_cast<unsigned>(opt.asio_settle_ms); }
     popt.max_frames = out_limit;
     popt.stall_ms = opt.stall_ms;
     // ★ 2026-10-23：这里原来设 `popt.dsd_probe`（"只探测不送流"）—— 那是**死设置**：
@@ -1176,6 +1204,7 @@ int run_asio(StagedSource& src, const Options& opt, Report& rep) {
     rep.put_i("first_output_channel", res.first_output_channel);
     rep.put_i("clock_sources", res.clock_sources);
     rep.put_i("clock_query_result", res.clock_query_result);
+    rep.put_i("settle_ms_used", res.settle_ms_used);
     rep.put("dump_path", res.dump_path);
     rep.put_u("dump_bytes", res.dump_bytes);
     return pass ? 0 : 1;
@@ -1258,6 +1287,9 @@ int main(int argc, char** argv) {
             opt.gain_db = std::atof(next(i, "--gain").c_str());
         } else if (a == "--dop") {
             opt.dop = true;
+        } else if (a == "--asio-settle-ms") {
+            // 切率后等设备稳定的毫秒数（MOTU 实测约 3 秒；0 = 不等，排障用）
+            opt.asio_settle_ms = std::atoi(next(i, "--asio-settle-ms").c_str());
         } else if (a == "--asio-register-all") {
             // 排障用：把整条输出总线都注册给驱动（未选中的通道写静音）
             opt.asio_register_all = true;
