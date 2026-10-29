@@ -18,7 +18,7 @@ $checked = 0
 $skipped = 0
 
 $files = Get-ChildItem -Recurse -File -LiteralPath $Root -Filter *.md |
-    Where-Object { $_.FullName -notmatch '\\build\\|\\\.git\\|\\third_party\\|\\res\\libsamplerate-master\\|\\reference\\' }
+    Where-Object { $_.FullName -notmatch '\\build\\|\\\.git\\|\\third_party\\|\\res\\libsamplerate-master\\|\\reference\\|\\release\\' }
 
 foreach ($f in $files) {
     $text = Get-Content -LiteralPath $f.FullName -Raw -Encoding utf8
