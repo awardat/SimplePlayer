@@ -838,7 +838,7 @@ void update_info_panels() {
             // ★ ASIO 流健康度（2026-10-29）★ 只在 ASIO 播放时显示：
             //   用户报"听起来像大量丢帧"而 CLI 自报 0 欠载 ⇒ 界面必须能直接看到这两个数，
             //   否则"丢帧"只能靠听，没法判。
-            if (g.pb->use_asio && g.pb->asio_callbacks.load() > 0) {
+            if (g.pb != nullptr && g.pb->use_asio && g.pb->asio_callbacks.load() > 0) {
                 p += L"ASIO   " + std::to_wstring(g.pb->asio_callbacks.load()) +
                      L" 次回调｜欠载 " +
                      std::to_wstring(g.pb->asio_underruns.load()) + L" 次\r\n";
