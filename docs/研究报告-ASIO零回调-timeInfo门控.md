@@ -322,3 +322,53 @@ build\bin\simpleplayer.exe <曲目>.wav --asio --driver 'MOTU Audio ASIO' --seco
   - `outputReady 成功 0 次，失败 0 次` ⇒ 一轮都没轮到（可能 `start` 后立刻有回调——那就不是 0 回调，矛盾）；
   - `outputReady 失败 > 0` ⇒ 该驱动不支持这个优化，需另找"点着"手段；
 - 3) 才成功 ⇒ 该驱动要求**整条输出总线**交给它（我们已支持，只是默认不开）。
+---
+
+## 10. 现场结果（2026-10-29，用户宿主机）：**门控没有发生**，真正生效的是 `init(sysRef)`
+
+### 10.1 实测：`asioMessage` 一次都没被问
+
+在**设备正常**的宿主机上跑对照矩阵（`tools/dev/asio-zero-callback-matrix.ps1`），四种组合**全部 PASS**：
+
+```
+基线探针      callbacks=87   （14进/14出）
+默认          PASS callbacks=173  注册=14进/2出    outputReady=0  asioMessage=0(7=0)
+整条输出总线  PASS callbacks=174  注册=14进/14出   outputReady=0  asioMessage=0(7=0)
+不注册输入    PASS callbacks=174  注册=0进/2出     outputReady=0  asioMessage=0(7=0)
+不切采样率    PASS callbacks=174  注册=14进/2出    outputReady=0  asioMessage=0(7=0)
+```
+
+三点结论：
+
+1. **`asioMessage` 共 0 次** ⇒ 该驱动在我们这条路径上**根本没问** selector 7（也就没有 §2.1 的门控）；
+2. **`outputReady` 0 次** ⇒ `start()` 之后回调立刻就到，轮询分支还没轮到执行；
+3. **`不注册输入`也 PASS** ⇒ 注册输入通道也不是必要条件。
+
+所以本文 §1 的门控结论，在这台机器/这个驱动版本上**没有发生**。它是否在别的状态（例如通道配置不同、
+或是别的调用路径）下发生，目前**没有证据**——§2 的反汇编观测仍然成立，但它的触发条件不止"宿主是谁"。
+
+### 10.2 真正修好的是：`init()` 的 `sysRef` 参数
+
+对照成功探针的**每一处**调用后发现：探针是 `init(GetConsoleWindow())`，而我们是 `init(nullptr)`。
+补上之后（`PcmPlaybackOptions::host_window` / `DsdNativeOptions::host_window`；
+CLI 传 `GetConsoleWindow()`、GUI 传主窗口 `hwnd`），**四种组合一起变成 PASS**。
+
+数字自洽性校验：驱动报 512 帧、44.1 kHz ⇒ 每秒 **86.13** 次回调；
+2 秒理论值 **172**，实测 **173 / 174**（差 1–2 次是首块与收尾）—— **不是"回调空转"，音频真的在流**。
+
+### 10.3 因此保留但标注"未触发"的两处改动
+
+| 改动 | 本驱动实测 | 处置 |
+|---|---|---|
+| `kAsioSupportsTimeInfo` → 1 | 驱动没问（`asioMessage=0`） | **保留**：符合规范、对会问的驱动必要、无副作用 |
+| `start()` 后轮询 `outputReady()` | 未轮到（`outputReady=0`） | **保留**：探针源码明写某些驱动需要它"priming"，我们只在首次回调前调、驱动不支持即停 |
+| 注册输入通道 | 不注册也 PASS | **保留但默认值仍需确认**：见 §10.4 |
+| `init(sysRef)` | ✅ **生效** | 已默认开启 |
+
+### 10.4 遗留：注册输入到底要不要默认开
+
+`不注册输入` 也 PASS，说明**这台设备**不需要。但 §9.2 里 `--out-only 2` 是 0 回调 —— 两者的差别是
+"那次探针注册的是 2 个输出，而这次我们注册 2 个输出但**驱动报 14 通道**"。
+
+⇒ 现有证据不足以判定"注册输入无用"。保守做法：**保留默认开**（成功的组合就是 14 进 + 2 出），
+但把 `--asio-no-inputs` 留在文档里，遇到"只支持输出的驱动"时可以关。
