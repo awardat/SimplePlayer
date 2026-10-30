@@ -227,6 +227,14 @@ struct CallbackState {
     // 源是否已结束：结束后环形回空时的静音是**收尾排空**，不能算欠载
     // （实测：不区分的话每次正常结束都会多记 1-2 次假欠载）
     std::atomic<bool>* source_done = nullptr;
+    // ★ outputReady()：提交接口（2026-10-30）★
+    //   驱动项目的可用最小实现（docs/播放器改造要求-24bit与切率.md §7 坑 3 与 §7.2 第 4 条）
+    //   明确要求"在 bufferSwitch 里同步填完之后再 outputReady()"。
+    //   我们的症状（回调正常、欠载 0、样本时钟推进、就是没声音）正落在它列的第 4 条上。
+    //   ★ 这是**提交**语义，不是预热 —— 在回调外轮询它是错的。
+    IASIO* asio = nullptr;
+    std::atomic<unsigned long long> output_ready_ok{0};
+    std::atomic<unsigned long long> output_ready_err{0};
 };
 
 CallbackState g_state{};
@@ -262,11 +270,25 @@ void buffer_switch(long index, ASIOBool /*direct_process*/) {
         const long src = (st.out_base + j) - st.out_first;
         if (src >= 0 && src < ch) {
             write_channel(dst, chans[src], want, st.type_info);
+        } else {
+            // 未选中的输出通道：写静音（不是"写完再清"——那会把自己刚写的数据也清掉）
             std::memset(dst, 0, static_cast<std::size_t>(bytes));
         }
     }
     st.callbacks->fetch_add(1, std::memory_order_relaxed);
     st.frames_written->fetch_add(want, std::memory_order_relaxed);
+    // ★ 填完之后立刻 outputReady()（2026-10-30）★
+    //   依据：docs/播放器改造要求-24bit与切率.md §7 坑 3 与 §7.2 第 4 条 ——
+    //   "在 bufferSwitch 里同步填完，然后再 outputReady()"。
+    //   这是**提交**语义（告诉驱动这批数据已就绪），不是预热，所以在回调外轮询它没有意义。
+    if (st.asio != nullptr) {
+        const ASIOError ore = st.asio->outputReady();
+        if (ore == ASE_OK || ore == ASE_SUCCESS) {
+            st.output_ready_ok.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            st.output_ready_err.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
 }
 
 void sample_rate_did_change(ASIOSampleRate /*rate*/) {}
@@ -944,6 +966,7 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     g_state.out_base = out_base;
     g_state.out_first = options.first_output_channel;
     g_state.reg_out = reg_out;
+    g_state.asio = asio;   // 回调里要用它调 outputReady()（提交）
     ASIOCallbacks callbacks_s{};
     callbacks_s.bufferSwitch = &buffer_switch;
     callbacks_s.sampleRateDidChange = &sample_rate_did_change;
@@ -1164,8 +1187,11 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     }
     const auto t1 = std::chrono::steady_clock::now();
 
-    r.output_ready_ok = static_cast<long>(output_ready_ok);
-    r.output_ready_err = static_cast<long>(output_ready_err);
+    // 回调内的提交次数 + 回调外轮询的次数，合并进同一对字段（用户只看"提交成功多少次"）
+    r.output_ready_ok = static_cast<long>(output_ready_ok) +
+                        static_cast<long>(g_state.output_ready_ok.load());
+    r.output_ready_err = static_cast<long>(output_ready_err) +
+                         static_cast<long>(g_state.output_ready_err.load());
 
     // ---- 收尾：先停再释放 ----
     asio->stop();
