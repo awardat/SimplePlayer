@@ -25,6 +25,7 @@ class WasapiSink : public Sink {
   public:
     // `src_bits` 是**源的位深**：旁通档直接拿它当容器首选；auto 档只把它当参考。
     // `bits_mode`：0 = **旁通**（按源位深请求容器，默认）；1 = auto（从上往下 32→24→16）；
+//   **10016 / 10024 = "16 in 32" / "24 in 32"**（容器固定 32、有效位 16/24）—— 2026-10-29 加；
     //              16/24/32 = 只认那一个
     explicit WasapiSink(std::string device_id = std::string(), unsigned buffer_ms = 500,
                         unsigned bits_mode = 0, unsigned src_bits = 24)   // 默认旁通（按源位深）
@@ -86,7 +87,7 @@ class WasapiSink : public Sink {
             const hrp::io::ChosenOutput ch = hrp::io::choose_output_format(cfg);
             if (!ch.ok) {
                 if (error != nullptr) {
-                    *error = "该端点在独占模式下不接受 " + std::to_string(bits_mode_) +
+                    *error = "该端点在独占模式下不接受所选位深（模式 " + std::to_string(bits_mode_) +
                              " 位容器（" + ch.error + "）；请改选 auto 或用 --list 查支持的格式";
                 }
                 return false;

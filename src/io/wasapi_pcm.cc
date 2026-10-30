@@ -53,6 +53,18 @@
 
 namespace hrp::io {
 
+bool bits_mode_to_format(unsigned bits_mode, unsigned& container_bits, unsigned& valid_bits) {
+    switch (bits_mode) {
+        case 16: container_bits = 16; valid_bits = 0; return true;
+        case 24: container_bits = 24; valid_bits = 0; return true;
+        case 32: container_bits = 32; valid_bits = 0; return true;
+        // "16 in 32" / "24 in 32"：容器 32，有效位 16/24（数据左对齐补零）
+        case kBitsMode16In32: container_bits = 32; valid_bits = 16; return true;
+        case kBitsMode24In32: container_bits = 32; valid_bits = 24; return true;
+        default: return false;   // 0 = 旁通、1 = auto，都不是"显式档"
+    }
+}
+
 namespace {
 
 #ifdef _WIN32

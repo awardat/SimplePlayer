@@ -142,6 +142,19 @@ struct DsdCarrierSupport {
 // 文本化（唯一一份 ⇒ 同一端点两次调用输出逐字节相同）
 [[nodiscard]] std::string format_exclusive_caps(const std::vector<ExclusiveFormat>& v);
 
+// ★ 位深档位 → (容器, 有效位)（2026-10-29）★
+//   显式档三枚：16 / 24 / 32（容器 = 有效 = 该值）；
+//   另有 "16 in 32" / "24 in 32" 两档：**容器固定 32、有效位 16/24**。
+//   为什么必须要这两档：MOTU 那类驱动只收 DWORD 对齐的容器 —— 24 位容器（nBlockAlign=6）
+//   被驱动以 STATUS_INVALID_PARAMETER 拒绝，而 24-in-32 在 KS 层是**接受**的
+//   （见 docs/宿主机实测-2026-10-29.md §5.2）。
+//   返回 false = 该档不是显式档（旁通 0 / auto 1 由调用方另行处理）。
+inline constexpr unsigned kBitsMode16In32 = 10016;
+inline constexpr unsigned kBitsMode24In32 = 10024;
+
+[[nodiscard]] bool bits_mode_to_format(unsigned bits_mode, unsigned& container_bits,
+                                       unsigned& valid_bits);
+
 struct OutputConfig {
     std::string device_id;  // 空 = 默认渲染端点
     unsigned sample_rate = 48000;

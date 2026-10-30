@@ -207,9 +207,6 @@ struct Ring {
 // ---------------------------------------------------------------------------
 // 回调状态（ASIO 的回调是 C 指针 ⇒ 必须全局；同一时刻只有一个流）
 // ---------------------------------------------------------------------------
-// 是否只写驱动指定的那个缓冲（默认 false = 两个都写，与参考探针一致；
-// 用 SP_ASIO_WRITE_INDEX_ONLY=1 可回到"严格按规范只写 buffers[index]"）
-bool g_write_index_only = false;
 
 struct CallbackState {
     ASIOBufferInfo* infos = nullptr;
@@ -265,16 +262,6 @@ void buffer_switch(long index, ASIOBool /*direct_process*/) {
         const long src = (st.out_base + j) - st.out_first;
         if (src >= 0 && src < ch) {
             write_channel(dst, chans[src], want, st.type_info);
-            // ★ 双缓冲都写（2026-10-29 对齐参考探针）★
-            //   ASIO 规范说"驱动传入 index 指名当前可用缓冲"，我们原来严格只写 buffers[index]。
-            //   但能出声的参考探针**完全忽略 index**：它总是写 buffers[0] 并 memcpy 到 buffers[1]。
-            //   若某驱动实际读的是另一个缓冲，严格写法就会"回调正常、送出的却是旧数据/静音"。
-            //   两个缓冲内容相同 ⇒ 都写是**宽容且等价**的；用 SP_ASIO_WRITE_INDEX_ONLY=1 可回到严格行为。
-            if (!g_write_index_only) {
-                void* other = st.infos[st.out_begin + j].buffers[index == 0 ? 1 : 0];
-                if (other != nullptr) { write_channel(other, chans[src], want, st.type_info); }
-            }
-        } else {
             std::memset(dst, 0, static_cast<std::size_t>(bytes));
         }
     }
@@ -839,7 +826,16 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     step("[4/6] 已协商：采样率 " + std::to_string(static_cast<int>(r.actual_rate)) + " Hz、" +
          describe_sample_type_impl(sample_type).name + "、" + std::to_string(buffer_frames) +
          " 帧缓冲");
-    const SampleTypeInfo type_info = describe_sample_type_impl(sample_type);
+    SampleTypeInfo type_info = describe_sample_type_impl(sample_type);
+    // ★ "16 in 32" / "24 in 32"：覆盖有效位（2026-10-29）★
+    //   容器仍由驱动给（MOTU 恒 32），这里只改"按几位量化"，结果照样左对齐补零。
+    //   依据：MOTU 只收 DWORD 对齐的容器（KS 层实测），24 位素材必须以 32 容器 + 24 有效送达。
+    if (options.valid_bits_override != 0 &&
+        options.valid_bits_override < type_info.container_bits) {
+        type_info.valid_bits = options.valid_bits_override;
+        step("有效位：强制 " + std::to_string(options.valid_bits_override) + " 位（容器 " +
+             std::to_string(type_info.container_bits) + " 位，左对齐补零）");
+    }
     r.sample_type = sample_type;
     r.sample_type_name = type_info.name;
     if (type_info.container_bits == 0) {

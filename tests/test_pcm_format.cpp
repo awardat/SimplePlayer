@@ -13,6 +13,7 @@
 #include <cstdio>
 
 #include <hrp/pcm_format.hpp>
+#include <hrp/wasapi_pcm.hpp>   // bits_mode_to_format：位深档位的语义判据
 
 // ★ 量化白名单（2026-10-26 审核 C3）★
 // 这条测的是"**允许哪些格式进量化器**"，与 wav_reader 的入口拒绝是两道独立的闸：
@@ -139,4 +140,42 @@ HRP_TEST(dop_carrier_requires_24_valid_bits) {
     HRP_CHECK_EQ(dop_carrier_ok(16, 0, false), false);   // ★ 16 位 ⇒ 拒绝（标记会被压坏）
     HRP_CHECK_EQ(dop_carrier_ok(32, 16, false), false);  // 32 容器但只有 16 有效 ⇒ 拒绝
     HRP_CHECK_EQ(dop_carrier_ok(32, 24, true), false);   // float ⇒ 拒绝（不做整数化）
+}
+// ★ 位深档位 → (容器, 有效位)（2026-10-29）★
+//   这一条判据替代了"看截图确认下拉有几项"：档位的**语义**在这里钉死，
+//   界面只要把索引映射到这些值就行（映射两端各一处，改动时两边都要跑这条）。
+HRP_TEST(bits_mode_maps_to_container_and_valid_bits) {
+    unsigned c = 0;
+    unsigned v = 0;
+
+    // 显式三档：容器 = 有效 = 该值（valid_bits 记 0 表示"等于容器"）
+    HRP_CHECK_EQ(hrp::io::bits_mode_to_format(16, c, v), true);
+    HRP_CHECK_EQ(c, 16u);
+    HRP_CHECK_EQ(v, 0u);
+    HRP_CHECK_EQ(hrp::io::bits_mode_to_format(24, c, v), true);
+    HRP_CHECK_EQ(c, 24u);
+    HRP_CHECK_EQ(v, 0u);
+    HRP_CHECK_EQ(hrp::io::bits_mode_to_format(32, c, v), true);
+    HRP_CHECK_EQ(c, 32u);
+    HRP_CHECK_EQ(v, 0u);
+
+    // "16 in 32" / "24 in 32"：容器固定 32、有效位 16/24 —— 这是 MOTU 唯一接受的 24 位形态
+    HRP_CHECK_EQ(hrp::io::bits_mode_to_format(hrp::io::kBitsMode16In32, c, v), true);
+    HRP_CHECK_EQ(c, 32u);
+    HRP_CHECK_EQ(v, 16u);
+    HRP_CHECK_EQ(hrp::io::bits_mode_to_format(hrp::io::kBitsMode24In32, c, v), true);
+    HRP_CHECK_EQ(c, 32u);
+    HRP_CHECK_EQ(v, 24u);
+
+    // 旁通（0）与 auto（1）不是显式档：调用方另行处理，这里必须返回 false
+    HRP_CHECK_EQ(hrp::io::bits_mode_to_format(0, c, v), false);
+    HRP_CHECK_EQ(hrp::io::bits_mode_to_format(1, c, v), false);
+
+    // 两个 in-32 档必须**互不相同**，且都不与显式 16/24/32 撞号
+    // （曾经用 1016 编码，与 ID_BTN_OPEN 撞号 —— 值本身不冲突，但读代码的人会误判）
+    HRP_CHECK_EQ(hrp::io::kBitsMode16In32 != hrp::io::kBitsMode24In32, true);
+    HRP_CHECK_EQ(hrp::io::kBitsMode16In32 != 16u && hrp::io::kBitsMode16In32 != 24u &&
+                   hrp::io::kBitsMode16In32 != 32u, true);
+    HRP_CHECK_EQ(hrp::io::kBitsMode24In32 != 16u && hrp::io::kBitsMode24In32 != 24u &&
+                   hrp::io::kBitsMode24In32 != 32u, true);
 }

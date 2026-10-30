@@ -104,6 +104,11 @@ struct PcmPlaybackOptions {
     //   打开后未选中的输出通道会写**静音**（0 字节对所有 PCM 类型都是静音）。
     //   有些驱动可能要"整条输出总线都交给它"才肯产生回调 —— 需要实测确认，默认关。
     bool register_all_outputs = false;
+    // ★ 强制有效位（"16 in 32" / "24 in 32"，2026-10-29 用户要求）★
+    //   ASIO 的容器由驱动决定（MOTU 恒为 ASIOSTInt32LSB），所以要表达"24 位有效"只能
+    //   覆盖 `valid_bits`：量化仍按该有效位、结果左对齐到 32 位容器（低 8 位为 0）。
+    //   0 = 不覆盖（按驱动报的类型）。仅当它 < 容器位宽时生效。
+    unsigned valid_bits_override = 0;
     std::uint64_t max_frames = 0;  // 0 = 直到源结束
     unsigned ring_ms = 500;        // 环形缓冲时长（毫秒）
     unsigned timeout_ms = 5000;    // 启动/收尾的等待上限
