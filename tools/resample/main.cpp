@@ -30,6 +30,10 @@
 #include <string>
 #include <vector>
 
+#include <windows.h>   // CommandLineToArgvW / LocalFree（非 ASCII 路径）
+#include <shellapi.h>
+
+#include <hrp/utf8_path.hpp>
 #include <hrp/console.hpp>
 #include <hrp/channel_buffer.hpp>
 #include <hrp/flac_reader.hpp>
@@ -158,6 +162,30 @@ class Report {
 int main(int argc, char** argv) {
     // 控制台按 UTF-8 输出（重定向时不动；析构恢复原 CP）
     const hrp::core::ConsoleUtf8 console_utf8;
+    // ★ 命令行参数必须自己按 UTF-16 取一遍 ★（2026-11-02 用户实测）
+    //   Windows 的 CRT 把 `char** argv` 按 **ANSI 代码页**（本机 GBK）转换，
+    //   于是"翼をください.flac"这种非 ASCII 路径进来就是 GBK 字节，
+    //   再按 UTF-8 去 open 必然失败 —— 报错里那串 `���򤯤�����` 就是这么来的。
+    //   simpleplayer 早就是这么做的（CommandLineToArgvW + wide_to_utf8），本工具漏了。
+#ifdef _WIN32
+    std::vector<std::string> arg_storage;
+    std::vector<char*> arg_ptrs;
+    {
+        int wargc = 0;
+        wchar_t** wargv = ::CommandLineToArgvW(::GetCommandLineW(), &wargc);
+        if (wargv != nullptr) {
+            for (int i = 0; i < wargc; ++i) {
+                arg_storage.push_back(hrp::core::wide_to_utf8(wargv[i]));
+            }
+            ::LocalFree(wargv);
+            for (std::string& a : arg_storage) {
+                arg_ptrs.push_back(a.data());
+            }
+            argc = static_cast<int>(arg_ptrs.size());
+            argv = arg_ptrs.data();
+        }
+    }
+#endif
     Options opt;
     std::vector<std::string> positional;
     for (int i = 1; i < argc; ++i) {
