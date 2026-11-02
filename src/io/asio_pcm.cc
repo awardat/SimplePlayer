@@ -662,6 +662,40 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     //   ⇒ 现在改成单实例：init →（需要时）setSampleRate → **等硬件锁时钟** → 继续建缓冲。
     //     等待放在 setSampleRate 之后、getBufferSize/getChannelInfo 之前，
     //     所以后面读到的缓冲与通道表都是新档的。
+    // ★ 可选：预热会话（两次 init）（2026-11-02）★
+    //   依据：宿主机报告 §3.1 —— `setSampleRate` 只是登记，**下一次 ASIOInit 才真正生效**。
+    //   用户还观察到：硬件用**内部时钟**，切率后要重新锁 PLL 约 3 秒，
+    //   而"在 setSampleRate 之后等 3 秒"期间设备**根本没切**（等于白等，切换发生在后面某一步）。
+    //   ⇒ 正确顺序应是：先起一个"只 init + setSampleRate 并等锁定"的临时会话，
+    //     让切换与锁定都发生在它里面；随后真正的会话 init 时，硬件已经是新档且已锁定。
+    //   ★ 注意历史 ★ 1541 版做过这件事但"无声" —— 后来查明那是 `memset` 被并进写入分支造成的
+    //     （§10.79），与预热方案无关。所以这里用开关重新验证，而不是直接改默认。
+    if (std::getenv("SP_ASIO_PREWARM") != nullptr &&
+        std::string(std::getenv("SP_ASIO_PREWARM")) == "1" && options.rate > 0.0) {
+        AsioHandle warm;
+        if (SUCCEEDED(::CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, clsid,
+                                         reinterpret_cast<void**>(&warm.asio))) &&
+            warm.asio != nullptr &&
+            warm.asio->init(options.host_window) != ASIOFalse) {
+            ASIOSampleRate cur = 0.0;
+            (void)warm.asio->getSampleRate(&cur);
+            if (cur > 0.0 && std::fabs(cur - options.rate) > 0.5) {
+                const ASIOError we = warm.asio->setSampleRate(options.rate);
+                r.prewarm_used = true;
+                r.prewarm_rate = options.rate;
+                step("[预热] 切率 " + std::to_string(static_cast<int>(cur)) + " → " +
+                     std::to_string(static_cast<int>(options.rate)) + " Hz（ASIOError " +
+                     std::to_string(static_cast<long>(we)) + "）；本趟不建缓冲");
+                if (options.settle_ms > 0) {
+                    step("[预热] 等硬件锁时钟 " + std::to_string(options.settle_ms) +
+                         " ms（内部时钟要重新锁 PLL）");
+                    std::this_thread::sleep_for(std::chrono::milliseconds(options.settle_ms));
+                    r.settle_ms_used = static_cast<long>(options.settle_ms);
+                }
+            }
+        }
+        // warm 到此 Release ⇒ 下面主会话的 init 就是"生效的那一次"
+    }
     AsioHandle handle;
     // ★ 驱动的 CLSID 同时就是请求的 IID（见 asio_info.cc 的说明）★
     const HRESULT create_hr = ::CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, clsid,
