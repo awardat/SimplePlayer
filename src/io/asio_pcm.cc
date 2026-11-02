@@ -811,6 +811,20 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
                  " Hz（与请求不符，稍后在流运行后再回读一次为准）";
     }
 
+    // ★ 定位"设备到底在哪一步真正切换"（2026-11-02 用户实测）★
+    //   用户观察：自报显示"切率后等待 3000 ms"期间设备**根本没切**，到下一步才切。
+    //   ⇒ 那 3000 ms 是白等（白拖慢启动 3 秒），而真正的切换发生在后面某一步 ——
+    //     开流瞬间时钟未锁，正好是"随机噼啪"的候选原因。
+    //   这里在三个位置各回读一次，让"哪一步切"可观察（面板才是真相，回读值只作对照）。
+    auto probe_rate = [&](const char* where) {
+        ASIOSampleRate got = 0.0;
+        const ASIOError e = asio->getSampleRate(&got);
+        step(std::string("[回读] ") + where + "：驱动声称 " +
+             (e == ASE_OK ? std::to_string(static_cast<int>(got)) + " Hz"
+                          : std::string("读取失败")));
+    };
+    probe_rate("setSampleRate 之后");
+
     // ---- 缓冲长度：读回（min/max/preferred）----
     long min_buf = 0;
     long max_buf = 0;
@@ -994,6 +1008,19 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     r.input_channels_registered = in_reg;
     r.output_channels_registered = reg_out;
     r.buffer_frames = buffer_frames;
+    probe_rate("createBuffers 之后");
+    // ★ 等待位置可切换（2026-11-02）★
+    //   用户实测：在 setSampleRate 之后等 3000 ms 期间设备**根本没切**，到下一步才切
+    //   ⇒ 默认那 3 秒白等。用 SP_ASIO_SETTLE_AFTER=createbuffers 可把等待挪到
+    //   createBuffers 之后（也就是"真正的切换点之后"）再等，用来验证"等对了位置"是否消除噼啪。
+    if (r.set_sample_rate_called && options.settle_ms > 0 &&
+        std::getenv("SP_ASIO_SETTLE_AFTER") != nullptr &&
+        std::string(std::getenv("SP_ASIO_SETTLE_AFTER")) == "createbuffers") {
+        step("排障：在 createBuffers 之后等硬件锁时钟 " +
+             std::to_string(options.settle_ms) + " ms");
+        std::this_thread::sleep_for(std::chrono::milliseconds(options.settle_ms));
+        r.settle_ms_used += static_cast<long>(options.settle_ms);
+    }
     step("[5/6] ASIOCreateBuffers 成功（" + std::to_string(in_reg) + " 进 + " +
          std::to_string(reg_out) + " 出 × " + std::to_string(buffer_frames) + " 帧）");
 
@@ -1061,6 +1088,7 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
             r.actual_rate_streaming = streaming;
         }
     }
+    probe_rate("ASIOStart 之后");
     step("[6/6] ASIOStart 成功 —— 开始播放（Ctrl+C 可优雅中断）");
     // ★ 打开阶段到此结束 ★（2026-10-23 新增 on_opened）
     //   调用方（CLI）把整段会话放在**一个工作线程**里跑，主线程只盯这个里程碑：
