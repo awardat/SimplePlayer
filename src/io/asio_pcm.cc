@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -238,6 +239,15 @@ struct CallbackState {
 };
 
 CallbackState g_state{};
+
+// ★ 会话互斥（2026-11-02）★
+//   `g_state` 是**全局单例**：回调只能找到"最后一个 play_pcm 填进去的那份状态"。
+//   用户实测"点停止后有时程序退出" —— 最可能的时序是：
+//   旧会话还在收尾（驱动可能延迟回调），用户又点了播放 ⇒ 新会话已经 init 并重填 g_state
+//   ⇒ 旧回调写进新会话的 ring/scratch（甚至写到已释放的内存）⇒ 崩溃（所以是"有时"）。
+//   这道锁把"同一时刻只有一个 ASIO 会话"变成硬约束；旧会话最多被 5 秒看门狗收掉，
+//   所以新会话的等待有上界，不会永久挂住。
+std::mutex g_session_mu;
 
 void buffer_switch(long index, ASIOBool /*direct_process*/) {
     CallbackState& st = g_state;
@@ -572,6 +582,8 @@ std::vector<AsioPortGroup> input_port_groups(const DriverReport& report) {
 }
 PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
                            const PcmPlaybackOptions& options) {
+    // 整个会话期间持有这把锁（见 g_session_mu 的说明）
+    std::lock_guard<std::mutex> session_lock(g_session_mu);
     PcmPlaybackResult r;
     auto fail = [&](const std::string& m) {
         r.error = m;
@@ -1246,8 +1258,19 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
             r.driver_vs_written = static_cast<double>(drv) / static_cast<double>(wr);
         }
     }
-    asio->disposeBuffers();
+    // ★ 先让回调彻底失效，再释放缓冲（2026-11-02）★
+    //   顺序很重要：某些驱动在 stop()/disposeBuffers() 之后**还会再回调一次**。
+    //   只清 infos 时，回调虽然会提前返回，但 `st.asio` 仍指向即将 Release 的对象；
+    //   这里把整份状态清空，回调一进来就看到全空 ⇒ 直接返回，不碰任何已失效指针。
     g_state.infos = nullptr;
+    g_state.ring = nullptr;
+    g_state.scratch = nullptr;
+    g_state.asio = nullptr;
+    g_state.callbacks = nullptr;
+    g_state.frames_written = nullptr;
+    g_state.underruns = nullptr;
+    g_state.source_done = nullptr;
+    asio->disposeBuffers();
     dump.close();
 
     step("已停止流并释放缓冲（收尾）");
@@ -1354,6 +1377,8 @@ ASIOCallbacks dsd_callbacks() {
 }  // namespace
 
 DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
+    // 与 PCM 共用同一把会话锁：`g_dsd` 也是全局单例，两个会话并发会互相踩
+    std::lock_guard<std::mutex> session_lock(g_session_mu);
     DsdNativeResult r;
     auto fail = [&r](const std::string& m) { r.error = m; return r; };
     auto step = [&options](const std::string& m) {
@@ -1408,8 +1433,9 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
             done = true;
             if (st != nullptr) { st->running.store(false); }
             if (started) { (void)asio->stop(); started = false; }
-            if (buffers) { (void)asio->disposeBuffers(); buffers = false; }
+            // ★ 先让回调失效，再释放缓冲（理由同 PCM 收尾）★
             g_dsd = nullptr;
+            if (buffers) { (void)asio->disposeBuffers(); buffers = false; }
             if (!switched && !rate_changed) { return; }
             switched = false;
             ASIOIoFormat pcm{};
