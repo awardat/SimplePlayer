@@ -966,12 +966,25 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     g_state.out_base = out_base;
     g_state.out_first = options.first_output_channel;
     g_state.reg_out = reg_out;
-    g_state.asio = asio;   // 回调里要用它调 outputReady()（提交）
+    // ★ 两个排障开关（2026-11-02）：用来二分"随机小声噼啪"的三种嫌疑 ★
+    //   SP_ASIO_NO_OUTPUT_READY=1 ⇒ 回调里**不调用** outputReady（对照"是不是提交太频繁"）
+    //   SP_ASIO_SINGLE_CALLBACK=1 ⇒ 只注册 bufferSwitch（timeInfo 既答 0 也不注册，二者必须一致）
+    //   背景：MOTU + ASIO 有随机小声噼啪；同一曲 WASAPI 正常、其他播放器在 MOTU 正常
+    //   ⇒ 只可能是我们这个宿主的回调行为与别人不同。
+    const bool no_output_ready =
+        (std::getenv("SP_ASIO_NO_OUTPUT_READY") != nullptr &&
+         std::getenv("SP_ASIO_NO_OUTPUT_READY")[0] == '1');
+    const bool single_callback =
+        (std::getenv("SP_ASIO_SINGLE_CALLBACK") != nullptr &&
+         std::getenv("SP_ASIO_SINGLE_CALLBACK")[0] == '1');
+    g_state.asio = no_output_ready ? nullptr : asio;   // 回调里用它调 outputReady()（提交）
+    if (no_output_ready) { step("[排障] 回调里不调 outputReady"); }
+    if (single_callback) { step("[排障] 只注册 bufferSwitch（不注册 timeInfo 回调）"); }
     ASIOCallbacks callbacks_s{};
     callbacks_s.bufferSwitch = &buffer_switch;
     callbacks_s.sampleRateDidChange = &sample_rate_did_change;
     callbacks_s.asioMessage = &asio_message;
-    callbacks_s.bufferSwitchTimeInfo = &buffer_switch_time_info;
+    callbacks_s.bufferSwitchTimeInfo = single_callback ? nullptr : &buffer_switch_time_info;
     if (asio->createBuffers(infos, slot, buffer_frames, &callbacks_s) != ASE_OK) {
         g_state.infos = nullptr;
         return fail("ASIOCreateBuffers 失败（" + std::to_string(in_reg) + " 进 + " +
