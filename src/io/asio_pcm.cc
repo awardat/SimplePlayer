@@ -670,8 +670,15 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     //     让切换与锁定都发生在它里面；随后真正的会话 init 时，硬件已经是新档且已锁定。
     //   ★ 注意历史 ★ 1541 版做过这件事但"无声" —— 后来查明那是 `memset` 被并进写入分支造成的
     //     （§10.79），与预热方案无关。所以这里用开关重新验证，而不是直接改默认。
-    if (std::getenv("SP_ASIO_PREWARM") != nullptr &&
-        std::string(std::getenv("SP_ASIO_PREWARM")) == "1" && options.rate > 0.0) {
+    // ★ 默认开启（2026-11-02 用户实测）★
+    //   现象：默认路径下 GUI 显示"已送出 44100 帧（= 1 秒）… 已停止"，**之后设备才切采样率**，
+    //   重播时设备已切好 ⇒ 一次起播必然先失败一次（6 秒）。
+    //   ⇒ 不是"等待位置"的小问题，而是**切换发生在 start 之后**：DMA 重启把回调打断了。
+    //   预热把"切换 + 锁时钟"放到 start 之前完成，起播就不再失败。
+    //   `SP_ASIO_PREWARM=0` 可关掉（回到旧行为，用于 A/B 或该驱动不接受两次 init 时）。
+    const char* pw_env = std::getenv("SP_ASIO_PREWARM");
+    const bool prewarm_on = (pw_env == nullptr) || (std::string(pw_env) != "0");
+    if (prewarm_on && options.rate > 0.0) {
         AsioHandle warm;
         if (SUCCEEDED(::CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, clsid,
                                          reinterpret_cast<void**>(&warm.asio))) &&
