@@ -83,34 +83,49 @@ class WasapiSink : public Sink {
             if (!out_.open(cfg, error)) { return false; }
             opened = true;
         } else {
-            cfg.bits = bits_mode_;
-            cfg.valid_bits = 0;
+            // ★ 显式档：容器与有效位分别来自 bits_mode_to_format（唯一来源，有单元判据）★
+            //   以前这里直接 `cfg.bits = bits_mode_`，于是 "24 in 32"（编码 10024）被当成
+            //   10024 位去协商，报错里就出现"而选的是 10024 位"（2026-11-04 用户实测）。
+            unsigned want_container = 0;
+            unsigned want_valid = 0;
+            if (!hrp::io::bits_mode_to_format(bits_mode_, want_container, want_valid)) {
+                if (error != nullptr) { *error = "位深档非法：" + std::to_string(bits_mode_); }
+                return false;
+            }
+            const unsigned want_norm = (want_valid == 0) ? want_container : want_valid;
+            cfg.bits = want_container;
+            cfg.valid_bits = want_valid;
+            // ★ "容器 ≠ 有效位"（24-in-32）必须**跳过 IsFormatSupported、直接开流** ★
+            //   依据 docs/方案-WASAPI独占24in32.md §1：`IsFormatSupported(独占, 24-in-32)` 返回
+            //   0x88890008（说不支持），但 `Initialize` 实际**能成功**（18 组矩阵全过）。
+            //   用户口径（2026-11-04）：放弃让驱动自报 24/32 位能力，直接尝试开流。
+            if (want_valid != 0 && want_valid != want_container) {
+                cfg.skip_probe = true;
+                step("24-in-32：跳过 IsFormatSupported，直接尝试独占开流");
+            }
             const hrp::io::ChosenOutput ch = hrp::io::choose_output_format(cfg);
             if (!ch.ok) {
                 if (error != nullptr) {
-                    *error = "该端点在独占模式下不接受所选位深（模式 " + std::to_string(bits_mode_) +
-                             " 位容器（" + ch.error + "）；请改选 auto 或用 --list 查支持的格式";
+                    *error = "该端点在独占模式下不接受 " + std::to_string(want_container) +
+                             " 位容器 / " + std::to_string(want_norm) + " 位有效（" + ch.error +
+                             "）；请改选 auto 或用 --list 查支持的格式";
                 }
                 return false;
             }
-            // 显式档**不允许降级**：协商结果必须就是我们要求的位深
-            // ★ 显式档要看**归一化后的 (容器, 有效位) 二元组**（2026-10-26 审核 C14）★
-            //   原来只比容器位宽：设备只给"32 容器 + 24 有效"时会被当成"32 位"成功，
-            //   而用户选的是 32 ⇒ **静默把有效位从 32 降到 24**（量化底 ≈ −144 dB），
-            //   与"显式档不降级"的注释和用户选择都矛盾。
-            //   规则：valid_bits == 0 先归一化成 bits，再逐项比。
-            const unsigned want_bits = bits_mode_;
+            // 显式档**不允许降级**：协商结果必须就是要求的 (容器, 有效位)
             const unsigned got_bits = ch.config.bits;
             const unsigned got_valid = (ch.config.valid_bits == 0) ? ch.config.bits : ch.config.valid_bits;
-            if (got_bits != want_bits || got_valid != want_bits) {
+            if (got_bits != want_container || got_valid != want_norm) {
                 if (error != nullptr) {
                     *error = "设备只接受 " + std::to_string(got_bits) + " 位容器 / " +
                              std::to_string(got_valid) + " 位有效，而选的是 " +
-                             std::to_string(want_bits) + " 位 ⇒ 明确失败（不静默降有效位）";
+                             std::to_string(want_container) + " 位容器 / " +
+                             std::to_string(want_norm) + " 位有效 ⇒ 明确失败（不静默降有效位）";
                 }
                 return false;
             }
             cfg = ch.config;
+            if (want_valid != 0 && want_valid != want_container) { cfg.skip_probe = true; }
             note_ = ch.note;
             if (!out_.open(cfg, error)) { return false; }
             opened = true;

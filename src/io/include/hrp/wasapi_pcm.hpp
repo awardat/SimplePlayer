@@ -149,7 +149,8 @@ struct DsdCarrierSupport {
 //   被驱动以 STATUS_INVALID_PARAMETER 拒绝，而 24-in-32 在 KS 层是**接受**的
 //   （见 docs/宿主机实测-2026-10-29.md §5.2）。
 //   返回 false = 该档不是显式档（旁通 0 / auto 1 由调用方另行处理）。
-inline constexpr unsigned kBitsMode16In32 = 10016;
+// 用户口径（2026-11-04）：**只保留 "24 in 32"**，取消 "16 in 32"
+//   —— 16 位本来就有独立的 16 档，in-32 那档没有额外价值，反而多一个要解释的选项。
 inline constexpr unsigned kBitsMode24In32 = 10024;
 
 [[nodiscard]] bool bits_mode_to_format(unsigned bits_mode, unsigned& container_bits,
@@ -161,6 +162,13 @@ struct OutputConfig {
     unsigned channels = 2;
     unsigned bits = 24;
     unsigned valid_bits = 0;  // 0 = 与 bits 相同
+    // ★ 跳过 IsFormatSupported，直接 Initialize（2026-11-04）★
+    //   依据 docs/方案-WASAPI独占24in32.md §1：`IsFormatSupported(独占, 24-in-32)` 返回
+    //   0x88890008（说不支持），但 `Initialize` 实际**能成功**（18 组矩阵全过）。
+    //   ⇒ 这类格式"别问能力、直接开"，开不成功再退。
+    //   ★ 红线：绝不能靠 Initialize 去改速率（那是蓝屏路径），速率必须事先已是目标值。
+    //   放在结构体**最后**：既有 `ExclusiveFormat{r, 2, b, false, 0}` 这类聚合初始化不受影响。
+    bool skip_probe = false;
     bool is_float = false;
     // 独占缓冲时长（ms）。0 = 用默认（40 ms）。
     // 为什么可调：M1-b 要**实测**缓冲时长与欠载的关系，取稳定点。

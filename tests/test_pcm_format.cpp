@@ -159,10 +159,7 @@ HRP_TEST(bits_mode_maps_to_container_and_valid_bits) {
     HRP_CHECK_EQ(c, 32u);
     HRP_CHECK_EQ(v, 0u);
 
-    // "16 in 32" / "24 in 32"：容器固定 32、有效位 16/24 —— 这是 MOTU 唯一接受的 24 位形态
-    HRP_CHECK_EQ(hrp::io::bits_mode_to_format(hrp::io::kBitsMode16In32, c, v), true);
-    HRP_CHECK_EQ(c, 32u);
-    HRP_CHECK_EQ(v, 16u);
+    // "24 in 32"：容器固定 32、有效位 24 —— 这是 MOTU 那类驱动唯一接受的 24 位形态
     HRP_CHECK_EQ(hrp::io::bits_mode_to_format(hrp::io::kBitsMode24In32, c, v), true);
     HRP_CHECK_EQ(c, 32u);
     HRP_CHECK_EQ(v, 24u);
@@ -171,11 +168,8 @@ HRP_TEST(bits_mode_maps_to_container_and_valid_bits) {
     HRP_CHECK_EQ(hrp::io::bits_mode_to_format(0, c, v), false);
     HRP_CHECK_EQ(hrp::io::bits_mode_to_format(1, c, v), false);
 
-    // 两个 in-32 档必须**互不相同**，且都不与显式 16/24/32 撞号
+    // 24-in-32 的编码不得与显式 16/24/32 撞号
     // （曾经用 1016 编码，与 ID_BTN_OPEN 撞号 —— 值本身不冲突，但读代码的人会误判）
-    HRP_CHECK_EQ(hrp::io::kBitsMode16In32 != hrp::io::kBitsMode24In32, true);
-    HRP_CHECK_EQ(hrp::io::kBitsMode16In32 != 16u && hrp::io::kBitsMode16In32 != 24u &&
-                   hrp::io::kBitsMode16In32 != 32u, true);
     HRP_CHECK_EQ(hrp::io::kBitsMode24In32 != 16u && hrp::io::kBitsMode24In32 != 24u &&
                    hrp::io::kBitsMode24In32 != 32u, true);
 }

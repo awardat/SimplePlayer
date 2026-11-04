@@ -121,7 +121,7 @@ struct Playback {
     // ASIO 流健康度（由 play_pcm 的 on_progress 写入，信息面板读）
     std::atomic<unsigned long long> asio_callbacks{0};
     std::atomic<unsigned long long> asio_underruns{0};
-    int bits_mode = 0;   // 起播时的位深档位（含 10016/10024 两档 in-32）
+    int bits_mode = 0;   // 起播时的位深档位（含 10024 = 24-in-32）
     std::atomic<std::uint64_t> pos{0};
     std::atomic<unsigned> rate{0};
     // 源格式 → 实际输出格式（行 2 要显示 "16 / 44.1k -> 16 / 176.4k" 这类）
@@ -988,9 +988,8 @@ void worker_asio(Playback* p) {
     opt.rate = static_cast<double>(p->rate.load());
     opt.channels = 2;
     opt.first_output_channel = p->first_output_channel;
-    // "16 in 32" / "24 in 32"：ASIO 的容器由驱动定，只能通过有效位表达
-    if (p->bits_mode == 10016) { opt.valid_bits_override = 16; }
-    else if (p->bits_mode == 10024) { opt.valid_bits_override = 24; }
+    // "24 in 32"：ASIO 的容器由驱动定（MOTU 恒为 32），只能用"有效位"表达
+    if (p->bits_mode == 10024) { opt.valid_bits_override = 24; }
     // sysRef：GUI 宿主传主窗口句柄（参考探针传的是控制台窗口）
     opt.host_window = g.hwnd;
     // 分步自报：卡在哪一步要能看见（这是这类"0 帧且不报错"的唯一线索）
@@ -1596,7 +1595,6 @@ void state_load() {
                       : (s.bits_mode == 16) ? 2
                       : (s.bits_mode == 24) ? 3
   : (s.bits_mode == 32) ? 4
-  : (s.bits_mode == 10016) ? 5
   : (s.bits_mode == 10024) ? 6
                                             : 0;
         if (g.bits != nullptr) { SendMessageW(g.bits, CB_SETCURSEL, static_cast<WPARAM>(k), 0); }
@@ -2222,13 +2220,11 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                    nullptr, nullptr);
             {
                 // 用户口径 2026-10-23：**加"旁通"并作为默认**（按源位深请求容器）
-                // ★ 2026-10-29 用户要求：加 "16 in 32" / "24 in 32" 两档 ★
+                // ★ 位深档位（2026-11-04 用户口径：只保留 "24 in 32"，取消 "16 in 32"）★
                 //   含义是**容器固定 32 位、有效位 16 / 24**（数据左对齐补零）。
                 //   为什么要它：MOTU 只收 DWORD 对齐的容器 —— 24 位容器（nBlockAlign=6）
                 //   会被驱动拒绝，而 24-in-32 在 KS 层是接受的 ⇒ 24 位素材只能这样送。
-                const wchar_t* modes[7] = {L"旁通",   L"auto",     L"16",
-                                           L"24",     L"32",       L"16 in 32",
-                                           L"24 in 32"};
+                const wchar_t* modes[6] = {L"旁通", L"auto", L"16", L"24", L"32", L"24 in 32"};
                 for (const wchar_t* m : modes) { SendMessageW(g.bits, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(m)); }
                 SendMessageW(g.bits, CB_SETCURSEL, 0, 0);      // 0 = 旁通
             }
@@ -2707,18 +2703,15 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 const int k = static_cast<int>(SendMessageW(g.bits, CB_GETCURSEL, 0, 0));
                 // 索引 0..4 → 旁通 / auto / 16 / 24 / 32
                 // 索引 0..6 → 旁通 / auto / 16 / 24 / 32 / 16-in-32 / 24-in-32
-                // 10016 / 10024 是"32 容器 + 16/24 有效"的编码（见 WasapiSink 的注释）
+                // 10024 是"32 容器 + 24 有效"的编码（见 WasapiSink 的注释）
                 g.bits_mode = (k == 1)   ? 1
                               : (k == 2) ? 16
                               : (k == 3) ? 24
                               : (k == 4) ? 32
-                              : (k == 5) ? 10016
                               : (k == 6) ? 10024
                                         : 0;
                 if (g.bits_mode == 0) {
                     set_status(L"位深：旁通");
-                } else if (g.bits_mode == 10016) {
-                    set_status(L"位深：16 in 32（32 位容器 / 16 位有效）");
                 } else if (g.bits_mode == 10024) {
                     set_status(L"位深：24 in 32（32 位容器 / 24 位有效）");
                 } else if (g.bits_mode == 1) {

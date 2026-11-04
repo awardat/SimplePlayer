@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <hrp/pcm_format.hpp>
@@ -58,8 +59,7 @@ bool bits_mode_to_format(unsigned bits_mode, unsigned& container_bits, unsigned&
         case 16: container_bits = 16; valid_bits = 0; return true;
         case 24: container_bits = 24; valid_bits = 0; return true;
         case 32: container_bits = 32; valid_bits = 0; return true;
-        // "16 in 32" / "24 in 32"：容器 32，有效位 16/24（数据左对齐补零）
-        case kBitsMode16In32: container_bits = 32; valid_bits = 16; return true;
+        // "24 in 32"：容器 32、有效位 24（数据左对齐补零）
         case kBitsMode24In32: container_bits = 32; valid_bits = 24; return true;
         default: return false;   // 0 = 旁通、1 = auto，都不是"显式档"
     }
@@ -777,35 +777,76 @@ bool WasapiOutput::open(const OutputConfig& config, std::string* error) {
 
     const WAVEFORMATEXTENSIBLE wfx = make_wfx(config.channels, config.sample_rate, config.bits,
                                               config.valid_bits, config.is_float);
-    WAVEFORMATEX* closest = nullptr;
-    const HRESULT sup = impl_->client->IsFormatSupported(
-        AUDCLNT_SHAREMODE_EXCLUSIVE, reinterpret_cast<const WAVEFORMATEX*>(&wfx), &closest);
-    if (sup != S_OK) {
-        std::string extra;
-        if (closest != nullptr) {
-            unsigned ch = 0;
-            unsigned rate = 0;
-            unsigned bits = 0;
-            bool isf = false;
-            describe(closest, ch, rate, bits, isf);
-            char buf[160];
-            std::snprintf(buf, sizeof(buf), "（最接近的可用格式：%u ch / %u Hz / %u 位 %s）", ch, rate,
-                          bits, isf ? "float" : "int");
-            extra = buf;
-            ::CoTaskMemFree(closest);
+    // ★ 独占开流：允许"跳过探测，直接 Initialize"（2026-11-04 按 doc/方案-WASAPI独占24in32.md）★
+    //   文档 §1 的已确认事实：`IsFormatSupported(独占, 24-in-32)` 返回 0x88890008（说不支持），
+    //   但 `Initialize(独占, 24-in-32)` **能成功**（18 组矩阵全过、时钟推进正常）。
+    //   ⇒ 对"容器 ≠ 有效位"这类格式，探测会误报，必须**别问、直接开**。
+    //   红线（同文档 §5）：绝不靠 Initialize 去改速率（那是蓝屏路径），速率必须事先已是目标值。
+    bool skipped_probe = false;
+    if (!config.skip_probe) {
+        WAVEFORMATEX* closest = nullptr;
+        const HRESULT sup = impl_->client->IsFormatSupported(
+            AUDCLNT_SHAREMODE_EXCLUSIVE, reinterpret_cast<const WAVEFORMATEX*>(&wfx), &closest);
+        if (sup != S_OK) {
+            std::string extra;
+            if (closest != nullptr) {
+                unsigned ch = 0;
+                unsigned rate = 0;
+                unsigned bits = 0;
+                bool isf = false;
+                describe(closest, ch, rate, bits, isf);
+                char buf[160];
+                std::snprintf(buf, sizeof(buf), "（最接近的可用格式：%u ch / %u Hz / %u 位 %s）", ch,
+                              rate, bits, isf ? "float" : "int");
+                extra = buf;
+                ::CoTaskMemFree(closest);
+            }
+            return fail("设备拒绝该独占格式：" + std::to_string(config.sample_rate) + " Hz / " +
+                        std::to_string(config.channels) + " ch / " + std::to_string(config.bits) +
+                        (config.is_float ? " 位 float" : " 位 int") + "，" + hex(sup) + extra +
+                        "。用 --list 查看该端点支持的格式。");
         }
-        return fail("设备拒绝该独占格式：" + std::to_string(config.sample_rate) + " Hz / " +
-                    std::to_string(config.channels) + " ch / " + std::to_string(config.bits) +
-                    (config.is_float ? " 位 float" : " 位 int") + "，" + hex(sup) + extra +
-                    "。用 --list 查看该端点支持的格式。");
+    } else {
+        skipped_probe = true;
+        note(diagnostics_, "按 24-in-32 规则跳过 IsFormatSupported，直接 Initialize");
     }
 
-    const REFERENCE_TIME duration =
-        (config.buffer_ms == 0) ? kDefaultBufferHns
-                                : static_cast<REFERENCE_TIME>(config.buffer_ms) * 10000;
-    const DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
-    hr = impl_->client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, flags, duration, duration,
-                                   reinterpret_cast<const WAVEFORMATEX*>(&wfx), nullptr);
+    // ★ 失败退避（文档 §3.2 / §5 红线）★
+    //   只有 DEVICE_IN_USE(0x8889000A) 与 UNSUPPORTED_FORMAT(0x88890008) 值得等；
+    //   其余（独占被禁等）立刻放弃。每次重试都要**重新 Activate**：IAudioClient 是一次性的。
+    static const int kRetryDelays[3] = {1000, 2000, 4000};
+    (void)skipped_probe;
+    HRESULT hr_init = E_FAIL;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        if (attempt > 0) {
+            // 重新拿一个 client（文档：不能在同一个对象上重试）
+            impl_->client->Release();
+            impl_->client = nullptr;
+            const HRESULT hr_act = impl_->device->Activate(
+                IID_IAudioClient, CLSCTX_ALL, nullptr,
+                reinterpret_cast<void**>(&impl_->client));
+            if (FAILED(hr_act) || impl_->client == nullptr) {
+                return fail("重试时重新激活 IAudioClient 失败：" + hex(hr_act));
+            }
+        }
+        const REFERENCE_TIME duration =
+            (config.buffer_ms == 0) ? kDefaultBufferHns
+                                    : static_cast<REFERENCE_TIME>(config.buffer_ms) * 10000;
+        const DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+        hr_init = impl_->client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, flags, duration, duration,
+                                           reinterpret_cast<const WAVEFORMATEX*>(&wfx), nullptr);
+        if (SUCCEEDED(hr_init)) { break; }
+        const bool transient = (hr_init == static_cast<HRESULT>(0x8889000Au) ||
+                                hr_init == static_cast<HRESULT>(0x88890008u));
+        if (!transient || attempt >= 3) { break; }
+        const int delay = kRetryDelays[attempt];
+        const std::string retry_note = std::string("Initialize 失败（") + hex(hr_init) +
+                                       "，临时性）⇒ " + std::to_string(delay) +
+                                       " ms 后退避重试第 " + std::to_string(attempt + 1) + " 次";
+        note(diagnostics_, retry_note.c_str());
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+    }
+    hr = hr_init;
     if (FAILED(hr)) {
         // ① 缓冲大小没对齐：取实际缓冲帧数反算 duration 再试
         UINT32 probe_frames = 0;
@@ -814,7 +855,8 @@ bool WasapiOutput::open(const OutputConfig& config, std::string* error) {
             const double hns = 10000.0 * 1000.0 / static_cast<double>(config.sample_rate) *
                                static_cast<double>(probe_frames);
             const auto aligned = static_cast<REFERENCE_TIME>(hns + 0.5);
-            hr = impl_->client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, flags, aligned, aligned,
+            hr = impl_->client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                           aligned, aligned,
                                            reinterpret_cast<const WAVEFORMATEX*>(&wfx), nullptr);
             if (SUCCEEDED(hr)) {
                 note(diagnostics_, "已按对齐后的缓冲帧数重试成功（原始周期不是整数帧）");
@@ -823,8 +865,8 @@ bool WasapiOutput::open(const OutputConfig& config, std::string* error) {
     }
     if (FAILED(hr)) {
         // ② 退回设备默认周期再试一次
-        hr = impl_->client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, flags, 0, 0,
-                                       reinterpret_cast<const WAVEFORMATEX*>(&wfx), nullptr);
+        hr = impl_->client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                       0, 0, reinterpret_cast<const WAVEFORMATEX*>(&wfx), nullptr);
         if (SUCCEEDED(hr)) {
             note(diagnostics_, "设备拒绝自定义缓冲时长，已退回设备默认周期");
         }
@@ -834,6 +876,8 @@ bool WasapiOutput::open(const OutputConfig& config, std::string* error) {
         if (hr == static_cast<HRESULT>(0x8889000Au)) {
             msg += "（AUDCLNT_E_DEVICE_IN_USE：端点被别的程序占用。请先关闭其它播放器，"
                    "或用 --device 换一个端点）";
+        } else if (hr == static_cast<HRESULT>(0x88890008u)) {
+            msg += "（AUDCLNT_E_UNSUPPORTED_FORMAT：该端点不接受这个格式）";
         }
         return fail(msg);
     }
