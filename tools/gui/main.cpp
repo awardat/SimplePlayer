@@ -255,6 +255,14 @@ Regions g_regions;
 
 // 前向声明（on_space_key 等交互函数定义在前，界面刷新/列表函数在后）
 void update_info_panels();
+
+// ★ 运行日志（2026-11-04 用户要求）★
+//   目的：出问题（无声 / 卡住 / 崩溃前）时能回传**事实**，而不是靠回忆现象。
+//   写到 exe 旁边的 `sp-gui.log`（追加；超过 1 MB 时轮换为 .1）。
+//   记录：每次起播的参数、play_pcm 的每条 [步骤]、结束时的计数与失败原因、用户停止、看门狗触发。
+//   多线程（UI + worker）都会写 ⇒ 内部加锁。
+void log_line(const std::wstring& text);
+void log_line_utf8(const std::string& text);
 void timer_playing();   // 播放中：40 ms
 void timer_waiting();   // 等待/释放中：250 ms
 void refresh_list();
@@ -771,6 +779,43 @@ void set_text_if_changed(HWND h, const std::wstring& text) {
     }
     SetWindowTextW(h, text.c_str());
 }
+// ---- 运行日志的实现（见上面的声明）----
+namespace {
+std::mutex g_log_mu;
+std::FILE* g_log = nullptr;
+bool g_log_tried = false;
+
+void log_open_once() {
+    if (g_log_tried) { return; }
+    g_log_tried = true;
+    // 简单的体积保护：超过 1 MB 就把上一次的挪成 .1（覆盖旧的 .1）
+    std::FILE* probe = std::fopen("sp-gui.log", "rb");
+    if (probe != nullptr) {
+        std::fseek(probe, 0, SEEK_END);
+        const long sz = std::ftell(probe);
+        std::fclose(probe);
+        if (sz > 1024 * 1024) {
+            std::remove("sp-gui.log.1");
+            std::rename("sp-gui.log", "sp-gui.log.1");
+        }
+    }
+    g_log = std::fopen("sp-gui.log", "ab");
+}
+}  // namespace
+
+void log_line_utf8(const std::string& text) {
+    std::lock_guard<std::mutex> lk(g_log_mu);
+    log_open_once();
+    if (g_log == nullptr) { return; }
+    SYSTEMTIME st{};
+    ::GetLocalTime(&st);
+    std::fprintf(g_log, "[%02u:%02u:%02u.%03u] %s\n", st.wHour, st.wMinute, st.wSecond,
+                 st.wMilliseconds, text.c_str());
+    std::fflush(g_log);   // 崩溃前的最后一行必须已经在盘上
+}
+
+void log_line(const std::wstring& text) { log_line_utf8(hrp::core::wide_to_utf8(text.c_str())); }
+
 void update_info_panels() {
     if (g.sel >= 0 && g.sel < static_cast<int>(g.tracks.size())) {
         const Track& t = g.tracks[static_cast<std::size_t>(g.sel)];
@@ -979,6 +1024,26 @@ void worker_asio(Playback* p) {
     }
     hrp::io::asio::PcmPlaybackResult r =
         hrp::io::asio::play_pcm(fill, static_cast<long>(ch), opt);
+    // ★ 结果进日志（2026-11-04）★ 这些数字是"这条流到底有没有在跑"的唯一客观记录，
+    //   比回看现象可靠：回调/欠载/写入帧/注册通道/outputReady/预热/看门狗/错误。
+    {
+        std::wstring m = L"ASIO 结束：";
+        m += r.ok ? L"OK" : L"FAIL";
+        m += L"｜回调 " + std::to_wstring(r.callbacks) + L"｜欠载 " + std::to_wstring(r.underruns) +
+             L"｜写入 " + std::to_wstring(r.frames_written) + L" 帧｜请求/实跑 " +
+             std::to_wstring(static_cast<long>(r.requested_rate)) + L"/" +
+             std::to_wstring(static_cast<long>(r.actual_rate_streaming)) + L" Hz";
+        m += L"｜注册 " + std::to_wstring(r.input_channels_registered) + L" 进/" +
+             std::to_wstring(r.output_channels_registered) + L" 出";
+        m += L"｜outputReady 成功 " + std::to_wstring(r.output_ready_ok) + L" 失败 " +
+             std::to_wstring(r.output_ready_err);
+        m += L"｜预热 " + std::wstring(r.prewarm_used ? L"是" : L"否") + L"/等待 " +
+             std::to_wstring(r.settle_ms_used) + L" ms";
+        m += r.stalled ? L"｜看门狗 触发" : L"｜看门狗 未触发";
+        if (!r.error.empty()) { m += L"｜错误：" + utf8_to_wide(r.error); }
+        if (!r.note.empty()) { m += L"｜说明：" + utf8_to_wide(r.note); }
+        log_line(m);
+    }
     std::wstring msg = L"ASIO";
     if (!r.ok) {
         msg += L" 失败：" + utf8_to_wide(r.error);
@@ -1233,6 +1298,26 @@ bool start_track(int index, std::wstring* why) {
             pb->current_index = g.sel;
             g.transport.set_total_frames(pb->dsf->format().sample_count);
     pb->switch_ms.store(now_ms_steady());
+    // 起播参数进日志：出了问题先看这一行（设备/模式/位深/SRC/端口）
+    {
+        std::wstring m = L"起播：第 " + std::to_wstring(index + 1) + L" 首｜";
+        m += pb->use_asio ? L"ASIO" : L"WASAPI 独占";
+        // 设备名要防越界：切曲复用路径上不一定有有效的下拉选中项
+        {
+            const int sel = static_cast<int>(SendMessageW(g.combo, CB_GETCURSEL, 0, 0));
+            if (sel >= 0 && sel < static_cast<int>(g.devices.size())) {
+                m += L"｜设备 " + g.devices[static_cast<std::size_t>(sel)].label;
+            }
+        }
+        m += L"｜位深档 " + std::to_wstring(g.bits_mode);
+        m += L"｜SRC 档 " + std::to_wstring(g.src_tier);
+        if (pb->use_asio) {
+            m += L"｜端口起始通道 " + std::to_wstring(pb->first_output_channel);
+        }
+        m += L"｜源 " + std::to_wstring(pb->src_rate) + L" Hz/" +
+             std::to_wstring(pb->src_bits) + L" 位";
+        log_line(m);
+    }
             pb->worker = std::thread(worker_dsd_native, pb.get());
             g.pb = std::move(pb);
             return true;
@@ -1289,6 +1374,26 @@ bool start_track(int index, std::wstring* why) {
         pb->current_index = g.sel;
         g.transport.set_total_frames(pb->src->frame_count());
     pb->switch_ms.store(now_ms_steady());
+    // 起播参数进日志：出了问题先看这一行（设备/模式/位深/SRC/端口）
+    {
+        std::wstring m = L"起播：第 " + std::to_wstring(index + 1) + L" 首｜";
+        m += pb->use_asio ? L"ASIO" : L"WASAPI 独占";
+        // 设备名要防越界：切曲复用路径上不一定有有效的下拉选中项
+        {
+            const int sel = static_cast<int>(SendMessageW(g.combo, CB_GETCURSEL, 0, 0));
+            if (sel >= 0 && sel < static_cast<int>(g.devices.size())) {
+                m += L"｜设备 " + g.devices[static_cast<std::size_t>(sel)].label;
+            }
+        }
+        m += L"｜位深档 " + std::to_wstring(g.bits_mode);
+        m += L"｜SRC 档 " + std::to_wstring(g.src_tier);
+        if (pb->use_asio) {
+            m += L"｜端口起始通道 " + std::to_wstring(pb->first_output_channel);
+        }
+        m += L"｜源 " + std::to_wstring(pb->src_rate) + L" Hz/" +
+             std::to_wstring(pb->src_bits) + L" 位";
+        log_line(m);
+    }
         pb->worker = std::thread(worker_asio, pb.get());
         g.pb = std::move(pb);
         return true;
@@ -1347,6 +1452,26 @@ bool start_track(int index, std::wstring* why) {
     pb->current_index = g.sel;
     pb->sink->set_cancel(&pb->stop);          // 取消标志指向**这个对象**的成员
     pb->switch_ms.store(now_ms_steady());
+    // 起播参数进日志：出了问题先看这一行（设备/模式/位深/SRC/端口）
+    {
+        std::wstring m = L"起播：第 " + std::to_wstring(index + 1) + L" 首｜";
+        m += pb->use_asio ? L"ASIO" : L"WASAPI 独占";
+        // 设备名要防越界：切曲复用路径上不一定有有效的下拉选中项
+        {
+            const int sel = static_cast<int>(SendMessageW(g.combo, CB_GETCURSEL, 0, 0));
+            if (sel >= 0 && sel < static_cast<int>(g.devices.size())) {
+                m += L"｜设备 " + g.devices[static_cast<std::size_t>(sel)].label;
+            }
+        }
+        m += L"｜位深档 " + std::to_wstring(g.bits_mode);
+        m += L"｜SRC 档 " + std::to_wstring(g.src_tier);
+        if (pb->use_asio) {
+            m += L"｜端口起始通道 " + std::to_wstring(pb->first_output_channel);
+        }
+        m += L"｜源 " + std::to_wstring(pb->src_rate) + L" Hz/" +
+             std::to_wstring(pb->src_bits) + L" 位";
+        log_line(m);
+    }
     pb->worker = std::thread(worker_loop, pb.get());
     g.transport = pb->eng->transport();
     g.pb = std::move(pb);
@@ -1975,6 +2100,8 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_CREATE: {
             g.hwnd = hwnd;
+            // 启动即写一行：让用户能确认"日志在工作"（否则出问题时先说"没有日志文件"）
+            log_line(L"==== sp-gui 启动 ====");
             g.font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
             g.font_big = CreateFontW(-16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
@@ -2265,7 +2392,11 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!g.releasing && g.pb && g.pb->written.load() == 0 && !g.pb->pause.load()) {
                 const unsigned long long t0 = g.pb->switch_ms.load();
                 const unsigned long long now2 = now_ms_steady();
-                if (t0 != 0 && now2 > t0 + 6000 && !g.pb->native_dsd) {
+                // ★ 6000 → 10000（2026-11-04）★
+                //   切采样率时要先"预热 + 等硬件锁 PLL"约 3 秒，再加 init/createBuffers，
+                //   6 秒窗口太贴边 —— 用户实测过"播放没有数据（已重开设备仍为 0 帧）⇒ 停止"。
+                //   正常起播仍在 1 秒内，放宽不会掩盖真问题（真卡住 10 秒也一样报）。
+                if (t0 != 0 && now2 > t0 + 10000 && !g.pb->native_dsd) {
                     const int cur = g.pb->current_index;
                     const bool retried = (g.zero_retry_index == cur && g.zero_retry_count >= 1);
                     if (!retried && cur >= 0) {
@@ -2281,6 +2412,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                 std::fflush(f);
                             }
                         }
+                        log_line(L"看门狗：起播 6 秒仍 0 帧 ⇒ 改为重开设备重试（第 1 次）");
                         set_status(L"切曲后没有数据（0 帧）⇒ 改为重开设备重试");
                         g.zero_retry_index = cur;
                         g.zero_retry_count = 1;
@@ -2292,7 +2424,8 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (retried) {
                         // 已经重开过一次还是 0 帧 ⇒ 别再自动折腾，明确报错
                         KillTimer(hwnd, 1);
-                        set_status(L"播放没有数据（已重开设备仍为 0 帧）⇒ 停止");
+                        log_line(L"看门狗：重开设备后仍 0 帧 ⇒ 停止");
+                set_status(L"播放没有数据（已重开设备仍为 0 帧）⇒ 停止");
                         stop_playback();
                         timer_waiting();
                         return 0;

@@ -100,3 +100,11 @@ res/**/*.svg
 res/**/*.png
 res/**/*.jpg
 res/**/*.ico
+
+# 运行期产物（2026-11-04）：GUI 的运行日志与状态文件
+sp-gui.log
+sp-gui.log.1
+sp-gui.cfg
+sp-gui-state.txt
+sp-gui-zeroframes.txt
+sp-gui-watchdog.txt

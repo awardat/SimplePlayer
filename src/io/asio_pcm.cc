@@ -677,6 +677,11 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     //   预热把"切换 + 锁时钟"放到 start 之前完成，起播就不再失败。
     //   `SP_ASIO_PREWARM=0` 可关掉（回到旧行为，用于 A/B 或该驱动不接受两次 init 时）。
     const char* pw_env = std::getenv("SP_ASIO_PREWARM");
+    // 预热里已经等过硬件锁时钟 ⇒ 主会话**不要重复等**。
+    // 实测（2026-11-04 用户）：GUI 切率时偶发"播放没有数据（已重开设备仍为 0 帧）⇒ 停止"——
+    // 因为主会话里还有一处 sleep(settle_ms)（外加一段已证明无效的轮询等待），
+    // 与预热的 3 秒叠加后总耗时约 9 秒，直接撞上 GUI 的 6 秒零帧看门狗。
+    bool settle_done = false;
     const bool prewarm_on = (pw_env == nullptr) || (std::string(pw_env) != "0");
     if (prewarm_on && options.rate > 0.0) {
         AsioHandle warm;
@@ -698,6 +703,7 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
                          " ms（内部时钟要重新锁 PLL）");
                     std::this_thread::sleep_for(std::chrono::milliseconds(options.settle_ms));
                     r.settle_ms_used = static_cast<long>(options.settle_ms);
+                    settle_done = true;   // 主会话不再重复等
                 }
             }
         }
@@ -811,7 +817,8 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
         //   报告 §3.1 说"下一次 init 才生效"，但那样每次播放要 init 两次；
         //   报告附录 A.3 又明确"不要连续快速创建/销毁音频流"。
         //   折中：同一实例上等硬件锁完再继续（后续 getBufferSize/getChannelInfo 读到的就是新档）。
-        if (set_err == ASE_OK && options.settle_ms > 0) {
+        // 预热已经等过就不再等（否则总耗时约 9 秒，撞 GUI 的 6 秒零帧看门狗）
+        if (set_err == ASE_OK && options.settle_ms > 0 && !settle_done) {
             step("切率后等待硬件锁时钟 " + std::to_string(options.settle_ms) + " ms");
             std::this_thread::sleep_for(std::chrono::milliseconds(options.settle_ms));
             r.settle_ms_used = static_cast<long>(options.settle_ms);
@@ -824,39 +831,6 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     }
     if (asio->getSampleRate(&current) == ASE_OK) {
         r.actual_rate = current;
-    }
-    // ★ 切率之后必须等设备"锁上"（2026-10-29 用户实测）★
-    //   现象：MOTU 面板在切率后有约 **3 秒**的采样率闪烁过渡；过渡期间驱动接受缓冲、
-    //   `start` 也返回 ASE_OK、回调照常来、帧数照常涨，但**硬件没有真正输出**
-    //   （听感完全无声，而所有指标都是绿的）。
-    //   这里轮询 getSampleRate 直到读数稳定（连续 3 次相同）再继续，上限 `settle_ms`。
-    if (r.set_sample_rate_called && options.settle_ms > 0) {
-        const auto t_settle0 = std::chrono::steady_clock::now();
-        double last_read = -1.0;
-        int stable = 0;
-        long long elapsed = 0;
-        for (;;) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
-            double now_rate = 0.0;
-            (void)asio->getSampleRate(&now_rate);
-            if (std::fabs(now_rate - last_read) < 0.5) {
-                ++stable;
-            } else {
-                stable = 1;   // 读数变了 ⇒ 重新计数
-                last_read = now_rate;
-            }
-            elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::steady_clock::now() - t_settle0)
-                          .count();
-            if ((stable >= 3 && elapsed >= 500) ||
-                elapsed >= static_cast<long long>(options.settle_ms)) {
-                break;
-            }
-        }
-        r.settle_ms_used = static_cast<long>(elapsed);
-        r.settle_rate = last_read;
-        step("切率后等待设备稳定 " + std::to_string(r.settle_ms_used) + " ms（回读 " +
-             std::to_string(static_cast<int>(last_read)) + " Hz）");
     }
     if (r.actual_rate != want_rate) {
         r.note = (r.note.empty() ? "" : r.note + "；") + "设置后立刻回读是 " +
