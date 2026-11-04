@@ -93,6 +93,9 @@ struct Track {
     std::wstring title;
     std::wstring artist;
     bool is_dsd = false;        // .dsf ⇒ 音量要变灰
+    // 源格式（未播放时信息面板也要显示它；0 = 未知）
+    unsigned sample_rate = 0;
+    unsigned bits = 0;
 };
 
 struct DeviceEntry {
@@ -667,6 +670,8 @@ void add_track(const std::wstring& path) {
         t.album = utf8_to_wide(tags.album);
     }
     t.track_no = tags.track_no.empty() ? leading_number(name) : utf8_to_wide(tags.track_no);
+    t.sample_rate = tags.sample_rate;
+    t.bits = tags.bits;
     if (tags.seconds > 0.0) {
         const int total = static_cast<int>(tags.seconds + 0.5);
         wchar_t buf[32] = {};

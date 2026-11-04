@@ -56,14 +56,15 @@ std::string write_file(const std::vector<std::uint8_t>& data, const std::string&
 
 // 最小 FLAC：fLaC + STREAMINFO(时长) + VORBIS_COMMENT + 结束
 std::vector<std::uint8_t> build_flac(unsigned rate, std::uint64_t total,
-                                    const std::vector<std::string>& comments) {
+                                     const std::vector<std::string>& comments,
+                                     unsigned bps = 16) {
     std::vector<std::uint8_t> v;
     v.insert(v.end(), {'f', 'L', 'a', 'C'});
     // STREAMINFO（34 字节；type 0，非最后一块）
     v.insert(v.end(), {0x00, 0x00, 0x00, 0x22});
     std::vector<std::uint8_t> si(34, 0);
     // 采样率 20 位 + 声道 3 + 位深 5 + 总样本 36：从第 10 字节开始
-    const std::uint32_t x = (rate << 12) | (1u << 9) | (15u << 4) | static_cast<std::uint32_t>((total >> 32) & 0x0F);
+    const std::uint32_t x = (rate << 12) | (1u << 9) | ((static_cast<std::uint32_t>(bps) - 1u) << 4) | static_cast<std::uint32_t>((total >> 32) & 0x0F);
     si[10] = static_cast<std::uint8_t>((x >> 24) & 0xFF);
     si[11] = static_cast<std::uint8_t>((x >> 16) & 0xFF);
     si[12] = static_cast<std::uint8_t>((x >> 8) & 0xFF);
@@ -198,4 +199,22 @@ HRP_TEST(tags_missing_or_foreign_file_is_empty) {
     hrp::player::Tags u;
     HRP_CHECK_EQ(hrp::player::read_tags(jp, &u), false);
     HRP_CHECK(u.artist.empty());
+}
+
+// ★ 未播放时也要能显示源格式（2026-11-04 用户实测）★
+//   界面在"未播放"状态下原来只能显示硬编码的 16 / 44.1k；
+//   现在 `Tags` 从文件头读出采样率与位深（FLAC 的 STREAMINFO / DSF 的头），这里钉住它。
+HRP_TEST(tags_reports_sample_rate_and_bits) {
+    // 用 build_flac 就地生成（不依赖外部夹具）：16 位与 24 位各一份
+    const std::string p16 = write_file(build_flac(44100, 44100u * 2u, {}, 16), "tags_bits16.flac");
+    hrp::player::Tags t16;
+    HRP_CHECK_EQ(hrp::player::read_tags(p16, &t16), true);
+    HRP_CHECK_EQ(t16.bits, 16u);
+    HRP_CHECK_EQ(t16.sample_rate, 44100u);
+
+    const std::string p24 = write_file(build_flac(96000, 96000u * 2u, {}, 24), "tags_bits24.flac");
+    hrp::player::Tags t24;
+    HRP_CHECK_EQ(hrp::player::read_tags(p24, &t24), true);
+    HRP_CHECK_EQ(t24.bits, 24u);
+    HRP_CHECK_EQ(t24.sample_rate, 96000u);
 }

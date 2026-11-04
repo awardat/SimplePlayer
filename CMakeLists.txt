@@ -202,7 +202,7 @@ set(SP_VERSION_MINOR 8)
 target_compile_definitions(simpleplayer PRIVATE
     "SP_VERSION_STR=\"v${SP_VERSION_MAJOR}.${SP_VERSION_MINOR}\"")
 
-set(SP_TEST_CASE_COUNT 220)
+set(SP_TEST_CASE_COUNT 221)
 add_test(NAME sp-tests COMMAND sp-tests)
 set_tests_properties(sp-tests PROPERTIES
     PASS_REGULAR_EXPRESSION "用例 ${SP_TEST_CASE_COUNT} 个，失败 0 个")

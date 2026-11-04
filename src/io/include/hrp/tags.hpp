@@ -28,6 +28,11 @@ struct Tags {
     std::string album;
     std::string track_no;
     double seconds = 0.0;      // 0 = 未知
+  // ★ 源格式（2026-11-04）★ 界面在"未播放"时也要能显示源文件的采样率/位深，
+  //   否则只能显示一个硬编码的默认值（用户实测：选中 24/96 的曲子却显示 16/44.1k）。
+  //   这里从文件头顺手读出来（FLAC 的 STREAMINFO / DSF 的头），读不到就留 0。
+  unsigned sample_rate = 0;  // 0 = 未知
+  unsigned bits = 0;         // 0 = 未知（DSF 为 1）
 };
 
 namespace tags_detail {
@@ -138,6 +143,10 @@ inline bool read_dsf_tags(const std::string& path, Tags* out) {
         std::fclose(f);
         return false;
     }
+    // DSF 头（28 字节）：16..19 = 采样率（LE uint32），20 = 每样本位数（1 表示 1-bit DSD）
+    out->sample_rate = static_cast<unsigned>(hdr[16]) | (static_cast<unsigned>(hdr[17]) << 8) |
+                       (static_cast<unsigned>(hdr[18]) << 16) | (static_cast<unsigned>(hdr[19]) << 24);
+    out->bits = hdr[20];
     const std::uint64_t meta_ptr = (static_cast<std::uint64_t>(hdr[20]) << 0) |
                                    (static_cast<std::uint64_t>(hdr[21]) << 8) |
                                    (static_cast<std::uint64_t>(hdr[22]) << 16) |
@@ -210,8 +219,12 @@ inline bool read_flac_tags(const std::string& path, Tags* out) {
             const auto* p = reinterpret_cast<const unsigned char*>(body.data());
             const std::uint32_t x = tags_detail::be32(p + 10);
             const unsigned rate = x >> 12;
+            // STREAMINFO 的这 24 位是 rate(20) | channels-1(3) | bps-1(5)
+            const unsigned bps = ((x >> 4) & 0x1Fu) + 1u;
             const std::uint64_t total = ((static_cast<std::uint64_t>(x & 0x0F)) << 32) |
                                         tags_detail::be32(p + 14);
+            out->sample_rate = rate;
+            out->bits = bps;
             if (rate != 0 && total != 0) {
                 out->seconds = static_cast<double>(total) / static_cast<double>(rate);
             }
