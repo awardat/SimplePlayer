@@ -1595,7 +1595,7 @@ void state_load() {
                       : (s.bits_mode == 16) ? 2
                       : (s.bits_mode == 24) ? 3
   : (s.bits_mode == 32) ? 4
-  : (s.bits_mode == 10024) ? 6
+  : (s.bits_mode == 10024) ? 5
                                             : 0;
         if (g.bits != nullptr) { SendMessageW(g.bits, CB_SETCURSEL, static_cast<WPARAM>(k), 0); }
     }
@@ -2702,13 +2702,13 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (id == ID_COMBO_BITS && HIWORD(wp) == CBN_SELCHANGE) {
                 const int k = static_cast<int>(SendMessageW(g.bits, CB_GETCURSEL, 0, 0));
                 // 索引 0..4 → 旁通 / auto / 16 / 24 / 32
-                // 索引 0..6 → 旁通 / auto / 16 / 24 / 32 / 16-in-32 / 24-in-32
+                // 索引 0..5 → 旁通 / auto / 16 / 24 / 32 / 24-in-32
                 // 10024 是"32 容器 + 24 有效"的编码（见 WasapiSink 的注释）
                 g.bits_mode = (k == 1)   ? 1
                               : (k == 2) ? 16
                               : (k == 3) ? 24
                               : (k == 4) ? 32
-                              : (k == 6) ? 10024
+                              : (k == 5) ? 10024
                                         : 0;
                 if (g.bits_mode == 0) {
                     set_status(L"位深：旁通");
