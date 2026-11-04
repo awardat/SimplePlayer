@@ -221,6 +221,7 @@ struct PcmPlaybackResult {
     // 时钟源（自报）：有些驱动要宿主先查一次时钟源才进流式；我们只查不设
     long clock_sources = 0;
     long clock_query_result = 0;
+    long sample_rate_retries = 0;  // setSampleRate 退避重试了几次（0 = 一次成功）
     long settle_ms_used = 0;   // 切率后实际等了多久（0 = 没切率/没等）
     double settle_rate = 0.0;  // 等待结束时回读的采样率
     bool prewarm_used = false; // 是否做了"预热会话"（切率滞后补偿）

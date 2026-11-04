@@ -1415,9 +1415,29 @@ bool start_track(int index, std::wstring* why) {
         if (src->is_dsd()) { pb->sink->set_dop(true); }   // DoP 载体必须 ≥24 位（审核 C7）
     pb->eng = std::make_unique<hrp::player::Engine>(*src, *pb->sink);
     if (src_target != 0) { pb->eng->set_src_target(src_target); }
+    // ★ debug 级：先记"请求了什么"（2026-11-04 用户要求）★
+    //   协商失败时日志里只有一句"设备准备失败"，看不出是位深还是采样率的问题；
+    //   这一行给出请求本身（位深档/SRC 目标/源格式），与后面的失败原因对照即可定位。
+    log_line(L"WASAPI 协商请求：位深档 " + std::to_wstring(g.bits_mode) + L"｜源 " +
+             std::to_wstring(src->rate()) + L" Hz/" + std::to_wstring(src->bits()) +
+             L" 位｜SRC 目标 " + std::to_wstring(src_target) + L" Hz");
     if (!pb->eng->prepare(0, &err)) {
+        {
+            std::wstring m = L"WASAPI 协商失败：" + utf8_to_wide(err);
+            const std::string& nt = pb->sink->note();
+            if (!nt.empty()) { m += L"｜库说明：" + utf8_to_wide(nt); }
+            log_line(m);
+        }
         *why = L"设备准备失败：" + utf8_to_wide(err);
         return false;
+    }
+    // 成功也记一条：实际协商到的容器/有效位/率 —— 这是"到底用了什么格式"的唯一记录
+    {
+        const hrp::io::OutputConfig& neg = pb->sink->output().negotiated();
+        log_line(L"WASAPI 协商成功：容器 " + std::to_wstring(neg.bits) + L" 位｜有效 " +
+                 std::to_wstring(neg.valid_bits == 0 ? neg.bits : neg.valid_bits) + L" 位｜" +
+                 std::to_wstring(neg.sample_rate) + L" Hz｜" +
+                 std::to_wstring(neg.channels) + L" ch");
     }
     pb->eng->set_gain(g.gain_db);
     if (!pb->eng->play(&err)) {

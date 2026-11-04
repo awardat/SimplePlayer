@@ -14,6 +14,7 @@
 #pragma once
 
 #include <memory>
+#include <functional>
 #include <string>
 
 #include <hrp/sink.hpp>
@@ -213,6 +214,12 @@ class WasapiSink : public Sink {
 
     // 协商自报：空 = 与请求一致；否则说明降级了什么
     [[nodiscard]] const std::string& note() const noexcept { return note_; }
+
+    // ★ debug 级步骤回调（2026-11-04 用户要求）★
+    //   把"每个候选格式怎么协商、为什么失败"逐条报出来 —— 出问题时能看清
+    //   是"位深不支持"还是"采样率不支持"，而不是只有一句"打不开"。
+    std::function<void(const std::string&)> on_step;
+    void step(const std::string& s) const { if (on_step) { on_step(s); } }
     [[nodiscard]] const hrp::io::WasapiOutput& output() const noexcept { return out_; }
     [[nodiscard]] hrp::io::WasapiOutput& output() noexcept { return out_; }
 

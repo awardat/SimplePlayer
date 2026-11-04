@@ -811,8 +811,34 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
                         " Hz，ASIOCanSampleRate=" + std::to_string(static_cast<long>(can_err)) + "）");
         }
         r.set_sample_rate_called = true;
-        const ASIOError set_err = asio->setSampleRate(want_rate);
+        // ★ `setSampleRate` 失败要**退避重试**，不能立刻放弃，更不能连打 ★
+        //   依据：`docs/方案-切率死机彻底修复.md` §1.1 与 `方案-切率死机-客户端代码片段.md` §4.3 ——
+        //   驱动重配要 2~3 秒，这期间反复调用会让它在重配路径里自我叠加，
+        //   最终把转换 DPC 的缓冲区释放掉（use-after-free）⇒ 0xD1 蓝屏（`MFWAWAVE64+0x47C7`）。
+        //   所以：**只对"临时性"错误**按 1s → 2s → 4s → 8s 退避重试；参数类错误立刻放弃。
+        //   （`ASE_InvalidParameter` / `ASE_InvalidMode` 等重试一万次也没用，只会更危险。）
+        ASIOError set_err = asio->setSampleRate(want_rate);
         r.set_sample_rate_result = static_cast<long>(set_err);
+        if (set_err != ASE_OK) {
+            const bool transient = (set_err == ASE_HWMalfunction || set_err == ASE_NotPresent ||
+                                    set_err == ASE_SPNotAdvancing);
+            if (transient) {
+                int delay_ms = 1000;
+                for (int attempt = 1; attempt <= 5 && set_err != ASE_OK; ++attempt) {
+                    step("setSampleRate 失败（ASIOError " + std::to_string(static_cast<long>(set_err)) +
+                         "，临时性）⇒ " + std::to_string(delay_ms) + " ms 后第 " +
+                         std::to_string(attempt) + " 次重试");
+                    std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+                    delay_ms = std::min(delay_ms * 2, 8000);
+                    set_err = asio->setSampleRate(want_rate);
+                    r.set_sample_rate_result = static_cast<long>(set_err);
+                    r.sample_rate_retries = attempt;
+                }
+            } else {
+                step("setSampleRate 失败（ASIOError " + std::to_string(static_cast<long>(set_err)) +
+                     "，非临时性）⇒ 不重试（重试只会把驱动拽回重配路径）");
+            }
+        }
         // ★ 切率之后等硬件锁时钟（2026-10-29 用户实测：约 3 秒；等的是硬件，不是回读值）★
         //   报告 §3.1 说"下一次 init 才生效"，但那样每次播放要 init 两次；
         //   报告附录 A.3 又明确"不要连续快速创建/销毁音频流"。
