@@ -222,6 +222,7 @@ struct PcmPlaybackResult {
     long clock_sources = 0;
     long clock_query_result = 0;
     long sample_rate_retries = 0;  // setSampleRate 退避重试了几次（0 = 一次成功）
+    long callback_drain_ms = 0;    // 收尾等"在途回调"归零花了多少毫秒
     long settle_ms_used = 0;   // 切率后实际等了多久（0 = 没切率/没等）
     double settle_rate = 0.0;  // 等待结束时回读的采样率
     bool prewarm_used = false; // 是否做了"预热会话"（切率滞后补偿）

@@ -249,7 +249,25 @@ CallbackState g_state{};
 //   所以新会话的等待有上界，不会永久挂住。
 std::mutex g_session_mu;
 
+// ★ "在途回调"计数（2026-11-04）★
+//   用户实测：GUI 播放中点停止**有时**进程退出；Windows 事件日志是
+//   `sp-gui.exe` / `ntdll.dll` / `0xc0000005` / 偏移 `0x1a12d` —— 这是**堆校验失败**被 ntdll 报出来，
+//   典型成因是"写到已经释放的堆块"。
+//   机制：`ASIOStop()` 返回**不等于**此刻没有回调在跑；驱动可能还有一个 callback 正在写缓冲。
+//   我们原来的收尾是 `stop() → 清状态 → disposeBuffers()`，若那一下正好撞上，
+//   回调就写进了刚被释放的缓冲 ⇒ 堆破坏（往往过一会儿才崩，所以"有时"）。
+//   ⇒ 收尾顺序改为：`stop()` → **等在途回调归零** → 清状态 → `disposeBuffers()`。
+std::atomic<int> g_callbacks_in_flight{0};
+
+struct CallbackGuard {
+    CallbackGuard() { g_callbacks_in_flight.fetch_add(1, std::memory_order_acq_rel); }
+    ~CallbackGuard() { g_callbacks_in_flight.fetch_sub(1, std::memory_order_acq_rel); }
+    CallbackGuard(const CallbackGuard&) = delete;
+    CallbackGuard& operator=(const CallbackGuard&) = delete;
+};
+
 void buffer_switch(long index, ASIOBool /*direct_process*/) {
+    const CallbackGuard in_flight;   // 让收尾能等到"回调真的退出"（见 g_callbacks_in_flight）
     CallbackState& st = g_state;
     if (st.ring == nullptr || st.infos == nullptr || st.scratch == nullptr) {
         return;
@@ -1287,8 +1305,24 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     r.output_ready_err = static_cast<long>(output_ready_err) +
                          static_cast<long>(g_state.output_ready_err.load());
 
-    // ---- 收尾：先停再释放 ----
+    // ---- 收尾：先停、再等回调退出、最后释放 ----
     asio->stop();
+    // ★ 等"在途回调"归零（2026-11-04）★
+    //   `ASIOStop()` 返回不代表此刻没有回调在写缓冲；不等就直接 disposeBuffers，
+    //   那个回调会写进刚被释放的内存 ⇒ 堆破坏（Windows 事件日志里是 ntdll + 0xc0000005，
+    //   偏移落在堆校验附近，而且往往晚一点才崩，所以表现为"有时"）。
+    {
+        int waited = 0;
+        while (g_callbacks_in_flight.load(std::memory_order_acquire) != 0 && waited < 500) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            ++waited;
+        }
+        r.callback_drain_ms = waited;
+        if (waited >= 500) {
+            r.note = (r.note.empty() ? "" : r.note + "；") +
+                     "收尾时仍有回调在跑（等 500 ms 未归零）";
+        }
+    }
     // 自证：驱动样本时钟 / 我们写入的帧数
     ASIOSamples pos{};
     ASIOTimeStamp ts{};
@@ -1382,6 +1416,7 @@ struct DsdNativeState {
 DsdNativeState* g_dsd = nullptr;
 
 void dsd_buffer_switch(long index, ASIOBool /*process_now*/) {
+    const CallbackGuard in_flight;   // 与 PCM 同样的"在途回调"保护
     DsdNativeState* st = g_dsd;
     if (st == nullptr || !st->running.load(std::memory_order_relaxed)) {
         return;
@@ -1474,7 +1509,14 @@ DsdNativeResult play_dsd_native(const DsdNativeOptions& options) {
             done = true;
             if (st != nullptr) { st->running.store(false); }
             if (started) { (void)asio->stop(); started = false; }
-            // ★ 先让回调失效，再释放缓冲（理由同 PCM 收尾）★
+            // ★ 先等在途回调退出，再让回调失效、再释放缓冲（理由同 PCM 收尾）★
+            {
+                int waited = 0;
+                while (g_callbacks_in_flight.load(std::memory_order_acquire) != 0 && waited < 500) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    ++waited;
+                }
+            }
             g_dsd = nullptr;
             if (buffers) { (void)asio->disposeBuffers(); buffers = false; }
             if (!switched && !rate_changed) { return; }
