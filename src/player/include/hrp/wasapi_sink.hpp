@@ -96,38 +96,48 @@ class WasapiSink : public Sink {
             cfg.bits = want_container;
             cfg.valid_bits = want_valid;
             // ★ "容器 ≠ 有效位"（24-in-32）必须**跳过 IsFormatSupported、直接开流** ★
+            // ★ "容器 ≠ 有效位"（24-in-32）：**完全跳过格式选择**，直接把 (32,24) 交给 Initialize ★
             //   依据 docs/方案-WASAPI独占24in32.md §1：`IsFormatSupported(独占, 24-in-32)` 返回
             //   0x88890008（说不支持），但 `Initialize` 实际**能成功**（18 组矩阵全过）。
-            //   用户口径（2026-11-04）：放弃让驱动自报 24/32 位能力，直接尝试开流。
+            //   ★ 这里必须连 `choose_output_format` 一起跳过 ★ —— 它内部就是 IsFormatSupported，
+            //     会把这个格式"协商"成设备自报的 16/16（2026-11-04 实测：报错说
+            //     "设备只接受 16 位容器 / 16 位有效，而选的是 32 位容器 / 24 位有效"）。
+            //   用户口径：放弃让驱动自报 24/32 位能力，直接尝试开流。
             if (want_valid != 0 && want_valid != want_container) {
                 cfg.skip_probe = true;
-                step("24-in-32：跳过 IsFormatSupported，直接尝试独占开流");
-            }
-            const hrp::io::ChosenOutput ch = hrp::io::choose_output_format(cfg);
-            if (!ch.ok) {
-                if (error != nullptr) {
-                    *error = "该端点在独占模式下不接受 " + std::to_string(want_container) +
-                             " 位容器 / " + std::to_string(want_norm) + " 位有效（" + ch.error +
-                             "）；请改选 auto 或用 --list 查支持的格式";
+                step("24-in-32：跳过 IsFormatSupported 与格式选择，直接尝试独占 Initialize（"
+                     + std::to_string(want_container) + "/" + std::to_string(want_valid) + "）");
+                note_ = "24-in-32：直接开流（不依赖 IsFormatSupported）";
+                if (!out_.open(cfg, error)) { return false; }
+                opened = true;
+            } else {
+                const hrp::io::ChosenOutput ch = hrp::io::choose_output_format(cfg);
+                if (!ch.ok) {
+                    if (error != nullptr) {
+                        *error = "该端点在独占模式下不接受 " + std::to_string(want_container) +
+                                 " 位容器 / " + std::to_string(want_norm) + " 位有效（" + ch.error +
+                                 "）；请改选 auto 或用 --list 查支持的格式";
+                    }
+                    return false;
                 }
-                return false;
-            }
-            // 显式档**不允许降级**：协商结果必须就是要求的 (容器, 有效位)
-            const unsigned got_bits = ch.config.bits;
-            const unsigned got_valid = (ch.config.valid_bits == 0) ? ch.config.bits : ch.config.valid_bits;
-            if (got_bits != want_container || got_valid != want_norm) {
-                if (error != nullptr) {
-                    *error = "设备只接受 " + std::to_string(got_bits) + " 位容器 / " +
-                             std::to_string(got_valid) + " 位有效，而选的是 " +
-                             std::to_string(want_container) + " 位容器 / " +
-                             std::to_string(want_norm) + " 位有效 ⇒ 明确失败（不静默降有效位）";
+                // 显式档**不允许降级**：协商结果必须就是要求的 (容器, 有效位)
+                const unsigned got_bits = ch.config.bits;
+                const unsigned got_valid =
+                    (ch.config.valid_bits == 0) ? ch.config.bits : ch.config.valid_bits;
+                if (got_bits != want_container || got_valid != want_norm) {
+                    if (error != nullptr) {
+                        *error = "设备只接受 " + std::to_string(got_bits) + " 位容器 / " +
+                                 std::to_string(got_valid) + " 位有效，而选的是 " +
+                                 std::to_string(want_container) + " 位容器 / " +
+                                 std::to_string(want_norm) + " 位有效 ⇒ 明确失败（不静默降有效位）";
+                    }
+                    return false;
                 }
-                return false;
+                cfg = ch.config;
+                note_ = ch.note;
+                if (!out_.open(cfg, error)) { return false; }
+                opened = true;
             }
-            cfg = ch.config;
-            if (want_valid != 0 && want_valid != want_container) { cfg.skip_probe = true; }
-            note_ = ch.note;
-            if (!out_.open(cfg, error)) { return false; }
             opened = true;
         }
         if (!opened) {
