@@ -1234,8 +1234,13 @@ bool switch_track_inplace(int index, std::wstring* why) {
         if (why != nullptr) { *why = L"无法播放：" + utf8_to_wide(err); }
         return false;
     }
-    g.pb->src = std::move(src);
+    // ★ 顺序很重要（2026-11-04 崩溃修复）★
+    //   `Engine` 持有的是 `Source&`。若先替换 `src`（释放旧源）再替换 `eng`，
+    //   中间那一瞬**旧引擎仍引用已释放的旧源** —— 它析构/收尾时一碰就是 use-after-free，
+    //   表现为堆破坏（Windows 事件日志：ntdll.dll + 0xc0000005），而且"有时"才崩。
+    //   ⇒ 先让旧引擎析构（此时旧源仍有效），再释放旧源。
     g.pb->eng = std::move(eng);
+    g.pb->src = std::move(src);
     g.pb->written.store(0);
     g.pb->idle.store(0);
     g.pb->pos.store(0);
