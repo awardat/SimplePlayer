@@ -1521,9 +1521,19 @@ void stop_playback() {
         //   表现是"停止一分钟后双击别的曲目 → 端点被别的程序占用"。
         const HRESULT hr = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         // 只碰 raw 与 flag（捕获的副本）：线程里**不读任何全局**
+        // ★ 分步记日志（2026-11-06）★ 用户报"ASIO 切曲会崩"，日志最后一行直接指出崩在哪一步。
+        log_line_utf8("停止/释放：等 worker 退出（mode=" +
+                      std::string(raw->use_asio ? "ASIO" : (raw->native_dsd ? "DSD" : "WASAPI")) + "）");
         if (raw->worker.joinable()) { raw->worker.join(); }
-        if (raw->eng) { raw->eng->stop(); }   // ← ≈4 s（驱动边界，见计划 §10.20）
+        log_line_utf8("停止/释放：worker 已退出");
+        if (raw->eng) {
+            log_line_utf8("停止/释放：调用 eng->stop()（约 4 秒，驱动边界）");
+            raw->eng->stop();
+            log_line_utf8("停止/释放：eng->stop() 返回");
+        }
+        log_line_utf8("停止/释放：即将 delete Playback");
         delete raw;
+        log_line_utf8("停止/释放：delete 完成");
         if (SUCCEEDED(hr)) { ::CoUninitialize(); }
         flag->store(true);
     }).detach();
@@ -2394,6 +2404,10 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         timer_playing();          // 就地切换成功 ⇒ 仍是播放中，周期必须是 40 ms
                         return 0;
                     }
+                    // ★ 就地复用为什么失败必须记下来（2026-11-06）★
+                    //   用户实测：WASAPI 自动切下一首要停 5 秒以上（= 走了"释放重开"），
+                    //   而手动点"下一曲"正常 —— 光看状态栏看不出原因，这里落盘。
+                    log_line(L"曲终自动切曲：就地复用失败 ⇒ " + w2 + L"；改走释放重开（约 4 秒 + 起播）");
                     g.pending_index = next;
                     stop_playback();
                     timer_waiting();
