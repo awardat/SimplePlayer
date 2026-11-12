@@ -34,6 +34,8 @@
 #include <iterator>
 #include <cwchar>
 #include <cwctype>
+#include <algorithm>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -684,6 +686,29 @@ void add_track(const std::wstring& path) {
     g.tracks.push_back(t);
 }
 
+// ★ 按曲目号**数值**排序（2026-11-12 用户实测）★
+//   现象：文件名是 `1 - x.flac`、`10 - x.flac`、`2 - x.flac`（**没有前导零**）时，
+//   列表按文件名枚举顺序添加 ⇒ 字典序 `1, 10, 2, 3…`，第 10 首跑到第 2 位。
+//   （有前导零 `01/02/10` 时字典序恰好等于数值序，所以这个 bug 只在没前导零的专辑上暴露。）
+//   规则：曲目号能解析成数字 ⇒ 按数字升序；解析不出来（"—"、非数字）⇒ 排最后，且互相保持原序。
+//   ★ 只在**没有在播放**时排序 ★ —— 排序会打乱索引，而 g.sel / current_index / pending_index 都是索引。
+void sort_tracks_by_number() {
+    if (g.pb || g.releasing) { return; }
+    auto key = [](const Track& t) -> long long {
+        if (t.track_no.empty()) { return std::numeric_limits<long long>::max(); }
+        const wchar_t* s = t.track_no.c_str();
+        wchar_t* end = nullptr;
+        const long long v = std::wcstoll(s, &end, 10);
+        if (end == s) { return std::numeric_limits<long long>::max(); }   // 非数字
+        return v;
+    };
+    std::stable_sort(g.tracks.begin(), g.tracks.end(),
+                     [&](const Track& a, const Track& b) { return key(a) < key(b); });
+    for (std::size_t i = 0; i < g.tracks.size(); ++i) {
+        g.tracks[i].playlist_no = std::to_wstring(i + 1);
+    }
+}
+
 void refresh_list() {
     ListView_DeleteAllItems(g.list);
     for (std::size_t i = 0; i < g.tracks.size(); ++i) {
@@ -882,20 +907,8 @@ void update_info_panels() {
             p += L"时间   " + mmss(g.pb ? cur : 0.0) + L" / " +
                  (tot > 0.0 ? mmss(tot) : std::wstring(L"--:--")) + L"\r\n";
         }
-        {
-            std::wstring st = L"未播放";
-            if (g.releasing) { st = L"设备释放中…"; }
-            else if (g.pb) { st = g.pb->pause.load() ? L"已暂停" : L"播放中"; }
-            // ★ ASIO 流健康度（2026-10-29）★ 只在 ASIO 播放时显示：
-            //   用户报"听起来像大量丢帧"而 CLI 自报 0 欠载 ⇒ 界面必须能直接看到这两个数，
-            //   否则"丢帧"只能靠听，没法判。
-            if (g.pb != nullptr && g.pb->use_asio && g.pb->asio_callbacks.load() > 0) {
-                p += L"ASIO   " + std::to_wstring(g.pb->asio_callbacks.load()) +
-                     L" 次回调｜欠载 " +
-                     std::to_wstring(g.pb->asio_underruns.load()) + L" 次\r\n";
-            }
-            p += L"状态   " + st + L"\r\n";
-        }
+        // ★ 2026-11-12 用户口径：去掉「ASIO N 次回调｜欠载 M 次」与「状态」两行 ★
+        //   计数仍在内部记录（sp-gui.log 的结束行里有），只是不再占界面。
         p += L"音量   " + (t.is_dsd ? std::wstring(L"—")
                                     : (num_w(g.gain_db, 1) + L" dB" + (g.gain_db == 0.0 ? L" 旁通" : L"")));
         set_text_if_changed(g.info_play, p);
@@ -1587,7 +1600,8 @@ void state_load() {
     const hrp::player::UiState s = hrp::player::state_parse(text);
     // 播放列表
     for (const std::string& p : s.tracks) { add_track(utf8_to_wide(p)); }
-    refresh_list();
+    sort_tracks_by_number();   // 按曲目号数值排（无前导零时字典序会错）
+                refresh_list();
     // 声卡（按 label 匹配；找不到就保持默认并说明）
     if (!s.device_label.empty()) {
         for (std::size_t i = 0; i < g.devices.size(); ++i) {
@@ -1620,11 +1634,26 @@ void state_load() {
         if (g.bits != nullptr) { SendMessageW(g.bits, CB_SETCURSEL, static_cast<WPARAM>(k), 0); }
     }
     // 最后曲目（选中；**不恢复暂停/播放**）
-    if (s.last_index >= 0 && s.last_index < static_cast<int>(g.tracks.size())) {
-        g.sel = s.last_index;
-        ListView_SetItemState(g.list, s.last_index, LVIS_SELECTED | LVIS_FOCUSED,
-                              LVIS_SELECTED | LVIS_FOCUSED);
-        g.transport.set_loaded(true);
+    // ★ 优先按**路径**找回（2026-11-12）★ 列表现在会按曲目号排序，
+    //   而 `last_index` 记的是上次的**位置**；两次顺序一变（新增文件、排序变化）位置就指错。
+    //   路径是稳定标识，找不到时再退回位置。
+    {
+        int hit = -1;
+        if (!s.last_path.empty()) {
+            const std::wstring want = utf8_to_wide(s.last_path);
+            for (std::size_t i = 0; i < g.tracks.size(); ++i) {
+                if (g.tracks[i].path == want) { hit = static_cast<int>(i); break; }
+            }
+        }
+        if (hit < 0 && s.last_index >= 0 && s.last_index < static_cast<int>(g.tracks.size())) {
+            hit = s.last_index;
+        }
+        if (hit >= 0) {
+            g.sel = hit;
+            ListView_SetItemState(g.list, hit, LVIS_SELECTED | LVIS_FOCUSED,
+                                  LVIS_SELECTED | LVIS_FOCUSED);
+            g.transport.set_loaded(true);
+        }
     }
     update_info_panels();
     InvalidateRect(g.vol, nullptr, TRUE);
@@ -2301,7 +2330,8 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             rescan_devices();
             // 启动时若默认设备就是 ASIO，先把端口探测起来（异步，不卡首帧）
             on_device_changed();
-            refresh_list();
+            sort_tracks_by_number();   // 按曲目号数值排（无前导零时字典序会错）
+                refresh_list();
             update_info_panels();
             layout(hwnd);
             size_columns();
@@ -2604,6 +2634,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 for (const std::string& p : hrp::player::scan_media_paths({root})) {
                     add_track(utf8_to_wide(p));
                 }
+                sort_tracks_by_number();   // 按曲目号数值排（无前导零时字典序会错）
                 refresh_list();
                 const std::size_t added = g.tracks.size() - before;
                 if (added == 0) {
@@ -2633,6 +2664,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g.sel = -1;
                 g.pending_index = -1;          // 排队中的切曲也作废（列表空了，它没有目标）
                 g.now_playing.clear();
+                sort_tracks_by_number();   // 按曲目号数值排（无前导零时字典序会错）
                 refresh_list();
                 update_info_panels();
                 refresh_transport_ui();
@@ -2853,7 +2885,8 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             for (const std::string& p : hrp::player::scan_media_paths(roots)) {
                 add_track(utf8_to_wide(p));
             }
-            refresh_list();
+            sort_tracks_by_number();   // 按曲目号数值排（无前导零时字典序会错）
+                refresh_list();
             const std::size_t added = g.tracks.size() - before;
             set_status(L"拖入 " + std::to_wstring(count) + L" 项 ⇒ 新增 " + std::to_wstring(added) +
                        L" 首");
@@ -2944,7 +2977,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
                 i = (j == std::wstring::npos) ? all.size() : j;
             }
         }
-        refresh_list();
+        sort_tracks_by_number();   // 按曲目号数值排（无前导零时字典序会错）
+                refresh_list();
         if (!g.tracks.empty()) {
             g.sel = 0;
             ListView_SetItemState(g.list, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
