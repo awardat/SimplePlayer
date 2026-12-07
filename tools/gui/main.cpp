@@ -2505,7 +2505,18 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // ★ 位置（秒）必须**先**算 ★（2026-10-23 用户实测：ASIO 下"时间"永远 0:00）
             //   以前这段写在 native DSD / ASIO 两个 early-return **之后** ⇒ 那两条路永远走不到这里，
             //   `pos_seconds` 一直是 0，界面就"没计时"。这里先算，各分支只管写状态栏。
-            {
+            // ★ 暂停时**冻结**计时（2026-12-07 用户实测）★
+            //   现象："暂停时内部计时器没有停；暂停超过曲目剩余时间还会自动切下一曲"。
+            //   根因（两条）：
+            //     ① WASAPI 的 pos 来自**设备播放位置**，而暂停期间我们仍在往设备提交静音
+            //        ⇒ 设备位置继续前进 ⇒ 界面时间跟着走；
+            //     ② `Engine::tick` 暂停分支里静音提交失败会 `return false`，
+            //        而 false 的语义是"曲终" ⇒ worker 置 done ⇒ 自动切下一曲。
+            //        （② 已在 engine.cc 修：暂停期提交失败只记饥饿，不再当曲终。）
+            //   这里修 ①：暂停时整块跳过，保留暂停那一刻的 pos_seconds。
+            if (g.pb->pause.load()) {
+                // 什么都不做 —— 位置冻结在按暂停的那一刻
+            } else {
                 double secs_now = 0.0;
                 if (g.pb->native_dsd) {
                     const std::uint64_t bytes = g.pb->written.load();

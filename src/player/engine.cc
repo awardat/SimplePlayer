@@ -145,7 +145,16 @@ bool Engine::tick(std::string* error) {
         // 暂停：交给 Sink 出空闲帧（语义 A：设备保持打开、不取源、位置冻结）
         const std::size_t idle_n = block_ - pending_frames_;
         stats_.idle_frames += static_cast<std::uint64_t>(idle_n);
-        if (!sink_.write_idle(idle_n, error)) { return false; }
+        if (!sink_.write_idle(idle_n, error)) {
+            // ★ 暂停期的提交失败**不等于曲终**（2026-12-07 用户实测）★
+            //   现象："暂停时间超过曲目剩余播放时间 ⇒ 自动切到下一曲开始播放"。
+            //   原因：这里原来 `return false`，而 `tick` 返回 false 的语义是"源已取尽/曲终"
+            //   ⇒ worker 置 done ⇒ 界面当成曲终去切下一首。
+            //   暂停时源**一个样本都没取**，不可能曲终；所以只记一次饥饿并继续。
+            ++stats_.starvations;
+            if (error != nullptr) { error->clear(); }   // 别把"静音提交失败"当终态错误传上去
+            return true;
+        }
         return true;
     }
     const std::size_t want = block_ - pending_frames_;
