@@ -1006,6 +1006,10 @@ void worker_asio(Playback* p) {
     opt.rate = static_cast<double>(p->rate.load());
     opt.channels = 2;
     opt.first_output_channel = p->first_output_channel;
+    // ★ 把暂停标志交给 play_pcm（2026-12-09）★
+    //   否则暂停时只能靠 fill 返回静音，而那批静音会被算成"从源取到的帧数"，
+    //   攒满 max_frames 就误判播完（用户实测：暂停超过剩余时长自动跳下一曲，日志 `ASIO 结束：OK`）。
+    opt.pause = &p->pause;
     // "24 in 32"：ASIO 的容器由驱动定（MOTU 恒为 32），只能用"有效位"表达
     if (p->bits_mode == 10024) { opt.valid_bits_override = 24; }
     // sysRef：GUI 宿主传主窗口句柄（参考探针传的是控制台窗口）
@@ -1096,6 +1100,10 @@ void worker_dsd_native(Playback* p) {
     opt.rate = 176400.0;
     opt.channels = static_cast<long>(ch);
     opt.first_output_channel = p->first_output_channel;
+    // ★ 把暂停标志交给 play_pcm（2026-12-09）★
+    //   否则暂停时只能靠 fill 返回静音，而那批静音会被算成"从源取到的帧数"，
+    //   攒满 max_frames 就误判播完（用户实测：暂停超过剩余时长自动跳下一曲，日志 `ASIO 结束：OK`）。
+    opt.pause = &p->pause;
     // sysRef：GUI 宿主传主窗口句柄（参考探针传的是控制台窗口）
     opt.host_window = g.hwnd;
     opt.max_frames = p->dsf->format().sample_count / 8;   // 每通道字节数上限（1 字节 = 8 位）

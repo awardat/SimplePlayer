@@ -35,6 +35,7 @@
 #include <hrp/asio_info.hpp>
 
 #include <cstddef>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -139,6 +140,11 @@ struct PcmPlaybackOptions {
     unsigned stall_ms = 5000;
     // 外部中断请求（例如用户按了 Ctrl+C）：返回 true 时**优雅收尾**并自报。
     std::function<bool()> should_stop;
+    // ★ 暂停标志（2026-12-09）★ 非空且为真 ⇒ 主循环**不生产数据**、不累加 `from_source`。
+    //   为什么必须由 play_pcm 自己知道：暂停若靠 fill 返回静音来实现，主循环会把这些静音
+    //   当成"从源取到的帧数"，攒满 `max_frames` 就误判"播完"（用户实测：暂停超过剩余时长
+    //   就自动跳下一曲，日志里出现 `ASIO 结束：OK`）。
+    const std::atomic<bool>* pause = nullptr;
 };
 
 // ---- native DSD 播放（M4-U3）----
@@ -165,6 +171,11 @@ struct DsdNativeOptions {
     // ★ 中断钩子（2026-10-20 补）★ native 路径原来**没有**它 ⇒ Ctrl+C 被吞掉，只能等整首放完。
     //   返回 true ⇒ 生产者优雅收尾（排空设备缓冲后停止），结果里 interrupted = true（用户中断不算失败）。
     std::function<bool()> should_stop;
+    // ★ 暂停标志（2026-12-09）★ 非空且为真 ⇒ 主循环**不生产数据**、不累加 `from_source`。
+    //   为什么必须由 play_pcm 自己知道：暂停若靠 fill 返回静音来实现，主循环会把这些静音
+    //   当成"从源取到的帧数"，攒满 `max_frames` 就误判"播完"（用户实测：暂停超过剩余时长
+    //   就自动跳下一曲，日志里出现 `ASIO 结束：OK`）。
+    const std::atomic<bool>* pause = nullptr;
 };
 struct DsdNativeResult {
     bool ok = false;

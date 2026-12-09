@@ -228,6 +228,7 @@ struct CallbackState {
     // 源是否已结束：结束后环形回空时的静音是**收尾排空**，不能算欠载
     // （实测：不区分的话每次正常结束都会多记 1-2 次假欠载）
     std::atomic<bool>* source_done = nullptr;
+    const std::atomic<bool>* paused = nullptr;   // 非空且为真 ⇒ 正在暂停（补静音不计欠载）
     // ★ outputReady()：提交接口（2026-10-30）★
     //   驱动项目的可用最小实现（docs/播放器改造要求-24bit与切率.md §7 坑 3 与 §7.2 第 4 条）
     //   明确要求"在 bufferSwitch 里同步填完之后再 outputReady()"。
@@ -285,7 +286,11 @@ void buffer_switch(long index, ASIOBool /*direct_process*/) {
         for (long c = 0; c < ch; ++c) {
             std::memset(chans[c] + got, 0, (want - got) * sizeof(double));
         }
-        if (st.source_done == nullptr || !st.source_done->load(std::memory_order_relaxed)) {
+        // ★ 暂停期补的静音不算欠载（2026-12-09）★ 否则暂停一次就多记一串假欠载。
+        const bool paused_now =
+            (st.paused != nullptr) && st.paused->load(std::memory_order_relaxed);
+        if (!paused_now &&
+            (st.source_done == nullptr || !st.source_done->load(std::memory_order_relaxed))) {
             st.underruns->fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -974,6 +979,7 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     g_state.frames_written = &frames_written;
     g_state.underruns = &underruns;
     g_state.source_done = &source_done_flag;
+    g_state.paused = options.pause;
 
     // ---- createBuffers ----
     // ★ 必须把**输入通道也注册上**（2026-10-29 实测）★
@@ -1210,6 +1216,17 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
                 }
             }
         }
+        // ★ 暂停：**不生产、不累加**（2026-12-09 用户实测）★
+        //   原来的写法是"暂停时 fill 吐静音并返回 frames"，而主循环把这批静音
+        //   当成"从源取到的帧数"累进 `from_source`（见下面 `from_source += got`）：
+        //   暂停期间按设备速率把余量攒满 `max_frames` ⇒ 判定"播完" ⇒ 日志 `ASIO 结束：OK`
+        //   ⇒ 上层当成曲终去切下一首。**这就是"暂停超过剩余播放时间就跳下一曲"的真正原因。**
+        //   正确做法：暂停时不向 ring 供数据；ring 里的余量放完后回调自己补静音
+        //   （回调里 `got < want` 的 memset 分支），既不用我们供数、也不推进 `from_source`。
+        if (options.pause != nullptr && options.pause->load(std::memory_order_relaxed)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            continue;
+        }
         const std::size_t space = ring.space();
         std::size_t want = std::min<std::size_t>(space, kProduceFrames);
         if (limit != 0) {
@@ -1345,6 +1362,7 @@ PcmPlaybackResult play_pcm(const PcmFillFn& fill, long source_channels,
     g_state.frames_written = nullptr;
     g_state.underruns = nullptr;
     g_state.source_done = nullptr;
+    g_state.paused = nullptr;
     asio->disposeBuffers();
     dump.close();
 
