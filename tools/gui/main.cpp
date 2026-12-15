@@ -36,6 +36,7 @@
 #include <cwctype>
 #include <algorithm>
 #include <limits>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -694,7 +695,7 @@ void add_track(const std::wstring& path) {
 //   ★ 只在**没有在播放**时排序 ★ —— 排序会打乱索引，而 g.sel / current_index / pending_index 都是索引。
 void sort_tracks_by_number() {
     if (g.pb || g.releasing) { return; }
-    auto key = [](const Track& t) -> long long {
+    auto num_key = [](const Track& t) -> long long {
         if (t.track_no.empty()) { return std::numeric_limits<long long>::max(); }
         const wchar_t* s = t.track_no.c_str();
         wchar_t* end = nullptr;
@@ -702,8 +703,29 @@ void sort_tracks_by_number() {
         if (end == s) { return std::numeric_limits<long long>::max(); }   // 非数字
         return v;
     };
-    std::stable_sort(g.tracks.begin(), g.tracks.end(),
-                     [&](const Track& a, const Track& b) { return key(a) < key(b); });
+    auto dir_of = [](const std::wstring& path) -> std::wstring {
+        const std::size_t slash = path.find_last_of(L"\\/");
+        return (slash == std::wstring::npos) ? std::wstring() : path.substr(0, slash);
+    };
+    // ★ 先按**目录**分组、目录内再按曲目号数值（2026-12-15 用户实测）★
+    //   截图里出现 `1, 1, 2, 2, 3, 3…` —— 两张碟（cd1/cd2）的曲目号各自从 1 开始，
+    //   上一版"全局按曲目号排序"把它们交错在一起了。
+    //   口径：**目录保持加载顺序**（cd1 在前、cd2 在后…），目录内按曲目号数值升序。
+    //   目录顺序 = 当前 `g.tracks` 里**首次出现**的先后（那正是加载顺序）。
+    std::unordered_map<std::wstring, std::size_t> dir_order;
+    {
+        std::size_t next = 0;
+        for (const Track& t : g.tracks) {
+            const std::wstring d = dir_of(t.path);
+            if (dir_order.find(d) == dir_order.end()) { dir_order[d] = next++; }
+        }
+    }
+    std::stable_sort(g.tracks.begin(), g.tracks.end(), [&](const Track& a, const Track& b) {
+        const std::size_t da = dir_order[dir_of(a.path)];
+        const std::size_t db = dir_order[dir_of(b.path)];
+        if (da != db) { return da < db; }
+        return num_key(a) < num_key(b);
+    });
     for (std::size_t i = 0; i < g.tracks.size(); ++i) {
         g.tracks[i].playlist_no = std::to_wstring(i + 1);
     }
