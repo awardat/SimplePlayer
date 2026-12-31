@@ -201,9 +201,13 @@ set(SP_VERSION_MAJOR 0)
 set(SP_VERSION_MINOR 8)
 target_compile_definitions(simpleplayer PRIVATE
     "SP_VERSION_STR=\"v${SP_VERSION_MAJOR}.${SP_VERSION_MINOR}\"")
-# ★ GUI 的标题栏也用同一个版本号（2026-12-31）★
+# ★ GUI 的标题栏用**发布文件夹名**（2026-12-31 用户口径）★
+#   package.ps1 打包前传 `-DSP_RELEASE_TAG=<文件夹名 / -Tag>`；
+#   没传（开发时的普通构建）⇒ 空 ⇒ GUI 回退到 SP_VERSION_STR。
+set(SP_RELEASE_TAG "" CACHE STRING "release folder name shown in the GUI title bar (set by package.ps1)")
 target_compile_definitions(sp-gui PRIVATE
-    "SP_VERSION_STR=\"v${SP_VERSION_MAJOR}.${SP_VERSION_MINOR}\"")
+    "SP_VERSION_STR=\"v${SP_VERSION_MAJOR}.${SP_VERSION_MINOR}\""
+    "SP_RELEASE_TAG=\"${SP_RELEASE_TAG}\"")
 
 set(SP_TEST_CASE_COUNT 222)
 add_test(NAME sp-tests COMMAND sp-tests)

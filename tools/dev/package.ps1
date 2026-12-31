@@ -238,6 +238,15 @@ if (Test-Path -LiteralPath $rel) {
 
 # ---- 1. build ----
 if (-not $SkipBuild) {
+    # ★ GUI 标题栏 = 本次发布的文件夹名（$Tag）（2026-12-31 用户口径）★
+    #   把发布文件夹名作为 CMake 缓存变量传进构建，打包出的 sp-gui.exe 标题栏
+    #   就显示 "SimplePlayer <Tag>"，与解压出来的文件夹名一致。
+    Say ("[1/6] configure (SP_RELEASE_TAG=" + $Tag + ")")
+    $cfg = & cmake -S . -B build ("-DSP_RELEASE_TAG:STRING=" + $Tag) 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        $cfg | Select-Object -First 10 | ForEach-Object { '      ' + $_ }
+        Die "cmake configure failed (SP_RELEASE_TAG)"
+    }
     Say "[1/6] build (cmake --build build)"
     $out = & cmake --build build 2>&1
     $warn = ($out | Select-String 'warning|error').Count
@@ -246,6 +255,16 @@ if (-not $SkipBuild) {
     if ($warn -ne 0) { Die "build is not warning-clean ($warn lines) - the project requires zero warnings" }
 } else {
     Say "[1/6] build SKIPPED (-SkipBuild)"
+    # -SkipBuild 时标题由构建缓存里的 SP_RELEASE_TAG 决定；与 $Tag 不一致就直接拒绝打包
+    $cacheTag = ''
+    $cachePath = Join-Path $repo 'build\CMakeCache.txt'
+    if (Test-Path -LiteralPath $cachePath) {
+        $m = Select-String -LiteralPath $cachePath -Pattern '^SP_RELEASE_TAG:STRING=(.*)$' | Select-Object -First 1
+        if ($null -ne $m) { $cacheTag = $m.Matches[0].Groups[1].Value }
+    }
+    if ($cacheTag -ne $Tag) {
+        Die ("-SkipBuild: build\CMakeCache.txt has SP_RELEASE_TAG='" + $cacheTag + "' but the package tag is '" + $Tag + "' (GUI title would not match the folder). Build without -SkipBuild.")
+    }
 }
 
 # ---- 2. copy executables ----

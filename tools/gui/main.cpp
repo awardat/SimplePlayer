@@ -28,6 +28,10 @@
 #ifndef SP_VERSION_STR
 #define SP_VERSION_STR "v0.0"
 #endif
+// ★ 发布文件夹名（package.ps1 打包时经 -DSP_RELEASE_TAG 传入）；空 = 开发构建，回退 SP_VERSION_STR
+#ifndef SP_RELEASE_TAG
+#define SP_RELEASE_TAG ""
+#endif
 
 
 #include <atomic>
@@ -3038,9 +3042,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
     wc.hIcon = icon_big;
     RegisterClassW(&wc);
 
-    // ★ 标题栏显示版本号（2026-12-31 用户口径）：原来是写死的"（M5）"，
-    //   现在用构建系统注入的 SP_VERSION_STR（与 simpleplayer 的 --version 同源）。
-    const std::wstring win_title = std::wstring(L"SimplePlayer ") + utf8_to_wide(SP_VERSION_STR);
+    // ★ 标题栏显示版本号（2026-12-31 用户口径）：原来是写死的"（M5）"。
+    //   发布包里用**发布文件夹名**（package.ps1 经 -DSP_RELEASE_TAG 传入，与实际输出的
+    //   release\<文件夹名> 一致）；开发构建（未传）回退到 SP_VERSION_STR（vX.Y）。
+    const std::string title_ver = (SP_RELEASE_TAG[0] != '\0') ? std::string(SP_RELEASE_TAG)
+                                                              : std::string(SP_VERSION_STR);
+    const std::wstring win_title = std::wstring(L"SimplePlayer ") + utf8_to_wide(title_ver);
     HWND hwnd = CreateWindowExW(0, L"SimplePlayerGui",
                                 win_title.c_str(),
                                 // ★ 必须带 WS_CLIPCHILDREN ★（2026-10-22 实测事故）
