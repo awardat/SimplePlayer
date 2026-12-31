@@ -967,6 +967,9 @@ void worker_loop(Playback* p) {
     unsigned long long logged_starvations = 0;
     unsigned long long last_timeout_log_ms = 0;
     unsigned long long prev_written = 0;
+    const unsigned long long t_started = now_ms_steady();
+    unsigned long long last_progress_ms = t_started;
+    unsigned long long last_progress_written = 0;
     while (!p->stop.load(std::memory_order_relaxed)) {
         if (p->eng == nullptr) { break; }
         const bool want_pause = p->pause.load(std::memory_order_relaxed);
@@ -1014,6 +1017,23 @@ void worker_loop(Playback* p) {
                      L" 首｜written=" + std::to_wstring(st.written_frames) + L" 帧");
         }
         prev_written = st.written_frames;
+        // ★ 进度诊断（2026-12-31 用户回传"仍卡但无 wait_ready 超时"）★
+        //   没有超时 ≠ 节奏正常：若每块要 200~500 ms（< 900 ms 超时阈值），仍会一路卡。
+        //   (重)起播后的前 20 秒，每秒记一行：这一秒送了多少帧（正常应 ≈ 采样率）。
+        {
+            const unsigned long long now3 = now_ms_steady();
+            if (now3 - t_started <= 20000 && now3 - last_progress_ms >= 1000) {
+                const auto& ost = p->sink->output().stats();
+                log_line(L"WASAPI 进度：第 " + std::to_wstring(p->current_index + 1) +
+                         L" 首｜written=" + std::to_wstring(st.written_frames) + L" 帧（本段 +" +
+                         std::to_wstring(st.written_frames - last_progress_written) +
+                         L"）｜wakes=" + std::to_wstring(ost.wakes) + L"｜timeouts=" +
+                         std::to_wstring(ost.timeouts) + L"｜block=" +
+                         std::to_wstring(p->eng->block_frames()) + L" 帧");
+                last_progress_ms = now3;
+                last_progress_written = st.written_frames;
+            }
+        }
     }
 }
 
