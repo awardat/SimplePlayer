@@ -962,6 +962,11 @@ void update_info_panels() {
 
 // 工作线程：只碰自己这个 Playback（**不读任何全局**），这样才能安全整体移交
 void worker_loop(Playback* p) {
+    // 诊断（2026-12-31）：等待设备事件超时 / 开始真正送出数据的锚点 —— 都写日志，
+    // 排除"复用后卡顿"到底是事件没来（wait_ready 超时）还是数据已经在流动（内容/其它问题）。
+    unsigned long long logged_starvations = 0;
+    unsigned long long last_timeout_log_ms = 0;
+    unsigned long long prev_written = 0;
     while (!p->stop.load(std::memory_order_relaxed)) {
         if (p->eng == nullptr) { break; }
         const bool want_pause = p->pause.load(std::memory_order_relaxed);
@@ -992,6 +997,23 @@ void worker_loop(Playback* p) {
         p->written.store(st.written_frames);
         p->idle.store(st.idle_frames);
         p->pos.store(p->eng->transport().position_frames());
+        // wait_ready 超时（starvations 增长）时落日志，最多每秒一条
+        if (st.starvations != logged_starvations) {
+            const unsigned long long now = now_ms_steady();
+            if (now - last_timeout_log_ms >= 1000) {
+                last_timeout_log_ms = now;
+                log_line(L"WASAPI 播放：wait_ready 超时累计 " + std::to_wstring(st.starvations) +
+                         L" 次｜已送出 " + std::to_wstring(st.written_frames) + L" 帧｜第 " +
+                         std::to_wstring(p->current_index + 1) + L" 首");
+            }
+            logged_starvations = st.starvations;
+        }
+        // 开始真正送出数据时（包括复用之后）记一次，让日志里有"出声"的锚点
+        if (prev_written == 0 && st.written_frames > 0) {
+            log_line(L"开始送出数据：第 " + std::to_wstring(p->current_index + 1) +
+                     L" 首｜written=" + std::to_wstring(st.written_frames) + L" 帧");
+        }
+        prev_written = st.written_frames;
     }
 }
 
@@ -1345,6 +1367,9 @@ bool switch_track_inplace(int index, std::wstring* why) {
     g.pb->worker = std::thread(worker_loop, g.pb.get());
     g.transport = g.pb->eng->transport();
     mark("新 worker 已启动（复用成功）");
+    // 复用起播也补一条"起播"日志（用户反馈：复用后日志里看不到起播输出）
+    log_line(L"起播：第 " + std::to_wstring(index + 1) + L" 首｜WASAPI 独占（复用同一设备）｜源 " +
+             std::to_wstring(g.pb->src_rate) + L" Hz/" + std::to_wstring(g.pb->src_bits) + L" 位");
     return true;
 }
 
