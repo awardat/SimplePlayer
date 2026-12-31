@@ -1023,10 +1023,12 @@ void worker_loop(Playback* p) {
         prev_written = st.written_frames;
         // ★ 进度诊断（2026-12-31 用户回传"仍卡但无 wait_ready 超时"）★
         //   没有超时 ≠ 节奏正常：若每块要 200~500 ms（< 900 ms 超时阈值），仍会一路卡。
-        //   (重)起播后的前 20 秒，每秒记一行：这一秒送了多少帧（正常应 ≈ 采样率）。
+        //   (重)起播后的前 20 秒，每秒记一行；之后每 5 秒一行（观察到整曲）：
+        //   这一秒送了多少帧（正常应 ≈ 采样率）。
         {
             const unsigned long long now3 = now_ms_steady();
-            if (now3 - t_started <= 20000 && now3 - last_progress_ms >= 1000) {
+            const unsigned long long interval = (now3 - t_started <= 20000) ? 1000 : 5000;
+            if (now3 - last_progress_ms >= interval) {
                 const auto& ost = p->sink->output().stats();
                 log_line(L"WASAPI 进度：第 " + std::to_wstring(p->current_index + 1) +
                          L" 首｜written=" + std::to_wstring(st.written_frames) + L" 帧（本段 +" +
