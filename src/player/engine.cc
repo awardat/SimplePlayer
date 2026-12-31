@@ -193,6 +193,18 @@ bool Engine::tick(std::string* error) {
             //   `done` 迟迟不置位（界面停在"播放中"、计时冻结），随后 GUI 又走一次停止/释放再关一遍。
             //   现在把"关设备"留给 owner 的 `stop()`：GUI 因此能在曲末**立即**复用同一台设备切下一曲，
             //   这本来就是"无间隙切曲"的设计意图。
+            // ★ 曲终这一拍**已经消费了设备事件**（上面 wait_ready 刚返回 true），
+            //   独占模式的事件驱动要求每次事件都对应一次 GetBuffer/ReleaseBuffer ——
+            //   以前这里直接 return false、什么都不写 ⇒ 设备不再给事件 ⇒
+            //   "曲终后流排空"，随后复用同一设备的新 worker 的 wait_ready 永远超时
+            //   （2026-12-31 用户实测：10 秒 written 恒 0，wait 超时 11 次）。
+            //   所以这里补写一块空闲帧：设备继续跑，保活与复用才有事件可等。
+            std::string werr;
+            const std::size_t idle_n = block_ - pending_frames_;
+            stats_.idle_frames += static_cast<std::uint64_t>(idle_n);
+            if (!sink_.write_idle(idle_n, &werr)) {
+                ++stats_.starvations;   // 写空闲帧失败不是曲终/致命，交给保活重试
+            }
             at_end_ = true;
             return false;
         }

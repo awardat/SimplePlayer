@@ -202,6 +202,37 @@ HRP_TEST(engine_reuse_after_end_of_stream) {
     eng2.stop();
 }
 
+// ①c 曲终那拍必须把"已消费的设备事件"补上：写一块空闲帧
+//   （2026-12-31 用户实测：WASAPI 自动切曲后复用成功但 10 秒 0 帧、wait 超时 11 次。
+//    根因：曲终判定这一拍 wait_ready 已消费了设备事件，原先直接 return false 什么都不写，
+//    独占模式下设备此后不再给事件 ⇒ 复用上来的新 worker 永远等不到 wait_ready。）
+//   牙：把 tick 末尾补写空闲帧那段去掉 ⇒ 本用例 sink.idle_frames 为 0 而失败。
+HRP_TEST(engine_end_submits_idle_to_keep_device_events) {
+    const std::string wav = make_ramp_wav(300, "end_idle");
+    hrp::player::Source src;
+    std::string err;
+    HRP_CHECK_EQ(src.open(wav, &err), true);
+    FakeSink sink;
+    hrp::player::Engine eng(src, sink);
+    HRP_CHECK_EQ(eng.prepare(64, &err), true);
+    HRP_CHECK_EQ(eng.play(&err), true);
+
+    int guard = 0;
+    while (eng.tick(&err)) {
+        if (++guard > 10000) { break; }
+    }
+    HRP_CHECK_EQ(sink.audio_frames, 300u);     // 音频一帧不多
+    HRP_CHECK_EQ(sink.idle_frames, 64u);       // ★ 曲终那拍补写的一块空闲帧 ★
+    HRP_CHECK_EQ(eng.transport().idle(), true);
+    HRP_CHECK_EQ(eng.tick(&err), false);       // 已到末尾：不再 tick，也不再写
+    HRP_CHECK_EQ(sink.idle_frames, 64u);
+    // 保活：idle_tick 继续写空闲帧（worker 的保活循环调它），不取源、不改 written
+    HRP_CHECK_EQ(eng.idle_tick(&err), true);
+    HRP_CHECK_EQ(sink.idle_frames, 128u);
+    HRP_CHECK_EQ(eng.stats().written_frames, 300u);
+    eng.stop();
+}
+
 // ② 暂停（语义 A）：不取源、吐空闲帧、位置冻结；恢复后不丢不重
 HRP_TEST(engine_pause_emits_idle_without_consuming_source) {
     const std::string wav = make_ramp_wav(600, "pause");
