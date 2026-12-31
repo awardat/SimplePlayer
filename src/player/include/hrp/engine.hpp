@@ -74,6 +74,14 @@ class Engine {
     // `error` 非空 = 失败（设备写失败等），调用方必须停下来并如实报告。
     bool tick(std::string* error);
 
+    // ★ 曲终后的"保温"（2026-12-31）★ 继续往设备写空闲帧、**不取源**。
+    //   为什么需要：WASAPI 独占的事件回调在设备流"已排空"后不再来 —— 曲终后 worker 若立刻退出，
+    //   设备流就停在那儿；GUI 随即复位用同一设备时，新引擎的 wait_ready 会一直超时
+    //   （用户实测：复用成功后 10 秒 written 恒 0）。让 worker 在曲终后继续写空闲帧，
+    //   设备流保持活着，GUI 的复用就和"手动下一曲"完全一样（那时设备正在跑，从未出过问题）。
+    //   与 pause 一样只写空闲帧：不推进源、不推进位置、不改变已送出帧数。
+    bool idle_tick(std::string* error);
+
     [[nodiscard]] const Transport& transport() const noexcept { return transport_; }
     [[nodiscard]] const EngineStats& stats() const noexcept { return stats_; }
     [[nodiscard]] std::size_t block_frames() const noexcept { return block_; }

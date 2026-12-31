@@ -972,6 +972,16 @@ void worker_loop(Playback* p) {
                 p->damaged.store(true);   // 声明帧数没送到 ⇒ 也算异常
             }
             p->done.store(true);
+            log_line(L"曲终：进入保活（继续写空闲帧，等待 owner 切换/停止）");
+            // ★ 曲终后不要立刻退出（2026-12-31）★ 继续往设备写空闲帧，直到 owner 置 stop。
+            //   原因：WASAPI 独占的事件在设备流"已排空"后不再来 —— worker 一退出设备就没人喂，
+            //   GUI 随即复用同一设备时，新引擎的 wait_ready 会一直超时（实测 10 秒 written 恒 0）。
+            //   写空闲帧让设备流保持活着，GUI 的复用就与"手动下一曲"（从未出问题）完全一样。
+            while (!p->stop.load(std::memory_order_relaxed)) {
+                std::string idle_err;
+                (void)p->eng->idle_tick(&idle_err);
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
             break;
         }
         const hrp::player::EngineStats& st = p->eng->stats();
@@ -1300,18 +1310,7 @@ bool switch_track_inplace(int index, std::wstring* why) {
         return false;
     }
     mark("prepare_reuse 完成");
-    // ★ 复用后显式重启同一设备的流（2026-12-31）★
-    //   用户日志：复用成功后 10 秒 `written` 始终为 0（曲终时设备流已排空，事件不再来，
-    //   `wait_ready` 一直超时）。这里只对同一 client 做 stop→prefill→start，不重新协商。
-    {
-        std::string rerr;
-        if (!g.pb->sink->restart_stream(&rerr)) {
-            if (why != nullptr) { *why = L"复用后重启设备流失败：" + utf8_to_wide(rerr); }
-            mark("重启设备流失败");
-            return false;
-        }
-        mark("重启设备流完成");
-    }
+    // 复用前设备流由曲终后仍存活、持续写空闲帧的 worker 保持活着（见 worker_loop），无需重启流。
     if (!eng->play(&err)) {
         if (why != nullptr) { *why = L"无法播放：" + utf8_to_wide(err); }
         mark("eng->play 失败");

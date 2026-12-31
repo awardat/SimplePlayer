@@ -238,4 +238,22 @@ bool Engine::tick(std::string* error) {
     return true;
 }
 
+bool Engine::idle_tick(std::string* error) {
+    if (!open_) {
+        if (error != nullptr) { *error = "还没 prepare"; }
+        return false;
+    }
+    // 没空间就下轮再试；wait_ready 可取消（owner 置 stop 时 ~20ms 内返回）
+    if (!sink_.wait_ready(900)) { return true; }
+    const std::size_t idle_n = block_ - pending_frames_;
+    if (idle_n == 0) { return true; }
+    stats_.idle_frames += static_cast<std::uint64_t>(idle_n);
+    if (!sink_.write_idle(idle_n, error)) {
+        // 与暂停分支同理：这里的提交失败不是曲终，只记一次饥饿
+        ++stats_.starvations;
+        if (error != nullptr) { error->clear(); }
+    }
+    return true;
+}
+
 }  // namespace hrp::player

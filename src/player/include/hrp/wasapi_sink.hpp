@@ -178,26 +178,6 @@ class WasapiSink : public Sink {
 
     void halt() override { out_.stop(); }
 
-    // ★ 复用同一台设备切曲后，显式重启同一设备的流（2026-12-31）★
-    //   现场日志（用户 2026-12-31）：曲终自动切曲时 `prepare_reuse` 成功、新 worker 也起来了，
-    //   但之后 10 秒 `written` 始终为 0（被零帧看门狗判失败重开）。
-    //   机制：曲终那一轮 `Engine::tick` 已把源取尽、不再往设备写，会停在设备流的"已排空"状态
-    //   （事件不再来）；注意此时**不能**重新协商（不 open），只需把同一 client 的流 stop→prefill→start。
-    //   与手动切换的区别：手动切换时设备正在跑，事件还在，所以那次 written 正常增长。
-    bool restart_stream(std::string* error) {
-        if (!out_.is_open()) {
-            if (error != nullptr) { *error = "设备未打开，无法重启流"; }
-            return false;
-        }
-        out_.stop();
-        if (!out_.prefill(error)) { return false; }
-        if (!out_.start()) {
-            if (error != nullptr) { *error = "复用后 WASAPI Start 失败（设备可能被抢占）"; }
-            return false;
-        }
-        return true;
-    }
-
     void close() override {
         // ★ 停止时**不排空** ★
         //   2026-10-22 实测：`close()` 内部等缓冲排空，GUI 停止按下去 1 秒以上没反应
