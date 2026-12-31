@@ -1228,6 +1228,16 @@ bool switch_track_inplace(int index, std::wstring* why) {
     }
     if (!g.pb || g.pb->use_asio || g.releasing) { return false; }
     if (index < 0 || index >= static_cast<int>(g.tracks.size())) { return false; }
+    // ★ 分步计时（2026-12-31）★ 用户报：WASAPI **自动**切下一首 5 秒以上，手动"下一曲"正常、
+    //   ASIO 也正常。先量出 5 秒花在哪一步（开文件/比对/等 worker/复用/起播），
+    //   并把当时的格式写下来（格式不一致会让复用直接失败、走 4 秒的释放重开）。
+    const auto t_sw = std::chrono::steady_clock::now();
+    auto mark = [&](const char* what) {
+        const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - t_sw).count();
+        log_line_utf8(std::string("就地复用 ") + what + "：" + std::to_string(ms) + " ms");
+    };
+    mark("开始");
     const Track& tr = g.tracks[static_cast<std::size_t>(index)];
     // ★ DSD **也能复用**（2026-10-27 更正）★ 两首 DoP 的载体都是 176.4k/24、两首 native 都是同一 DSD 率，
     //   格式一致就该复用 —— 之前一律拒绝，导致 DSD 换曲退化成"释放重开"（慢）。
@@ -1237,8 +1247,10 @@ bool switch_track_inplace(int index, std::wstring* why) {
     auto src = std::make_unique<hrp::player::Source>();
     if (!src->open(hrp::core::wide_to_utf8(tr.path.c_str()), &err)) {
         if (why != nullptr) { *why = utf8_to_wide(err); }
+        mark("打开新曲目失败");
         return false;
     }
+    mark("打开新曲目完成");
     // ★ 位深/有效位必须一起比（缺陷 ①：只比声道+采样率会满幅噪声）★
     {
         const hrp::io::OutputConfig& neg = g.pb->sink->output().negotiated();
@@ -1247,17 +1259,24 @@ bool switch_track_inplace(int index, std::wstring* why) {
         //   实测本机没有纯 24 位容器：24 位数据的协商结果是 32 容器 / 24 有效。
         //   按容器位比会永远拒掉 24 位素材（含所有 DoP），等于关掉了复用。
         const unsigned src_bits = src->bits();
+        log_line_utf8("就地复用格式比对：设备 " + std::to_string(neg.bits) + " 位/" +
+                      std::to_string(eff_valid) + " 有效 " + std::to_string(neg.sample_rate) +
+                      " Hz/" + std::to_string(neg.channels) + " ch；新源 " +
+                      std::to_string(src_bits) + " 位 " + std::to_string(src->rate()) + " Hz/" +
+                      std::to_string(src->channels()) + " ch");
         if (eff_valid != src_bits) {
             if (why != nullptr) {
                 *why = L"设备 " + std::to_wstring(neg.bits) + L" 位/" +
                        std::to_wstring(eff_valid) + L" 有效、源 " + std::to_wstring(src_bits) +
                        L" 位 ⇒ 不能复用";
             }
+            mark("位深不匹配 ⇒ 放弃复用");
             return false;
         }
     }
     if (!g.pb->sink->is_reusable_for(src->channels(), src->rate())) {
         if (why != nullptr) { *why = L"声道/采样率不同 ⇒ 不能复用"; }
+        mark("声道/采样率不匹配 ⇒ 放弃复用");
         return false;
     }
 
@@ -1266,17 +1285,22 @@ bool switch_track_inplace(int index, std::wstring* why) {
     if (g.pb->worker.joinable()) { g.pb->worker.join(); }
     g.pb->stop.store(false);
     g.pb->pause.store(false);
+    mark("等旧 worker 退出完成");
 
     auto eng = std::make_unique<hrp::player::Engine>(*src, *g.pb->sink);
     eng->set_gain(g.gain_db);
     if (!eng->prepare_reuse(&err)) {
         if (why != nullptr) { *why = L"复用设备失败：" + utf8_to_wide(err); }
+        mark("prepare_reuse 失败");
         return false;
     }
+    mark("prepare_reuse 完成");
     if (!eng->play(&err)) {
         if (why != nullptr) { *why = L"无法播放：" + utf8_to_wide(err); }
+        mark("eng->play 失败");
         return false;
     }
+    mark("eng->play 完成");
     // ★ 顺序很重要（2026-11-04 崩溃修复）★
     //   `Engine` 持有的是 `Source&`。若先替换 `src`（释放旧源）再替换 `eng`，
     //   中间那一瞬**旧引擎仍引用已释放的旧源** —— 它析构/收尾时一碰就是 use-after-free，
@@ -1300,6 +1324,7 @@ bool switch_track_inplace(int index, std::wstring* why) {
     g.pb->switch_ms.store(now_ms_steady());
     g.pb->worker = std::thread(worker_loop, g.pb.get());
     g.transport = g.pb->eng->transport();
+    mark("新 worker 已启动（复用成功）");
     return true;
 }
 
@@ -2414,6 +2439,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         ListView_SetItemState(g.list, want, LVIS_SELECTED | LVIS_FOCUSED,
                                               LVIS_SELECTED | LVIS_FOCUSED);
                         g.transport.set_loaded(true);
+                        log_line(L"设备释放完成：重新起播曲目 " + std::to_wstring(want + 1));
                         std::wstring why;
                         if (!start_track(want, &why)) {
                             KillTimer(hwnd, 1);
@@ -2447,6 +2473,9 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     last = g.pb->info;
                 }
                 KillTimer(hwnd, 1);
+                log_line(L"曲终：开始自动切下一曲（当前曲目 " + std::to_wstring(g.sel + 1) +
+                         L"，mode=" + std::wstring(g.pb->use_asio ? L"ASIO" :
+                                                   (g.pb->native_dsd ? L"DSD" : L"WASAPI")) + L"）");
                 // ★ 曲终自动前进到下一曲（**到列表末尾就停，不回头**）★
                 //   2026-10-23 用户实测：以前算的是 `(sel + 1) % n` —— 单曲列表等于**无限循环**，
                 //   而且界面上"没计时"（位置压根没更新，见下面那段注释），根本看不出在放第几遍。
