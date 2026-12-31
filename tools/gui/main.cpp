@@ -1300,6 +1300,18 @@ bool switch_track_inplace(int index, std::wstring* why) {
         return false;
     }
     mark("prepare_reuse 完成");
+    // ★ 复用后显式重启同一设备的流（2026-12-31）★
+    //   用户日志：复用成功后 10 秒 `written` 始终为 0（曲终时设备流已排空，事件不再来，
+    //   `wait_ready` 一直超时）。这里只对同一 client 做 stop→prefill→start，不重新协商。
+    {
+        std::string rerr;
+        if (!g.pb->sink->restart_stream(&rerr)) {
+            if (why != nullptr) { *why = L"复用后重启设备流失败：" + utf8_to_wide(rerr); }
+            mark("重启设备流失败");
+            return false;
+        }
+        mark("重启设备流完成");
+    }
     if (!eng->play(&err)) {
         if (why != nullptr) { *why = L"无法播放：" + utf8_to_wide(err); }
         mark("eng->play 失败");
@@ -2546,7 +2558,14 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                 std::fflush(f);
                             }
                         }
-                        log_line(L"看门狗：起播 6 秒仍 0 帧 ⇒ 改为重开设备重试（第 1 次）");
+                        log_line(L"看门狗：起播 10 秒仍 0 帧 ⇒ 改为重开设备重试（第 1 次）");
+                        if (g.pb->sink) {
+                            const auto& stt = g.pb->sink->output().stats();
+                            log_line_utf8("看门狗现场：wait 超时 " + std::to_string(stt.timeouts) +
+                                          " 次｜被设备唤醒 " + std::to_string(stt.wakes) +
+                                          " 次｜等待取消 " + std::to_string(stt.cancelled) +
+                                          " 次｜提交失败 " + std::to_string(stt.submit_failures) + " 次");
+                        }
                         set_status(L"切曲后没有数据（0 帧）⇒ 改为重开设备重试");
                         g.zero_retry_index = cur;
                         g.zero_retry_count = 1;
