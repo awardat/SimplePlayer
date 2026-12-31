@@ -201,6 +201,9 @@ set(SP_VERSION_MAJOR 0)
 set(SP_VERSION_MINOR 8)
 target_compile_definitions(simpleplayer PRIVATE
     "SP_VERSION_STR=\"v${SP_VERSION_MAJOR}.${SP_VERSION_MINOR}\"")
+# ★ GUI 的标题栏也用同一个版本号（2026-12-31）★
+target_compile_definitions(sp-gui PRIVATE
+    "SP_VERSION_STR=\"v${SP_VERSION_MAJOR}.${SP_VERSION_MINOR}\"")
 
 set(SP_TEST_CASE_COUNT 221)
 add_test(NAME sp-tests COMMAND sp-tests)

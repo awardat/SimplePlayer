@@ -24,6 +24,11 @@
 #include <windowsx.h>
 #include <commctrl.h>
 
+// 版本号来自构建系统（与 simpleplayer 的 --version 同源）；直接编译单文件时兜底
+#ifndef SP_VERSION_STR
+#define SP_VERSION_STR "v0.0"
+#endif
+
 
 #include <atomic>
 #include <cmath>
@@ -3015,8 +3020,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
     wc.hIcon = icon_big;
     RegisterClassW(&wc);
 
+    // ★ 标题栏显示版本号（2026-12-31 用户口径）：原来是写死的"（M5）"，
+    //   现在用构建系统注入的 SP_VERSION_STR（与 simpleplayer 的 --version 同源）。
+    const std::wstring win_title = std::wstring(L"SimplePlayer ") + utf8_to_wide(SP_VERSION_STR);
     HWND hwnd = CreateWindowExW(0, L"SimplePlayerGui",
-                                L"SimplePlayer（M5）",
+                                win_title.c_str(),
                                 // ★ 必须带 WS_CLIPCHILDREN ★（2026-10-22 实测事故）
                                 //   父窗口在 WM_PAINT 里刷背景时，若没有这个样式，GDI **不**把子控件所在
                                 //   区域排除掉 ⇒ 背景把 STATIC 的文字盖掉，而 STATIC 只在被 invalidate
