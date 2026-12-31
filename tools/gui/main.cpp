@@ -279,7 +279,7 @@ void update_info_panels();
 void log_line(const std::wstring& text);
 void log_line_utf8(const std::string& text);
 void timer_playing();   // 播放中：40 ms
-void timer_waiting();   // 等待/释放中：250 ms
+  void timer_waiting();   // 等待/释放中：50 ms（2026-12-31：曲终自动切曲走释放重开，缩短倒计时轮询让间隔更小）
 void refresh_list();
 std::wstring album_cell_text(const std::wstring& album);
 void add_track(const std::wstring& path);
@@ -829,7 +829,7 @@ std::wstring album_cell_text(const std::wstring& album) {
 //   2026-10-26 用户实测「切曲后电平表变慢」的根因就是：进了 250 ms 的那个分支之后，
 //   **起播成功时没有人把周期改回 40 ms**（按停止再播放走的是另一条路，所以正常）。
 void timer_playing() { SetTimer(g.hwnd, 1, 40, nullptr); }
-void timer_waiting() { SetTimer(g.hwnd, 1, 250, nullptr); }
+void timer_waiting() { SetTimer(g.hwnd, 1, 50, nullptr); }
 void set_text_if_changed(HWND h, const std::wstring& text) {
     if (h == nullptr) { return; }
     const int cur = GetWindowTextLengthW(h);
@@ -2558,20 +2558,12 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 const int n = static_cast<int>(g.tracks.size());
                 const int next = (g.sel < 0) ? 0 : (g.sel + 1);
                 if (n > 0 && next < n) {
-                    std::wstring w2;
-                    if (switch_track_inplace(next, &w2)) {
-                        g.sel = next;
-                        ListView_SetItemState(g.list, next, LVIS_SELECTED | LVIS_FOCUSED,
-                                              LVIS_SELECTED | LVIS_FOCUSED);
-                        update_info_panels();
-                        refresh_transport_ui();
-                        timer_playing();          // 就地切换成功 ⇒ 仍是播放中，周期必须是 40 ms
-                        return 0;
-                    }
-                    // ★ 就地复用为什么失败必须记下来（2026-11-06）★
-                    //   用户实测：WASAPI 自动切下一首要停 5 秒以上（= 走了"释放重开"），
-                    //   而手动点"下一曲"正常 —— 光看状态栏看不出原因，这里落盘。
-                    log_line(L"曲终自动切曲：就地复用失败 ⇒ " + w2 + L"；改走释放重开（约 4 秒 + 起播）");
+                    // ★ 曲终自动前进：**不走**原地复用，释放设备后由新会话重新打开（2026-12-31 用户实测）★
+                    //   自动前进若复用同一设备，其后每块等设备事件偶发 130 ms（应 100 ms）：
+                    //   用户实测 wait 100→130、work 0~1 ms，平均 107 ms/块 ⇒ 听感卡顿。
+                    //   对照：新起播、以及"播放中点下一曲"（同一份 switch_track_inplace）wait 都是 100 ms。
+                    //   所以这里直接释放设备、重新打开（与手动停止再播同一条路，已验证 wait=100 ms）。
+                    log_line(L"曲终自动切曲：释放设备后重新起播下一首（曲终后不复用，避免事件延迟）");
                     g.pending_index = next;
                     stop_playback();
                     timer_waiting();
