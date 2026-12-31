@@ -962,16 +962,8 @@ void update_info_panels() {
 
 // 工作线程：只碰自己这个 Playback（**不读任何全局**），这样才能安全整体移交
 void worker_loop(Playback* p) {
-    // 诊断（2026-12-31）：等待设备事件超时 / 开始真正送出数据的锚点 —— 都写日志，
-    // 排除"复用后卡顿"到底是事件没来（wait_ready 超时）还是数据已经在流动（内容/其它问题）。
     unsigned long long logged_starvations = 0;
     unsigned long long last_timeout_log_ms = 0;
-    unsigned long long prev_written = 0;
-    const unsigned long long t_started = now_ms_steady();
-    unsigned long long last_progress_ms = t_started;
-    unsigned long long last_progress_written = 0;
-    unsigned long long max_wait_us = 0;   // 本秒内单次 wait_ready 最长耗时
-    unsigned long long max_work_us = 0;   // 本秒内单次 tick 取数+提交最长耗时
     while (!p->stop.load(std::memory_order_relaxed)) {
         if (p->eng == nullptr) { break; }
         const bool want_pause = p->pause.load(std::memory_order_relaxed);
@@ -986,7 +978,6 @@ void worker_loop(Playback* p) {
                 p->damaged.store(true);   // 声明帧数没送到 ⇒ 也算异常
             }
             p->done.store(true);
-            log_line(L"曲终：进入保活（继续写空闲帧，等待 owner 切换/停止）");
             // ★ 曲终后不要立刻退出（2026-12-31）★ 继续往设备写空闲帧，直到 owner 置 stop。
             //   原因：WASAPI 独占的事件在设备流"已排空"后不再来 —— worker 一退出设备就没人喂，
             //   GUI 随即复用同一设备时，新引擎的 wait_ready 会一直超时（实测 10 秒 written 恒 0）。
@@ -1002,47 +993,15 @@ void worker_loop(Playback* p) {
         p->written.store(st.written_frames);
         p->idle.store(st.idle_frames);
         p->pos.store(p->eng->transport().position_frames());
-        if (st.wait_us_last > max_wait_us) { max_wait_us = st.wait_us_last; }
-        if (st.work_us_last > max_work_us) { max_work_us = st.work_us_last; }
-        // wait_ready 超时（starvations 增长）时落日志，最多每秒一条
+        // wait_ready 超时（starvations 增长）时落日志，最多每 5 秒一条（只在故障时出现）
         if (st.starvations != logged_starvations) {
             const unsigned long long now = now_ms_steady();
-            if (now - last_timeout_log_ms >= 1000) {
+            if (now - last_timeout_log_ms >= 5000) {
                 last_timeout_log_ms = now;
-                log_line(L"WASAPI 播放：wait_ready 超时累计 " + std::to_wstring(st.starvations) +
-                         L" 次｜已送出 " + std::to_wstring(st.written_frames) + L" 帧｜第 " +
-                         std::to_wstring(p->current_index + 1) + L" 首");
+                log_line(L"WASAPI 播放：等待设备超时累计 " + std::to_wstring(st.starvations) +
+                         L" 次｜第 " + std::to_wstring(p->current_index + 1) + L" 首");
             }
             logged_starvations = st.starvations;
-        }
-        // 开始真正送出数据时（包括复用之后）记一次，让日志里有"出声"的锚点
-        if (prev_written == 0 && st.written_frames > 0) {
-            log_line(L"开始送出数据：第 " + std::to_wstring(p->current_index + 1) +
-                     L" 首｜written=" + std::to_wstring(st.written_frames) + L" 帧");
-        }
-        prev_written = st.written_frames;
-        // ★ 进度诊断（2026-12-31 用户回传"仍卡但无 wait_ready 超时"）★
-        //   没有超时 ≠ 节奏正常：若每块要 200~500 ms（< 900 ms 超时阈值），仍会一路卡。
-        //   (重)起播后的前 20 秒，每秒记一行；之后每 5 秒一行（观察到整曲）：
-        //   这一秒送了多少帧（正常应 ≈ 采样率）。
-        {
-            const unsigned long long now3 = now_ms_steady();
-            const unsigned long long interval = (now3 - t_started <= 20000) ? 1000 : 5000;
-            if (now3 - last_progress_ms >= interval) {
-                const auto& ost = p->sink->output().stats();
-                log_line(L"WASAPI 进度：第 " + std::to_wstring(p->current_index + 1) +
-                         L" 首｜written=" + std::to_wstring(st.written_frames) + L" 帧（本段 +" +
-                         std::to_wstring(st.written_frames - last_progress_written) +
-                         L"）｜wakes=" + std::to_wstring(ost.wakes) + L"｜timeouts=" +
-                         std::to_wstring(ost.timeouts) + L"｜block=" +
-                         std::to_wstring(p->eng->block_frames()) + L" 帧｜wait最大=" +
-                         std::to_wstring((max_wait_us + 500) / 1000) + L" ms｜work最大=" +
-                         std::to_wstring((max_work_us + 500) / 1000) + L" ms");
-                max_wait_us = 0;
-                max_work_us = 0;
-                last_progress_ms = now3;
-                last_progress_written = st.written_frames;
-            }
         }
     }
 }
@@ -1299,16 +1258,6 @@ bool switch_track_inplace(int index, std::wstring* why) {
     }
     if (!g.pb || g.pb->use_asio || g.releasing) { return false; }
     if (index < 0 || index >= static_cast<int>(g.tracks.size())) { return false; }
-    // ★ 分步计时（2026-12-31）★ 用户报：WASAPI **自动**切下一首 5 秒以上，手动"下一曲"正常、
-    //   ASIO 也正常。先量出 5 秒花在哪一步（开文件/比对/等 worker/复用/起播），
-    //   并把当时的格式写下来（格式不一致会让复用直接失败、走 4 秒的释放重开）。
-    const auto t_sw = std::chrono::steady_clock::now();
-    auto mark = [&](const char* what) {
-        const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                 std::chrono::steady_clock::now() - t_sw).count();
-        log_line_utf8(std::string("就地复用 ") + what + "：" + std::to_string(ms) + " ms");
-    };
-    mark("开始");
     const Track& tr = g.tracks[static_cast<std::size_t>(index)];
     // ★ DSD **也能复用**（2026-10-27 更正）★ 两首 DoP 的载体都是 176.4k/24、两首 native 都是同一 DSD 率，
     //   格式一致就该复用 —— 之前一律拒绝，导致 DSD 换曲退化成"释放重开"（慢）。
@@ -1318,10 +1267,8 @@ bool switch_track_inplace(int index, std::wstring* why) {
     auto src = std::make_unique<hrp::player::Source>();
     if (!src->open(hrp::core::wide_to_utf8(tr.path.c_str()), &err)) {
         if (why != nullptr) { *why = utf8_to_wide(err); }
-        mark("打开新曲目失败");
         return false;
     }
-    mark("打开新曲目完成");
     // ★ 位深/有效位必须一起比（缺陷 ①：只比声道+采样率会满幅噪声）★
     {
         const hrp::io::OutputConfig& neg = g.pb->sink->output().negotiated();
@@ -1330,24 +1277,17 @@ bool switch_track_inplace(int index, std::wstring* why) {
         //   实测本机没有纯 24 位容器：24 位数据的协商结果是 32 容器 / 24 有效。
         //   按容器位比会永远拒掉 24 位素材（含所有 DoP），等于关掉了复用。
         const unsigned src_bits = src->bits();
-        log_line_utf8("就地复用格式比对：设备 " + std::to_string(neg.bits) + " 位/" +
-                      std::to_string(eff_valid) + " 有效 " + std::to_string(neg.sample_rate) +
-                      " Hz/" + std::to_string(neg.channels) + " ch；新源 " +
-                      std::to_string(src_bits) + " 位 " + std::to_string(src->rate()) + " Hz/" +
-                      std::to_string(src->channels()) + " ch");
         if (eff_valid != src_bits) {
             if (why != nullptr) {
                 *why = L"设备 " + std::to_wstring(neg.bits) + L" 位/" +
                        std::to_wstring(eff_valid) + L" 有效、源 " + std::to_wstring(src_bits) +
                        L" 位 ⇒ 不能复用";
             }
-            mark("位深不匹配 ⇒ 放弃复用");
             return false;
         }
     }
     if (!g.pb->sink->is_reusable_for(src->channels(), src->rate())) {
         if (why != nullptr) { *why = L"声道/采样率不同 ⇒ 不能复用"; }
-        mark("声道/采样率不匹配 ⇒ 放弃复用");
         return false;
     }
 
@@ -1356,23 +1296,18 @@ bool switch_track_inplace(int index, std::wstring* why) {
     if (g.pb->worker.joinable()) { g.pb->worker.join(); }
     g.pb->stop.store(false);
     g.pb->pause.store(false);
-    mark("等旧 worker 退出完成");
 
     auto eng = std::make_unique<hrp::player::Engine>(*src, *g.pb->sink);
     eng->set_gain(g.gain_db);
     if (!eng->prepare_reuse(&err)) {
         if (why != nullptr) { *why = L"复用设备失败：" + utf8_to_wide(err); }
-        mark("prepare_reuse 失败");
         return false;
     }
-    mark("prepare_reuse 完成");
     // 复用前设备流由曲终后仍存活、持续写空闲帧的 worker 保持活着（见 worker_loop），无需重启流。
     if (!eng->play(&err)) {
         if (why != nullptr) { *why = L"无法播放：" + utf8_to_wide(err); }
-        mark("eng->play 失败");
         return false;
     }
-    mark("eng->play 完成");
     // ★ 顺序很重要（2026-11-04 崩溃修复）★
     //   `Engine` 持有的是 `Source&`。若先替换 `src`（释放旧源）再替换 `eng`，
     //   中间那一瞬**旧引擎仍引用已释放的旧源** —— 它析构/收尾时一碰就是 use-after-free，
@@ -1396,8 +1331,7 @@ bool switch_track_inplace(int index, std::wstring* why) {
     g.pb->switch_ms.store(now_ms_steady());
     g.pb->worker = std::thread(worker_loop, g.pb.get());
     g.transport = g.pb->eng->transport();
-    mark("新 worker 已启动（复用成功）");
-    // 复用起播也补一条"起播"日志（用户反馈：复用后日志里看不到起播输出）
+    // 复用起播也写一条"起播"日志
     log_line(L"起播：第 " + std::to_wstring(index + 1) + L" 首｜WASAPI 独占（复用同一设备）｜源 " +
              std::to_wstring(g.pb->src_rate) + L" Hz/" + std::to_wstring(g.pb->src_bits) + L" 位");
     return true;
@@ -1567,12 +1501,6 @@ bool start_track(int index, std::wstring* why) {
         if (src->is_dsd()) { pb->sink->set_dop(true); }   // DoP 载体必须 ≥24 位（审核 C7）
     pb->eng = std::make_unique<hrp::player::Engine>(*src, *pb->sink);
     if (src_target != 0) { pb->eng->set_src_target(src_target); }
-    // ★ debug 级：先记"请求了什么"（2026-11-04 用户要求）★
-    //   协商失败时日志里只有一句"设备准备失败"，看不出是位深还是采样率的问题；
-    //   这一行给出请求本身（位深档/SRC 目标/源格式），与后面的失败原因对照即可定位。
-    log_line(L"WASAPI 协商请求：位深档 " + std::to_wstring(g.bits_mode) + L"｜源 " +
-             std::to_wstring(src->rate()) + L" Hz/" + std::to_wstring(src->bits()) +
-             L" 位｜SRC 目标 " + std::to_wstring(src_target) + L" Hz");
     if (!pb->eng->prepare(0, &err)) {
         {
             std::wstring m = L"WASAPI 协商失败：" + utf8_to_wide(err);
@@ -1664,19 +1592,11 @@ void stop_playback() {
         //   表现是"停止一分钟后双击别的曲目 → 端点被别的程序占用"。
         const HRESULT hr = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         // 只碰 raw 与 flag（捕获的副本）：线程里**不读任何全局**
-        // ★ 分步记日志（2026-11-06）★ 用户报"ASIO 切曲会崩"，日志最后一行直接指出崩在哪一步。
-        log_line_utf8("停止/释放：等 worker 退出（mode=" +
-                      std::string(raw->use_asio ? "ASIO" : (raw->native_dsd ? "DSD" : "WASAPI")) + "）");
         if (raw->worker.joinable()) { raw->worker.join(); }
-        log_line_utf8("停止/释放：worker 已退出");
         if (raw->eng) {
-            log_line_utf8("停止/释放：调用 eng->stop()（约 4 秒，驱动边界）");
             raw->eng->stop();
-            log_line_utf8("停止/释放：eng->stop() 返回");
         }
-        log_line_utf8("停止/释放：即将 delete Playback");
         delete raw;
-        log_line_utf8("停止/释放：delete 完成");
         if (SUCCEEDED(hr)) { ::CoUninitialize(); }
         flag->store(true);
     }).detach();
@@ -2514,7 +2434,6 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         ListView_SetItemState(g.list, want, LVIS_SELECTED | LVIS_FOCUSED,
                                               LVIS_SELECTED | LVIS_FOCUSED);
                         g.transport.set_loaded(true);
-                        log_line(L"设备释放完成：重新起播曲目 " + std::to_wstring(want + 1));
                         std::wstring why;
                         if (!start_track(want, &why)) {
                             KillTimer(hwnd, 1);
@@ -2548,9 +2467,6 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     last = g.pb->info;
                 }
                 KillTimer(hwnd, 1);
-                log_line(L"曲终：开始自动切下一曲（当前曲目 " + std::to_wstring(g.sel + 1) +
-                         L"，mode=" + std::wstring(g.pb->use_asio ? L"ASIO" :
-                                                   (g.pb->native_dsd ? L"DSD" : L"WASAPI")) + L"）");
                 // ★ 曲终自动前进到下一曲（**到列表末尾就停，不回头**）★
                 //   2026-10-23 用户实测：以前算的是 `(sel + 1) % n` —— 单曲列表等于**无限循环**，
                 //   而且界面上"没计时"（位置压根没更新，见下面那段注释），根本看不出在放第几遍。
@@ -2563,7 +2479,6 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     //   用户实测 wait 100→130、work 0~1 ms，平均 107 ms/块 ⇒ 听感卡顿。
                     //   对照：新起播、以及"播放中点下一曲"（同一份 switch_track_inplace）wait 都是 100 ms。
                     //   所以这里直接释放设备、重新打开（与手动停止再播同一条路，已验证 wait=100 ms）。
-                    log_line(L"曲终自动切曲：释放设备后重新起播下一首（曲终后不复用，避免事件延迟）");
                     g.pending_index = next;
                     stop_playback();
                     timer_waiting();
@@ -2596,18 +2511,6 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     const int cur = g.pb->current_index;
                     const bool retried = (g.zero_retry_index == cur && g.zero_retry_count >= 1);
                     if (!retried && cur >= 0) {
-                        {   // 留证据：万一在你的机器上触发，这个文件能说明当时的状态
-                            static std::FILE* f = std::fopen("sp-gui-zeroframes.txt", "a");
-                            if (f != nullptr) {
-                                std::fprintf(f, "zero frames: idx=%d rate=%u use_asio=%d native_dsd=%d "
-                                                "written=%llu dir=%s\\n",
-                                             cur, g.pb->rate.load(), g.pb->use_asio ? 1 : 0,
-                                             g.pb->native_dsd ? 1 : 0,
-                                             static_cast<unsigned long long>(g.pb->written.load()),
-                                             hrp::core::wide_to_utf8(g.tracks[static_cast<std::size_t>(cur)].path.c_str()).c_str());
-                                std::fflush(f);
-                            }
-                        }
                         log_line(L"看门狗：起播 10 秒仍 0 帧 ⇒ 改为重开设备重试（第 1 次）");
                         if (g.pb->sink) {
                             const auto& stt = g.pb->sink->output().stats();
