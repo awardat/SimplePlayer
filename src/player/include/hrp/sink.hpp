@@ -29,6 +29,10 @@ struct EngineStats {
     //   这个数字让"补了多少"可查（不是偷偷加的）
     std::uint64_t tail_padded_frames = 0;
     std::uint64_t underruns = 0;        // 设备侧报告（由实现填）
+    // ★ 单次 tick 的分段耗时（2026-12-31 诊断"复用后每块 ~107 ms"）★
+    //   wait_us  = wait_ready 等了多久（等设备事件）；work_us = 取数+提交耗时。
+    std::uint64_t wait_us_last = 0;
+    std::uint64_t work_us_last = 0;
 };
 
 class Sink {

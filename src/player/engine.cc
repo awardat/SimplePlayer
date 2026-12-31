@@ -1,5 +1,6 @@
 // Engine 的实现 —— 把顺序写死在这里（见 engine.hpp 文件头的四条理由）
 
+#include <chrono>
 #include <cstdlib>
 #include <hrp/engine.hpp>
 
@@ -127,10 +128,24 @@ bool Engine::tick(std::string* error) {
     //   取 120 ms 时每块都超时 ⇒ 一块也写不出去（实测：written 停在 48000、starvations 一路涨）。
     //   ★ 注意 ★ 这个上限也决定了"停止"的最坏延迟；要让停止更跟手，正确做法是给
     //   `WasapiOutput::wait_for_space()` 加**可取消**的等待（见计划 §10.17 的下一步）。
-    if (!sink_.wait_ready(900)) {
+    // ★ 分段耗时（2026-12-31 诊断：复用后每块 ~107 ms 而应为 100 ms）★
+    //   wait_us_last = 等设备事件花了多久；work_us_last = 取数+提交花了多久。
+    const auto t_wait0 = std::chrono::steady_clock::now();
+    const bool ready = sink_.wait_ready(900);
+    stats_.wait_us_last = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t_wait0).count());
+    if (!ready) {
+        stats_.work_us_last = 0;
         if (!transport_.paused()) { ++stats_.starvations; }
         return true;
     }
+    const auto t_work0 = std::chrono::steady_clock::now();
+    auto mark_work = [this, t_work0]() {
+        stats_.work_us_last = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t_work0).count());
+    };
 
     // ① 取数（暂停时**完全跳过** —— 这就是"源不前进"）
     //   ★ SRC 就插在这一级 ★（src → SRC → 增益 → 设备）。没有 SRC 时走原来的直通路径：
@@ -153,8 +168,10 @@ bool Engine::tick(std::string* error) {
             //   暂停时源**一个样本都没取**，不可能曲终；所以只记一次饥饿并继续。
             ++stats_.starvations;
             if (error != nullptr) { error->clear(); }   // 别把"静音提交失败"当终态错误传上去
+            mark_work();
             return true;
         }
+        mark_work();
         return true;
     }
     const std::size_t want = block_ - pending_frames_;
@@ -181,7 +198,7 @@ bool Engine::tick(std::string* error) {
         pending_frames_ += got_now;
     }
     // 未满一块且源还没结束 ⇒ 本轮不提交（下一轮接着攒）
-    if (pending_frames_ < block_ && !src_.at_end()) { return true; }
+    if (pending_frames_ < block_ && !src_.at_end()) { mark_work(); return true; }
     std::size_t got = pending_frames_;
 
     if (got == 0) {
@@ -206,10 +223,12 @@ bool Engine::tick(std::string* error) {
                 ++stats_.starvations;   // 写空闲帧失败不是曲终/致命，交给保活重试
             }
             at_end_ = true;
+            mark_work();
             return false;
         }
         ++stats_.starvations;
         src_.note_starvation();
+        mark_work();
         return true;
     }
 
@@ -243,10 +262,11 @@ bool Engine::tick(std::string* error) {
             stats_.tail_padded_frames += static_cast<std::uint64_t>(pad);
         }
     }
-    if (!wrote) { return false; }
+    if (!wrote) { mark_work(); return false; }
     stats_.written_frames += static_cast<std::uint64_t>(got);
     transport_.advance(static_cast<std::uint64_t>(got));
     pending_frames_ = 0;   // 本块已提交
+    mark_work();
     return true;
 }
 

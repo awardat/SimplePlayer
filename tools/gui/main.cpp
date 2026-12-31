@@ -970,6 +970,8 @@ void worker_loop(Playback* p) {
     const unsigned long long t_started = now_ms_steady();
     unsigned long long last_progress_ms = t_started;
     unsigned long long last_progress_written = 0;
+    unsigned long long max_wait_us = 0;   // 本秒内单次 wait_ready 最长耗时
+    unsigned long long max_work_us = 0;   // 本秒内单次 tick 取数+提交最长耗时
     while (!p->stop.load(std::memory_order_relaxed)) {
         if (p->eng == nullptr) { break; }
         const bool want_pause = p->pause.load(std::memory_order_relaxed);
@@ -1000,6 +1002,8 @@ void worker_loop(Playback* p) {
         p->written.store(st.written_frames);
         p->idle.store(st.idle_frames);
         p->pos.store(p->eng->transport().position_frames());
+        if (st.wait_us_last > max_wait_us) { max_wait_us = st.wait_us_last; }
+        if (st.work_us_last > max_work_us) { max_work_us = st.work_us_last; }
         // wait_ready 超时（starvations 增长）时落日志，最多每秒一条
         if (st.starvations != logged_starvations) {
             const unsigned long long now = now_ms_steady();
@@ -1029,7 +1033,11 @@ void worker_loop(Playback* p) {
                          std::to_wstring(st.written_frames - last_progress_written) +
                          L"）｜wakes=" + std::to_wstring(ost.wakes) + L"｜timeouts=" +
                          std::to_wstring(ost.timeouts) + L"｜block=" +
-                         std::to_wstring(p->eng->block_frames()) + L" 帧");
+                         std::to_wstring(p->eng->block_frames()) + L" 帧｜wait最大=" +
+                         std::to_wstring((max_wait_us + 500) / 1000) + L" ms｜work最大=" +
+                         std::to_wstring((max_work_us + 500) / 1000) + L" ms");
+                max_wait_us = 0;
+                max_work_us = 0;
                 last_progress_ms = now3;
                 last_progress_written = st.written_frames;
             }
@@ -3147,5 +3155,3 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
     if (SUCCEEDED(hr_com)) { ::CoUninitialize(); }
     return static_cast<int>(msg.wParam);
 }
-
-
